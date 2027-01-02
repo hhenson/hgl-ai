@@ -9,9 +9,15 @@ mod fixtures {
             let cmd = Cmd::new("sh").args(["-c", script]).keep_stderr();
             why(answered(&RealSystem.run(&cmd).unwrap()))
         };
-        let said =
-            asked("echo 'sudo: s3cret' >&2; echo 'hgl-v3-seat: refused: bin: wrong' >&2; exit 1");
-        assert_eq!(said, "further user cannot share task places: bin: wrong");
+        let said = asked(
+            "echo 'sudo: s3cret' >&2; echo 'hgl-v3-seat: refused bin mode: s3cret' >&2; exit 1",
+        );
+        assert_eq!(
+            said,
+            "further user cannot share task places: bin of the account home: its mode is wrong"
+        );
+        let said = asked("echo 'hgl-v3-seat: refused bin s3cret: s3cret' >&2; exit 1");
+        assert!(said.ends_with("gave no reason, and ended with exit code 1"));
         let said = asked("echo 'sudo: s3cret' >&2; exit 1");
         assert!(
             said.ends_with("gave no reason, and ended with exit code 1"),

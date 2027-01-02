@@ -33,8 +33,20 @@ fn private(root: &File, home: &Path, name: &str) -> Result<File> {
     files::child_dir(root, &home.join(name), false).with_context(|| format!("{name} of this home"))
 }
 
+/// What a refused queue of a home does to the command that opens it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Queues {
+    /// It refuses the home.
+    Checked,
+    /// Doctor shows it in a row ([`rows`], [`seat_rows`], [`refused_queues`]).
+    Shown,
+}
+
+/// The queues without which the bootstrap left no home. Those of an older one can lack the others.
+const NEEDED: [&str; 3] = ["bridge", "builder", "tester"];
+
 /// Which role the home has, which is open as `root`. The other role's directories refuse it.
-pub(super) fn adopt(root: &File, home: &Path) -> Result<Role> {
+pub(super) fn adopt(root: &File, home: &Path, queues: Queues) -> Result<Role> {
     let any = |names: &[&str]| -> Result<bool> {
         for name in names {
             match statat(root, *name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -57,14 +69,18 @@ pub(super) fn adopt(root: &File, home: &Path) -> Result<Role> {
             for name in PRIVATE {
                 private(root, home, name)?;
             }
-            for job in WORKERS {
-                requested(root, home, job)?;
+            if queues == Queues::Checked {
+                for job in WORKERS {
+                    requested(root, home, job)?;
+                }
             }
             Ok(Role::Build)
         }
         _ => {
             files::child_dir(root, &home.join("logins"), false)?;
-            queue(root, home, "bridge")?;
+            if queues == Queues::Checked {
+                queue(root, home, "bridge")?;
+            }
             Ok(Role::Seat)
         }
     }
@@ -208,12 +224,20 @@ fn requested(root: &File, home: &Path, job: &str) -> Result<bool> {
                         entry.escape_debug()
                     ),
                     "it has an entry that is no request",
+                    Cause::Unsaid,
                 ))
             }
         }
         let at = home.join(&name).join("ready");
         let request = files::open_at(&queue, "ready".as_ref());
-        let request = request.with_context(|| format!("cannot open {}", at.display()))?;
+        let request = request.map_err(|e| {
+            let why = std::io::Error::from(e);
+            Told::new(
+                format!("cannot open {}: {why}", at.display()),
+                format!("its request ready cannot be opened: {why}"),
+                Cause::Unsaid,
+            )
+        })?;
         let m = request.metadata()?;
         let request = Found::new(&m).file().owner(unsafe { libc::geteuid() });
         request.closed().accept("unsafe request", &at)?;
@@ -1207,6 +1231,25 @@ pub(crate) fn say_stopped(sys: &dyn System, host: &Host, user: &str, app: &str) 
     Ok(())
 }
 
+/// Why the queue of `app` is refused. One that the home of an older bootstrap lacks is not.
+fn queue_fault(host: &Host, app: &str) -> Option<anyhow::Error> {
+    let e = waits(host, app).err()?;
+    (NEEDED.contains(&app) || !no_queue(host, app)).then_some(e)
+}
+
+/// Doctor's rows of the refused queues where no row of a service says so: each of them if
+/// nothing is staged, and else those whose service has moved to root's directory. Every other
+/// command still refuses a home with such a queue.
+pub(crate) fn refused_queues(host: &Host, staged: bool) -> Vec<Check> {
+    let apps = host.role.queues().iter();
+    let apps = apps.filter(|app| !staged || handed_over(host, app).unwrap_or(true));
+    apps.filter_map(|app| {
+        let e = queue_fault(host, app)?;
+        Some(queue_row(format!("{app} queue"), app, &e))
+    })
+    .collect()
+}
+
 /// Doctor's row of a service whose queue is refused. The queue and the failed check are named, and
 /// neither a path nor what somebody put there.
 fn queue_row(name: String, app: &str, e: &anyhow::Error) -> Check {
@@ -1323,8 +1366,7 @@ pub(crate) fn seat_rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Chec
                 let (job, asked, state) = local(sys, host, &s.user, app);
                 let name = format!("{app} service");
                 match asked {
-                    // A home of an older bootstrap can lack the queue of the agent.
-                    Err(_) if no_queue(host, app) => None,
+                    Err(_) if !NEEDED.contains(&app) && no_queue(host, app) => None,
                     Err(e) => Some(queue_row(name, app, &e)),
                     Ok(_) => (job == Job::Active && state == Local::Stopped).then(|| tried(name)),
                 }
@@ -1836,8 +1878,6 @@ mod tests {
             let home = Home::new(dirs)?;
             let queue = home.path.join(format!("queue-{app}"));
             files::directory(&queue, true)?;
-            // Opened while all was right.
-            let host = home.open()?;
             let parent = home.path.parent().context("parent")?;
             let job = Output::success(format!(
                 "x = {{\n\tstate = not running\n\tprogram = {}/launch-{app}\n\tusername = me\n}}\n",
@@ -1853,19 +1893,32 @@ mod tests {
             };
             let mut s = Settings::bootstrap("one", "me", "nats://127.0.0.1:0");
             s.program.insert(app.into(), "0".into());
+            // The fault is there before doctor opens the home.
             let row = || {
+                let host = Host::to_diagnose(home.path.clone(), true).unwrap();
                 let mut out = rows(&mac, &host, &s);
                 if host.role == Role::Seat {
                     out.extend(seat_rows(&mac, &host, &s));
                 }
+                assert!(refused_queues(&host, true).is_empty());
                 out.into_iter().find(|r| r.name == format!("{app} service"))
             };
             let refused = |cause: &str| {
+                // What changes the home refuses it as before.
+                let open = home.open();
+                assert!(open.is_err() || !["builder", "tester"].contains(&app));
+                drop(open);
+                let host = Host::to_diagnose(home.path.clone(), true).unwrap();
+                let alone = refused_queues(&host, false);
+                assert_eq!(alone.len(), 1, "{app}");
+                assert_eq!(alone[0].name, format!("{app} queue"));
+                assert_eq!(local(&mac, &host, "me", app).2, Local::Unsure, "{app}");
+                drop(host);
                 let row = row().unwrap();
+                assert_eq!(row.detail, alone[0].detail);
                 assert_eq!(row.level, Level::Fail, "{app}");
                 let said = format!("state unsure: queue-{app} is refused: {cause}");
                 assert_eq!(row.detail, said);
-                assert_eq!(local(&mac, &host, "me", app).2, Local::Unsure, "{app}");
             };
             chmod(&queue, 0o750);
             refused("unsafe queue: its mode is 0750, not 0700");
@@ -1878,7 +1931,27 @@ mod tests {
             put(&ready, "", 0o620)?;
             refused("unsafe request: its mode 0620 lets others write it");
             fs::remove_file(&ready)?;
+            std::os::unix::fs::symlink("s3cret", &ready)?;
+            let link = std::io::Error::from(Errno::LOOP);
+            refused(&format!("its request ready cannot be opened: {link}"));
+            fs::remove_file(&ready)?;
             assert!(row().is_none_or(|row| !row.detail.contains("refused")));
+            // Once root has moved the service, its own row says nothing of the queue.
+            let moved = units(&home.path)?.join(app);
+            fs::create_dir_all(&moved)?;
+            chmod(&queue, 0o750);
+            let host = Host::to_diagnose(home.path.clone(), true)?;
+            let out = refused_queues(&host, true);
+            assert_eq!(out.len(), 1, "{app}");
+            assert_eq!(out[0].name, format!("{app} queue"));
+            drop(host);
+            fs::remove_dir(&moved)?;
+            chmod(&queue, 0o700);
+            if app == "bridge" {
+                fs::remove_dir(&queue)?;
+                assert!(home.open().is_err());
+                assert!(row().unwrap().detail.contains("os error 2"));
+            }
             // No queue of the agent is that of an older home, and no fault.
             if app == crate::hub::DEPLOY {
                 fs::remove_dir(&queue)?;

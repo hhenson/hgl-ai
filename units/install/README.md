@@ -359,10 +359,11 @@ the command line.
    For bridge integration (#2684), call `hgl-v3-seat RUNTIME VERB
    --request - --json` for `export`, `accepts`, `import`, `where` and
    `forget`. Where the helper itself refuses a call, it says so in one
-   line on stderr: `hgl-v3-seat: refused: `, the check that failed and its
-   cause, without a path or a value. Doctor has it in the row
-   `<account> shared places`. Sudo and an older copy of the helper give no
-   such line, and the row then has the exit code.
+   line on stderr: `hgl-v3-seat: refused PART CAUSE: `, then the text of
+   these two codes. Both are of a closed set (`src/refusal.rs`). Doctor shows
+   its own text for them in the row `<account> shared places`, and nothing
+   else of stderr. Sudo and an older copy of the helper give no such line,
+   and the row then has the exit code.
    Send one compact JSON line on stdin. Append the bundle through
    EOF for import. Export appends the bundle after the adaptor's JSON line
    on stdout. The helper substitutes private paths for `in` and `out`
@@ -687,7 +688,9 @@ Doctor also has a `<worker> service` row. `inactive` with a
 warning is right after staging: the job is dormant and its queue is empty. Leave
 it so until the operator's switch, after the proofs of #2677, #2678 and #2680. A
 worker that runs also reports on its own settings. `state unsure: queue-<job> is refused`
-comes with the check of the queue that failed, and does not name an entry that is in the way. Its health on the hub is
+comes with the check of the queue that failed, and does not name an entry that is in the way.
+Before the first stage, and once root has moved the service, that is a `<job> queue` row. Every
+command but doctor still refuses a home with such a queue of a worker or the bridge. Its health on the hub is
 asked on the hub's host, where the operator's key is.
 
 Once root has moved a service to its own directory (`install mac-pairs`), its row, also of

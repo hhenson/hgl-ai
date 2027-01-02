@@ -71,26 +71,92 @@ fn ok(out: &Output) {
     );
 }
 
-// Whatever the home of this login is like, a call with no such runtime is refused.
 #[test]
 fn the_helper_of_a_further_user_says_in_one_line_why_it_refuses() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     let dir = OwnedDir::new("helper").unwrap();
     let helper = dir.path().join("hgl-v3-seat");
     // By a child: a sibling test's fork could hold a copy that this process writes open.
     let copied = Command::new("/bin/cp").arg(binary()).arg(&helper).output();
     ok(&copied.unwrap());
-    let out = Command::new(&helper)
-        .env_clear()
-        .args(["other", "places", "s3cret"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success() && out.stdout.is_empty());
-    let said = String::from_utf8(out.stderr).unwrap();
-    let why = said.strip_prefix("hgl-v3-seat: refused: ").unwrap();
-    assert!(why.ends_with('\n') && why.lines().count() == 1, "{said}");
+    let said = |last: &[u8]| {
+        let out = Command::new(&helper)
+            .env_clear()
+            .args(["other", "places"])
+            .arg(OsStr::from_bytes(last))
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    // Whatever the home of this login is like, a call with no such runtime is refused.
+    let line = said(b"s3cret");
+    assert!(line.starts_with("hgl-v3-seat: refused "), "{line}");
+    assert!(line.ends_with('\n') && line.lines().count() == 1, "{line}");
+    assert!(!line.contains('/') && !line.contains("s3cret"), "{line}");
+    assert_eq!(
+        said(b"s3cret\xff"),
+        "hgl-v3-seat: refused call encoding: the call: it has a word that is not UTF-8\n"
+    );
+}
+
+/// The faults are there before doctor starts.
+#[test]
+#[cfg(target_os = "macos")]
+fn doctor_starts_with_a_refused_queue_and_names_it() {
+    let row = |home: &Path, name: &str| -> String {
+        let out = run(home, &["doctor", "--json"], "");
+        assert_eq!(out.status.code(), Some(1));
+        for text in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(text).contains("s3cret"));
+        }
+        let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let row = rows.as_array().unwrap().iter().find(|r| r["name"] == name);
+        let detail = row.unwrap_or_else(|| panic!("no {name}: {rows}"))["detail"].as_str();
+        detail.unwrap().to_owned()
+    };
+    let chmod = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let wrong = "state unsure: queue-bridge is refused: unsafe queue: its mode is 0750, not 0700";
+
+    let f = Fixture::new();
+    let queue = f.home.join("queue-bridge");
+    chmod(&queue, 0o750);
+    assert_eq!(row(&f.home, "bridge queue"), wrong);
+    chmod(&queue, 0o700);
+    let stage = f.stage("bridge", "#!/bin/sh\nexit 0\n");
+    ok(&run(&f.home, &["install", "stage"], &stage));
+    chmod(&queue, 0o750);
+    assert_eq!(row(&f.home, "bridge service"), wrong);
+    // A command that changes the home is refused as before.
+    let out = run(&f.home, &["install", "stage"], &stage);
+    let said = String::from_utf8_lossy(&out.stderr);
     assert!(
-        why.len() > 1 && !why.contains('/') && !why.contains("s3cret"),
+        !out.status.success() && said.contains("unsafe queue"),
         "{said}"
+    );
+
+    let dir = OwnedDir::new("build-home").unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    chmod(&home, 0o700);
+    for name in [
+        "bin",
+        "work",
+        "logs",
+        "cache",
+        "credentials",
+        "cargo",
+        "toolchain",
+        "queue-builder",
+        "queue-tester",
+    ] {
+        private_dir(&home.join(name)).unwrap();
+    }
+    write(&home.join("queue-tester/s3cret"), "");
+    assert_eq!(
+        row(&home, "tester queue"),
+        "state unsure: queue-tester is refused: it has an entry that is no request"
     );
 }
 

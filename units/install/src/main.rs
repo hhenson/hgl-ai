@@ -342,7 +342,7 @@ async fn dispatch(args: &[&str], json: bool, single: bool) -> Result<ExitCode> {
                 (checks, unreachable)
             }
             _ if single => anyhow::bail!("see help doctor"),
-            ["doctor"] => doctor::run(&client::Host::open()?).await?,
+            ["doctor"] => doctor::run(&client::Host::open_to_diagnose()?).await?,
             ["doctor", "backup", src, pin, rest @ ..] => {
                 use hgl_ai_kit::{Clock, UtcClock};
                 let (mut limit, mut scratch) = (forge::backup::MAX_AGE_SECS, None);
