@@ -3,17 +3,25 @@
 
 use std::path::Path;
 
+use hgl_ai_kit::adaptor::frame::Frame;
 use hgl_ai_kit::adaptor::login::private_dir;
 use hgl_ai_kit::command::{self, Command as _};
 use hgl_ai_kit::testing::contract;
 use hgl_ai_kit::testing::player::Contracts;
-use hgl_ai_seat_claude::commands::{SeatClaude, VERBS};
+use hgl_ai_seat_claude::commands::SeatClaude;
 use serde_json::{Value, json};
 
 use super::{Host, support};
 
-fn adaptor(host: &Host) -> SeatClaude<'static> {
-    SeatClaude::stand_in(&host.data.stand_in(), &host.root.join("logins"))
+const VERBS: &[&str] = &[
+    "describe", "login", "run", "usage", "export", "accepts", "import", "where", "forget",
+];
+
+fn adaptor(host: &Host) -> Frame<SeatClaude> {
+    Frame::new(SeatClaude::stand_in(
+        &host.data.stand_in(),
+        &host.root.join("logins"),
+    ))
 }
 
 #[test]
@@ -142,6 +150,7 @@ fn reproduces_the_adaptors_examples() {
         ("run", "claude-quota"),
         ("run", "probe-no-note"),
         ("where", "where"),
+        ("where", "no-login-files"),
         ("forget", "forgotten"),
         ("forget", "nothing-left"),
         ("forget", "usage-error"),
@@ -180,6 +189,7 @@ fn reproduces_the_adaptors_examples() {
                     .join("logins/claude-b/sessions/worker.impl.demo.12.2")
             );
             assert!(path.is_dir());
+            assert_eq!(got["result"]["login_files"], json!([]));
             let key = path
                 .strip_prefix(host.root.join("logins/claude-b/sessions"))
                 .unwrap()

@@ -442,10 +442,7 @@ mod tests {
         let mut out = Report::new("units");
         let rows = exceptions(include_str!("../version-exceptions.tsv"), &mut out);
         assert_eq!(out.findings(), []);
-        let stall = (
-            "evt.watcher.stall".to_owned(),
-            BTreeSet::from([2, 4, 6, 9, 10]),
-        );
+        let stall = ("evt.watcher.stall".to_owned(), BTreeSet::from([2, 9, 10]));
         assert_eq!(rows, BTreeMap::from([stall]));
     }
 

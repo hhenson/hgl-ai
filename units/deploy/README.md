@@ -39,7 +39,10 @@ Where the archive also has a file that the record or the copy has, both must be 
 else the roll waits with that reason.
 
 The service stores the current set, proof references, pending requests and
-one signed order in `doc.deploy.set`. Each scheduler tick admits ordinary
+one signed order in `doc.deploy.set`. Each round also writes each unit's
+rollout conclusion to `doc.deploy.unit.<unit>` (`doc.deploy.unit.v1`), while
+per-unit internal plan storage (`unit_plan.rs`) uses `doc.deploy.plan.<unit>`.
+Each scheduler tick admits ordinary
 rolls independently. A unit needs a complete artifact and full release-test
 pass for every platform in its landing. A package also needs a full
 release pass for each exact artifact it packs on that platform, including

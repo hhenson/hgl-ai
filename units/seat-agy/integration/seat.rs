@@ -243,12 +243,24 @@ impl Host {
         out
     }
 
-    fn where_(&self, account: &str, number: u64) -> PathBuf {
+    fn where_out(&self, account: &str, number: u64) -> Out {
         let out = self.request(
             "where",
             json!({"account": account, "binding": binding(number)}),
         );
         assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert!(
+            out.result()["login_files"]
+                .as_array()
+                .is_some_and(|files| !files.is_empty()),
+            "{}",
+            out.stdout
+        );
+        out
+    }
+
+    fn where_(&self, account: &str, number: u64) -> PathBuf {
+        let out = self.where_out(account, number);
         PathBuf::from(out.result()["dir"].as_str().unwrap())
     }
 }
@@ -722,7 +734,7 @@ fn a_session_saved_without_the_record_is_cleared_by_the_next_command() {
 /// that where left in its binding, and health shows what is in force.
 #[tokio::test]
 async fn a_bad_wait_leaves_the_last_good_one_in_force_also_in_a_confined_run() {
-    use hgl_ai_seat_agy::agy::kept;
+    use hgl_ai_kit::adaptor::kept;
     let h = Host::new();
     h.signed_in("agy-a");
     let text = fs::read_to_string(&h.host_file).unwrap();
@@ -1235,7 +1247,7 @@ fn forget_keeps_the_transcript_for_the_time_that_is_set() {
         assert!(shown.contains(part), "{shown}");
     }
     // Nor does a good one that cannot be kept, and health says so.
-    let file = h.root.join("logins").join(hgl_ai_seat_agy::agy::kept::FILE);
+    let file = h.root.join("logins").join(hgl_ai_kit::adaptor::kept::FILE);
     fs::create_dir(&file).unwrap();
     set("0d");
     h.where_("agy-a", 2);
@@ -1496,7 +1508,22 @@ fn where_and_run_select_the_same_layout_as_the_installed_cli() {
         fs::set_permissions(native.join(LEGACY), fs::Permissions::from_mode(0o600)).unwrap();
         let usage = h.call(&["usage", "--account", "agy-a"], b"");
         assert_eq!(usage.code, 0, "{}", usage.stdout);
-        let dir = h.where_("agy-a", 1).join(NATIVE);
+        let placed = h.where_out("agy-a", 1);
+        let expected_files = if selected == UNIFIED {
+            json!([
+                native.join(UNIFIED).to_string_lossy(),
+                native.join(SIDECAR).to_string_lossy(),
+            ])
+        } else {
+            json!([native.join(LEGACY).to_string_lossy()])
+        };
+        assert_eq!(
+            placed.result()["login_files"],
+            expected_files,
+            "{}",
+            placed.stdout
+        );
+        let dir = PathBuf::from(placed.result()["dir"].as_str().unwrap()).join(NATIVE);
         assert_eq!(
             dir.join(selected).read_link().unwrap(),
             native.join(selected)
@@ -1557,19 +1584,41 @@ fn the_migration_alias_uses_only_the_checked_unified_file() {
     let native = h.signed_in("agy-a");
     for target in [PathBuf::from(UNIFIED), native.join(UNIFIED)] {
         std::os::unix::fs::symlink(target, native.join(LEGACY)).unwrap();
-        let dir = h.where_("agy-a", 1).join(NATIVE);
+        let placed = h.where_out("agy-a", 1);
+        assert_eq!(
+            placed.result()["login_files"],
+            json!([
+                native.join(UNIFIED).to_string_lossy(),
+                native.join(SIDECAR).to_string_lossy(),
+            ]),
+            "{}",
+            placed.stdout
+        );
+        let dir = PathBuf::from(placed.result()["dir"].as_str().unwrap()).join(NATIVE);
         assert_eq!(dir.join(UNIFIED).read_link().unwrap(), native.join(UNIFIED));
         assert!(!dir.join(LEGACY).is_symlink());
         assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
         let marker = h.root.join("legacy-cli");
         fs::write(&marker, "").unwrap();
-        h.where_("agy-a", 1);
+        let placed = h.where_out("agy-a", 1);
+        assert_eq!(
+            placed.result()["login_files"],
+            json!([native.join(UNIFIED).to_string_lossy()]),
+            "{}",
+            placed.stdout
+        );
         assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
         assert_eq!(dir.join(LEGACY).read_link().unwrap(), Path::new(UNIFIED));
         fs::remove_file(marker).unwrap();
         // So does a later CLI without its session file.
         fs::remove_file(native.join(SIDECAR)).unwrap();
-        h.where_("agy-a", 1);
+        let placed = h.where_out("agy-a", 1);
+        assert_eq!(
+            placed.result()["login_files"],
+            json!([native.join(UNIFIED).to_string_lossy()]),
+            "{}",
+            placed.stdout
+        );
         assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
         assert_eq!(dir.join(LEGACY).read_link().unwrap(), Path::new(UNIFIED));
         h.signed_in("agy-a");

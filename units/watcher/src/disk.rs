@@ -283,13 +283,9 @@ pub fn check_hosts(hosts: &[Value], limits: &Limits, now: DateTime<Utc>) -> Vec<
             d.min_free_gb
         );
         stalls.push(Stall {
-            key: format!("disk:{}", d.host),
-            gate_ids: Vec::new(),
             repeat_every: limits.disk_alert_every,
             level_tag: Some(lvl.as_str().to_owned()),
-            about: None,
-            body,
-            summary,
+            ..Stall::simple(format!("disk:{}", d.host), None, body, summary)
         });
     }
     stalls

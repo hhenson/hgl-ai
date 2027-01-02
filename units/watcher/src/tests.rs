@@ -190,7 +190,7 @@ fn missing_policy_host_ignores_monitor_and_counts_seats_served_elsewhere() {
         }]
     );
     let stall = findings[0].to_stall(&default_health_limits(), now);
-    assert!(schema::accepts("evt.watcher.stall.v9", &stall.body));
+    assert!(schema::accepts("evt.watcher.stall.v10", &stall.body));
 }
 
 #[test]
@@ -212,7 +212,7 @@ fn five_minutes_is_stale_and_fresh_successor_restores_coverage() {
         }]
     );
     assert!(schema::accepts(
-        "evt.watcher.stall.v9",
+        "evt.watcher.stall.v10",
         &findings[0].to_stall(&limits, now).body
     ));
     snapshot.bridges.push(bridge_rec(
@@ -254,7 +254,7 @@ fn drain_and_upgrade_are_stuck_only_after_limit() {
             }]
         );
         assert!(schema::accepts(
-            "evt.watcher.stall.v9",
+            "evt.watcher.stall.v10",
             &findings[0].to_stall(&limits, now).body
         ));
     }
@@ -296,7 +296,7 @@ fn builder_drains_restart_window_restarts_requeues_and_builds() {
     );
     for f in &findings {
         assert!(schema::accepts(
-            "evt.watcher.stall.v9",
+            "evt.watcher.stall.v10",
             &f.to_stall(&limits, now).body
         ));
     }
@@ -346,7 +346,7 @@ fn builder_drains_restart_window_restarts_requeues_and_builds() {
     let findings = evaluate(&FleetRules::default(), &limits, &snap, now);
     assert_eq!(findings.len(), 1);
     assert!(schema::accepts(
-        "evt.watcher.stall.v9",
+        "evt.watcher.stall.v10",
         &findings[0].to_stall(&limits, now).body
     ));
 
@@ -380,7 +380,7 @@ fn builder_drains_restart_window_restarts_requeues_and_builds() {
         }]
     );
     assert!(schema::accepts(
-        "evt.watcher.stall.v9",
+        "evt.watcher.stall.v10",
         &findings[0].to_stall(&limits, now).body
     ));
 
@@ -415,7 +415,7 @@ fn builder_drains_restart_window_restarts_requeues_and_builds() {
     assert_eq!(findings.len(), 3);
     for f in &findings {
         assert!(schema::accepts(
-            "evt.watcher.stall.v9",
+            "evt.watcher.stall.v10",
             &f.to_stall(&limits, now).body
         ));
     }
@@ -471,7 +471,7 @@ fn priority_idle_threshold_clock_holds_and_missing_evidence() {
     assert_eq!(at_n.len(), 1);
     assert_eq!(at_n[0].incident_key(), "assigned-idle:w1:demo#365:note #7");
     assert!(schema::accepts(
-        "evt.watcher.stall.v9",
+        "evt.watcher.stall.v10",
         &at_n[0].to_stall(&limits, now).body
     ));
     assert!(
@@ -527,7 +527,7 @@ fn priority_idle_threshold_clock_holds_and_missing_evidence() {
         [Finding::PriorityActivityUnknown { .. }]
     ));
     assert!(schema::accepts(
-        "evt.watcher.stall.v9",
+        "evt.watcher.stall.v10",
         &unknown[0].to_stall(&limits, now).body
     ));
     assert_eq!(
@@ -553,7 +553,7 @@ fn priority_idle_threshold_clock_holds_and_missing_evidence() {
     let gaps = evaluate(&FleetRules::default(), &limits, &snap, now);
     assert_eq!(gaps.len(), 1);
     assert!(schema::accepts(
-        "evt.watcher.stall.v9",
+        "evt.watcher.stall.v10",
         &gaps[0].to_stall(&limits, now).body
     ));
 }
@@ -935,7 +935,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     assert!(
         ready
             .iter()
-            .all(|s| schema::accepts("evt.watcher.stall.v9", &s.body))
+            .all(|s| schema::accepts("evt.watcher.stall.v10", &s.body))
     );
     assert!(ready.iter().any(|s| s.body["on"] == "landing"));
     assert!(ready.iter().any(|s| s.summary.contains("the landing gate")));
@@ -977,7 +977,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     assert_eq!(not_run.len(), 3);
     for s in &not_run {
         assert!(
-            schema::accepts("evt.watcher.stall.v9", &s.body),
+            schema::accepts("evt.watcher.stall.v10", &s.body),
             "{}",
             s.body
         );
@@ -994,15 +994,15 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
         "schedules": 1, "armed": 1, "overdue": 0
     });
     let s_stale = check_scheduler_stale(Some(&stale_hb), &limits, now, &mut fs).unwrap();
-    assert!(schema::accepts("evt.watcher.stall.v9", &s_stale.body));
+    assert!(schema::accepts("evt.watcher.stall.v10", &s_stale.body));
     assert!(check_scheduler_stale(None, &limits, now, &mut fs).is_none());
     let later = now + limits.scheduler_stale.unwrap() + TimeDelta::seconds(1);
     let s_missing = check_scheduler_stale(None, &limits, later, &mut fs).unwrap();
-    assert!(schema::accepts("evt.watcher.stall.v9", &s_missing.body));
+    assert!(schema::accepts("evt.watcher.stall.v10", &s_missing.body));
     assert_eq!(s_missing.body["instance"], Value::Null);
     let missed = check_schedules_missed(&rules, &limits, &BTreeMap::new(), now);
     assert_eq!(missed.len(), 1);
-    assert!(schema::accepts("evt.watcher.stall.v9", &missed[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v10", &missed[0].body));
 
     // 4. restart_hold, reboot_pending, disk
     let hosts = vec![json!({
@@ -1019,12 +1019,12 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     assert_eq!(rr.len(), 2);
     assert!(
         rr.iter()
-            .all(|s| schema::accepts("evt.watcher.stall.v9", &s.body))
+            .all(|s| schema::accepts("evt.watcher.stall.v10", &s.body))
     );
     let disks = disk::check_hosts(&hosts, &limits, now);
     assert_eq!(disks.len(), 1);
     assert_eq!(disks[0].body["level"], "critical");
-    assert!(schema::accepts("evt.watcher.stall.v9", &disks[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v10", &disks[0].body));
 
     // 5. forge_aside
     let forge = json!({
@@ -1040,12 +1040,12 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     });
     let fa = check_forge_aside(Some(&forge), &limits, now, &mut fs);
     assert_eq!(fa.len(), 1);
-    assert!(schema::accepts("evt.watcher.stall.v9", &fa[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v10", &fa[0].body));
 
     // 6. unread_inbox
     let inbox = check_unread_inbox(&seats, &[], &rules, &limits, now);
     assert_eq!(inbox.len(), 1);
-    assert!(schema::accepts("evt.watcher.stall.v9", &inbox[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v10", &inbox[0].body));
 
     // 7. v3 workers: unbound_work, bound_after_task, handover_open, round_end_owed
     let tasks = vec![
@@ -1086,7 +1086,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     );
     for s in &v3 {
         assert!(
-            schema::accepts("evt.watcher.stall.v9", &s.body),
+            schema::accepts("evt.watcher.stall.v10", &s.body),
             "{}",
             s.body
         );
@@ -1236,7 +1236,7 @@ fn review_stall_uses_its_own_wait_and_waits_for_the_gate() {
         stalls[0].body["limit"],
         json!({ "name": "review_wait", "seconds": 1800 })
     );
-    assert!(schema::accepts("evt.watcher.stall.v9", &stalls[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v10", &stalls[0].body));
 
     // Without an open task the pull request's own wait is all there is.
     let alone = check(&Value::Null, "20261220T113000Z");
@@ -1268,7 +1268,7 @@ fn review_stall_reads_the_summary_of_a_task_without_open_waits() {
     let stalls = check(&pr, &task, "20261220T113000Z");
     assert_eq!(stalls.len(), 1);
     assert_eq!(stalls[0].body["since"], "20261220T110000Z");
-    assert!(schema::accepts("evt.watcher.stall.v2", &stalls[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v10", &stalls[0].body));
 
     // A summary of another wait does not hide the pull request's own review.
     pr["waits"] = json!({ "on": "review", "since": "20261220T110500Z" });
@@ -1458,7 +1458,7 @@ async fn landing_wait_is_reported_at_the_live_limit() {
     assert!(stalls[0].summary.contains("the author's turn"));
 
     assert_eq!(stalls[0].body["on"], "landing");
-    assert!(schema::accepts("evt.watcher.stall.v9", &stalls[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v10", &stalls[0].body));
 }
 
 /// The stalls of a pull request whose gate waits for the build work `ids`.
@@ -1539,7 +1539,9 @@ async fn gate_not_run_wait_reopens_on_new_work_id_and_deduplicates_replays() {
     );
     let d2 = sub.next().await.unwrap().unwrap();
     d2.ack().await.unwrap();
-    assert_ne!(d2.message.unwrap().env.id, id1);
+    let id2 = d2.message.unwrap().env.id;
+    assert_ne!(id2, id1);
+    assert!(published_cleared(&mem).is_empty());
 
     // Tick 4: only work B remains (A settled) -> already named, silent!
     clock.advance(TimeDelta::minutes(5));
@@ -1552,17 +1554,23 @@ async fn gate_not_run_wait_reopens_on_new_work_id_and_deduplicates_replays() {
         0
     );
 
-    // Tick 5: wait clears -> ledger drops key.
+    // Tick 5: wait clears -> ledger drops key and publishes evt.watcher.cleared for the last stall.
     clock.advance(TimeDelta::minutes(5));
     let (mut l, rev) = ledger::load(&hub).await.unwrap();
     assert_eq!(
         publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
             .await
             .unwrap(),
-        0
+        1
     );
     let (saved, _) = ledger::load(&hub).await.unwrap();
     assert!(saved.active.is_empty());
+    let cleared = published_cleared(&mem);
+    assert_eq!(cleared.len(), 1);
+    assert_eq!(cleared[0].body["key"], s1[0].key);
+    assert_eq!(cleared[0].body["event"], id2);
+    assert_eq!(cleared[0].body["at"], utc_stamp(clock.now()));
+    assert_eq!(cleared[0].env.about, s1[0].about);
 }
 
 /// Multi-part `doc.state.unit.forge` assembly and `withdrawn: true` handling.
@@ -1796,8 +1804,24 @@ pub(crate) fn published(mem: &MemoryHub) -> Vec<(String, Value)> {
         .iter()
         .filter(|m| m.subject == "evt.watcher.stall")
         .map(|m| m.decode().unwrap())
-        .inspect(|m| assert_eq!(m.env.v, 9, "{}", m.body))
+        .inspect(|m| assert_eq!(m.env.v, 10, "{}", m.body))
         .map(|m| (m.env.id, m.body))
+        .collect()
+}
+
+pub(crate) fn published_cleared(mem: &MemoryHub) -> Vec<hgl_ai_kit::Message> {
+    mem.stored()
+        .iter()
+        .filter(|m| m.subject == "evt.watcher.cleared")
+        .map(|m| m.decode().unwrap())
+        .inspect(|m| {
+            assert_eq!(m.env.v, 1, "{}", m.body);
+            assert!(
+                schema::accepts("evt.watcher.cleared.v1", &m.body),
+                "{}",
+                m.body
+            );
+        })
         .collect()
 }
 
@@ -2008,7 +2032,9 @@ impl Pair {
             .await
             .unwrap();
         let stale = |key: &String| key.starts_with("scheduler-stale:");
-        self.mem.until(|mem| !active(mem).iter().any(stale)).await;
+        self.mem
+            .until(|mem| !active(mem).iter().any(stale) && owed_by_write(mem).last() == Some(&0))
+            .await;
     }
 
     async fn tick(&self, id: &str, schedule: &str) -> Place {
@@ -2306,13 +2332,17 @@ async fn an_event_that_was_not_sent_outlives_its_condition() {
     assert!(published(&mem).is_empty());
     let owed = l.outbox[0].event_id.clone();
 
-    for expected in [1, 0] {
+    for expected in [2, 0] {
         let sent = publish_stalls(&hub, &mut l, rev, &[], clock.now(), false).await;
         assert_eq!(sent.unwrap(), expected);
         (l, rev) = ledger::load(&hub).await.unwrap();
         assert!(l.active.is_empty() && l.outbox.is_empty());
     }
-    assert_eq!(published(&mem), [(owed, low.body)]);
+    assert_eq!(published(&mem), [(owed.clone(), low.body)]);
+    let cleared = published_cleared(&mem);
+    assert_eq!(cleared.len(), 1);
+    assert_eq!(cleared[0].body["key"], low.key);
+    assert_eq!(cleared[0].body["event"], owed);
 }
 
 /// An event that is owed goes out when the service starts, with no tick and no rules.
@@ -2332,10 +2362,10 @@ async fn an_owed_event_waits_for_no_rules() {
     assert_eq!(active(&mem), [low.key]);
 }
 
-/// An event that an earlier version owed, as v2, v4 or v6, goes out as v9 under its id and
-/// with its body.
+/// An event that an earlier version owed, as v2, v4, v6 or v9 without `key`, goes out as
+/// v10 under its id with `key` stamped and every other field unchanged.
 #[tokio::test]
-async fn an_event_owed_by_an_earlier_version_goes_out_as_v9() {
+async fn an_event_owed_by_an_earlier_version_goes_out_as_v10() {
     let owed: Vec<(String, Value)> = [
         "v2.examples/ok/scheduler-stale",
         "v2.examples/ok/not-run-wait",
@@ -2370,9 +2400,18 @@ async fn an_event_owed_by_an_earlier_version_goes_out_as_v9() {
     let (ledger, _) = ledger::open(&hub).await.unwrap();
     assert!(ledger.outbox.is_empty());
     let sent = published(&mem);
-    assert_eq!(sent, owed);
+    let expected: Vec<(String, Value)> = owed
+        .into_iter()
+        .map(|(id, mut body)| {
+            body.as_object_mut()
+                .unwrap()
+                .insert("key".into(), json!(id));
+            (id, body)
+        })
+        .collect();
+    assert_eq!(sent, expected);
     for (_, body) in &sent {
-        assert!(schema::accepts("evt.watcher.stall.v9", body), "{body}");
+        assert!(schema::accepts("evt.watcher.stall.v10", body), "{body}");
     }
 }
 
@@ -2435,9 +2474,14 @@ async fn a_large_round_that_fails_outlives_its_conditions() {
     assert_eq!(owed.len(), 3);
 
     let sent = publish_stalls(&hub, &mut l, rev, &[], clock.now(), false).await;
-    assert_eq!(sent.unwrap(), 3);
+    assert_eq!(sent.unwrap(), 6);
     let ids: Vec<_> = published(&mem).into_iter().map(|(id, _)| id).collect();
     assert_eq!(ids, owed);
+    let cleared: Vec<_> = published_cleared(&mem)
+        .into_iter()
+        .map(|m| m.body["event"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(cleared, owed);
     let (mut saved, rev) = ledger::load(&hub).await.unwrap();
     assert_eq!(saved, l);
     for write in mem.writes() {
@@ -3054,9 +3098,14 @@ async fn ledger_suppresses_repeats_and_reissues_after_clearing() {
         publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
             .await
             .unwrap(),
-        0
+        1
     );
     assert!(l.active.is_empty());
+    let cleared = published_cleared(&mem);
+    assert_eq!(cleared.len(), 1);
+    assert_eq!(cleared[0].body["key"], stall.key);
+    assert_eq!(cleared[0].body["event"], first_id);
+    assert_eq!(cleared[0].body["at"], utc_stamp(clock.now()));
     let (mut l, rev) = ledger::load(&hub).await.unwrap();
     assert_eq!(
         publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
@@ -3065,6 +3114,149 @@ async fn ledger_suppresses_repeats_and_reissues_after_clearing() {
         1
     );
     assert_ne!(l.active[&stall.key].event_id, first_id);
+}
+
+/// A cleared event goes through the durable outbox: a failed publish keeps its fixed id
+/// and original `at`, and a later recurrence sends the owed clear before the new stall.
+#[tokio::test]
+async fn cleared_event_survives_publish_failure_and_precedes_recurrence() {
+    let clock = ScriptedClock::new(t("20261220T120000Z"));
+    let mem = MemoryHub::new(Arc::new(clock.clone()));
+    let hub = mem.connect("watcher");
+    let stall = gate_stalls(&["20261220-110000-aaaaaa"], clock.now()).remove(0);
+    let one = std::slice::from_ref(&stall);
+
+    // Round 1: stall opens and is published.
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    let sent = publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
+        .await
+        .unwrap();
+    assert_eq!(sent, 1);
+    let stall_id = l.active[&stall.key].event_id.clone();
+
+    // Round 2: condition clears, but publishing `evt.watcher.cleared` fails.
+    clock.advance(TimeDelta::minutes(5));
+    let cleared_at = utc_stamp(clock.now());
+    mem.cut("evt.watcher.cleared", 0);
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
+        .await
+        .unwrap_err();
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    assert!(l.active.is_empty());
+    assert_eq!(l.outbox.len(), 1);
+    let cleared_id = l.outbox[0].event_id.clone();
+    assert!(published_cleared(&mem).is_empty());
+
+    // Round 3: condition recurs before the owed clear went out. The owed clear goes out
+    // first under its original id and `at`, then the new stall is published.
+    clock.advance(TimeDelta::minutes(5));
+    let sent = publish_stalls(&hub, &mut l, rev, one, clock.now(), false)
+        .await
+        .unwrap();
+    assert_eq!(sent, 2);
+    let (saved, _) = ledger::load(&hub).await.unwrap();
+    assert!(saved.outbox.is_empty());
+    let new_stall_id = saved.active[&stall.key].event_id.clone();
+    assert_ne!(new_stall_id, stall_id);
+
+    let cleared = published_cleared(&mem);
+    assert_eq!(cleared.len(), 1);
+    assert_eq!(cleared[0].env.id, cleared_id);
+    assert_eq!(cleared[0].body["key"], stall.key);
+    assert_eq!(cleared[0].body["event"], stall_id);
+    assert_eq!(cleared[0].body["at"], cleared_at);
+    assert_eq!(cleared[0].env.about, stall.about);
+
+    // Causal order on the hub stream: first stall -> owed clear -> new stall.
+    let order: Vec<(String, String)> = mem
+        .stored()
+        .into_iter()
+        .map(|m| {
+            let msg = m.decode().unwrap();
+            (msg.env.kind, msg.env.id)
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("evt.watcher.stall".into(), stall_id),
+            ("evt.watcher.cleared".into(), cleared_id),
+            ("evt.watcher.stall".into(), new_stall_id),
+        ]
+    );
+}
+
+/// Escalation/repeat emits no cleared event; clearing afterward names the last stall id.
+/// Out-of-scope incidents stay active and emit no cleared event; a pre-upgrade Fault
+/// without `about` clears cleanly.
+#[tokio::test]
+async fn cleared_tracks_last_stall_and_respects_scope_and_legacy_faults() {
+    let clock = ScriptedClock::new(t("20261220T120000Z"));
+    let mem = MemoryHub::new(Arc::new(clock.clone()));
+    let hub = mem.connect("watcher");
+
+    // Pre-upgrade active fault without `about` field in the ledger JSON.
+    hub.doc_create(
+        LEDGER_KEY,
+        json!({
+            "next": 2,
+            "active": {
+                "legacy:key": {
+                    "event_id": "stall-20261220T110000Z-0",
+                    "since": "20261220T110000Z",
+                    "notified": true
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Out-of-scope rounds (low, then escalation to critical) leave `legacy:key` active
+    // and emit no cleared event.
+    let mut crit_id = String::new();
+    for free in [300, 50] {
+        let stall = disk_stall(free, clock.now());
+        let (mut l, rev) = ledger::load(&hub).await.unwrap();
+        let sent = ledger::publish_scoped(
+            &hub,
+            &mut l,
+            rev,
+            std::slice::from_ref(&stall),
+            clock.now(),
+            false,
+            |key| key.starts_with("disk:"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent, 1);
+        assert!(l.active.contains_key("legacy:key"));
+        assert!(published_cleared(&mem).is_empty());
+        crit_id = l.active[&stall.key].event_id.clone();
+        clock.advance(TimeDelta::minutes(1));
+    }
+
+    // Full-scope clear removes both `disk:host-a` (naming `crit_id`) and `legacy:key`.
+    let (mut l, rev) = ledger::load(&hub).await.unwrap();
+    let sent = publish_stalls(&hub, &mut l, rev, &[], clock.now(), false)
+        .await
+        .unwrap();
+    assert_eq!(sent, 2);
+    let cleared = published_cleared(&mem);
+    assert_eq!(cleared.len(), 2);
+    let disk_clear = cleared
+        .iter()
+        .find(|m| m.body["key"] == "disk:host-a")
+        .unwrap();
+    assert_eq!(disk_clear.body["event"], crit_id);
+    assert_eq!(disk_clear.env.about, None);
+    let legacy_clear = cleared
+        .iter()
+        .find(|m| m.body["key"] == "legacy:key")
+        .unwrap();
+    assert_eq!(legacy_clear.body["event"], "stall-20261220T110000Z-0");
+    assert_eq!(legacy_clear.env.about, None);
 }
 
 /// Ledger unit struct check for `Ledger::reconcile` level transitions and repeat cadence.
@@ -3654,6 +3846,7 @@ async fn time_limits_cross_per_host_at_the_hub_time_and_rearm_between_ticks() {
     assert_eq!(
         events[0].1,
         json!({
+            "key": "turns-at-limit:host-a:20261219T083000Z-host-a-impl-demo-12-1-3",
             "kind":"turns_at_limit", "host":"host-a", "turns":3,
             "tasks":[{"repo":"demo","issue":12}],
             "turn":"20261219T083000Z-host-a-impl-demo-12-1-3", "since":"20261220T120100Z",
@@ -3666,7 +3859,7 @@ async fn time_limits_cross_per_host_at_the_hub_time_and_rearm_between_ticks() {
         .into_iter()
         .find(|m| m.subject == "evt.watcher.stall")
         .unwrap();
-    assert_eq!(stored.decode().unwrap().env.v, 9);
+    assert_eq!(stored.decode().unwrap().env.v, 10);
     pair.checked_tick(&mut running, "tick").await;
     pair.turn(&mut running, "a4", "host-a", 4, 2, "time").await;
     assert_eq!(published(&pair.mem), events);
@@ -4142,6 +4335,7 @@ async fn an_idle_test_queue_is_reported_once_at_the_limit_and_again_after_a_step
     pair.clock.advance(TimeDelta::seconds(1));
     pair.checked_tick(&mut running, "at").await;
     let first = json!({
+        "key": "test-queue-idle:host-b:20261220T120000Z",
         "kind": "test_queue_idle", "host": "host-b", "waiting": 12, "free": 3,
         "since": "20261220T120000Z",
         "limit": {"name": "queue_stall_seconds", "seconds": 180}
@@ -4154,7 +4348,7 @@ async fn an_idle_test_queue_is_reported_once_at_the_limit_and_again_after_a_step
         .map(|m| m.decode().unwrap())
         .find(|m| m.body == first)
         .unwrap();
-    assert_eq!(event.env.v, 9);
+    assert_eq!(event.env.v, 10);
 
     // Other figures of the same wait, a tester that drains and a restart add no event.
     let mut row = idle_tester();
@@ -4275,7 +4469,7 @@ fn an_idle_test_queue_needs_a_limit_a_waiting_run_and_a_free_place() {
     // The schema's integers can be written as 180.0.
     let stalls = check(&|row| row["queue_stall_seconds"] = json!(180.0));
     assert_eq!(stalls[0].body["limit"]["seconds"], 180);
-    assert!(schema::accepts("evt.watcher.stall.v9", &stalls[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v10", &stalls[0].body));
 
     for name in ["idle_since", "queue_stall_seconds", "waiting", "used"] {
         assert!(without(name).is_empty(), "{name}");

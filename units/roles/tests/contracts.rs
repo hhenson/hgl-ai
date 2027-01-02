@@ -18,6 +18,18 @@ fn command_examples() {
         report
             .played
             .iter()
+            .any(|s| s.ends_with("/mend-wrong-branch-ready.json"))
+    );
+    assert!(
+        report
+            .played
+            .iter()
+            .any(|s| s.ends_with("/mend-work-does-not-contain-branch.json"))
+    );
+    assert!(
+        report
+            .played
+            .iter()
             .any(|s| s.contains("cmd.roles.note-send.v1.examples/ok/"))
     );
     assert!(

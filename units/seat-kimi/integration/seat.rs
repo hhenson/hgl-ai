@@ -293,6 +293,7 @@ base = "https://api.kimi.example.test/coding/v1"
             json!({"account": account, "binding": binding(number)}),
         );
         assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(out.result()["login_files"], json!([]), "{}", out.stdout);
         PathBuf::from(out.result()["dir"].as_str().unwrap())
     }
 }
