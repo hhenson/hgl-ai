@@ -714,6 +714,7 @@ fn retry_limit_before_launch_appends_reason_and_preserves_first_ranges() {
 
 struct VerifyScript<F, V> {
     platform: Platform,
+    kind: &'static str,
     run: Script<F>,
     verify: V,
 }
@@ -727,7 +728,7 @@ where
         self.platform
     }
     fn kind(&self) -> &'static str {
-        self.run.kind()
+        self.kind
     }
     fn sdk_names(&self) -> Vec<String> {
         self.run.sdk_names()
@@ -768,6 +769,7 @@ fn verify_retry_time_budget_exhaustion_records_time_limit_not_input_change() {
     let verified_calls = AtomicUsize::new(0);
     let exec = VerifyScript {
         platform: Platform::Linux,
+        kind: "fake",
         run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
             calls.fetch_add(1, Ordering::SeqCst);
             std::fs::write(log, "error: first").unwrap();
@@ -805,6 +807,7 @@ fn verify_retry_time_budget_exhaustion_records_time_limit_not_input_change() {
     let pytest = b"=== FAILURES ===\n___ test_x ___\nassert 1 == 2\n";
     let exec = VerifyScript {
         platform: Platform::Linux,
+        kind: "fake",
         run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
             std::fs::write(log, pytest).unwrap();
             StepRun {
@@ -831,6 +834,7 @@ fn verify_retry_time_budget_exhaustion_records_time_limit_not_input_change() {
     let calls = AtomicUsize::new(0);
     let exec = VerifyScript {
         platform: Platform::Linux,
+        kind: "fake",
         run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
             calls.fetch_add(1, Ordering::SeqCst);
             std::fs::write(log, "error: first").unwrap();
@@ -861,6 +865,7 @@ fn verify_retry_time_budget_exhaustion_records_time_limit_not_input_change() {
     let calls = AtomicUsize::new(0);
     let exec = VerifyScript {
         platform: Platform::Linux,
+        kind: "fake",
         run: Script(|_: &StepSpec, log: &Path, _: &Cancel| {
             calls.fetch_add(1, Ordering::SeqCst);
             std::fs::write(log, "error: first").unwrap();
@@ -1616,6 +1621,7 @@ fn macos_session_steps_overlap_until_the_pool_is_full() {
     let core_started = Gate::new();
     let exec = VerifyScript {
         platform: Platform::Macos,
+        kind: "fake",
         run: Script(|step: &StepSpec, _: &Path, _: &Cancel| {
             assert!(!step.limit_slice && !step.track_profile);
             match step.name.as_str() {
@@ -2594,54 +2600,26 @@ env = { CACHE = "plain", OTHER = "$HGL_AI_REUSE_DIR" }
 
 #[test]
 fn unpooled_drive_does_not_rerun_serial_job_resolution() {
-    struct LocalKind<F>(F);
-    impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for LocalKind<F> {
-        fn platform(&self) -> Platform {
-            Platform::current().unwrap_or(Platform::Linux)
-        }
-        fn kind(&self) -> &'static str {
-            "local"
-        }
-        fn sdk_names(&self) -> Vec<String> {
-            Vec::new()
-        }
-        fn sdk(&self, _: &str) -> Option<String> {
-            None
-        }
-        fn has_tool(&self, _: &str) -> Result<bool, HostError> {
-            Ok(true)
-        }
-        fn run_step(&self, _: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
-            (self.0)(step, log, cancel)
-        }
-        fn collect(
-            &self,
-            _: &Workspace,
-            _: &str,
-            _: &[String],
-            _: &[(String, String)],
-            _: crate::exec::ArtifactTarget<'_>,
-            _: &Cancel,
-        ) -> crate::exec::Collected {
-            Default::default()
-        }
-    }
-
     let mut build = Build::new(&[("unresolved", &[]), ("resolved", &[]), ("large", &[])]);
     build.recipe.steps[0].jobs = None;
     build.recipe.steps[1].jobs = Some(4);
     build.recipe.steps[2].jobs = Some(1024);
     let env_jobs = std::sync::Mutex::new(std::collections::BTreeMap::new());
-    let exec = LocalKind(|spec: &StepSpec, _: &Path, _: &Cancel| {
-        let cargo = spec
-            .env
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "CARGO_BUILD_JOBS")
-            .map(|(_, v)| v.clone());
-        env_jobs.lock().unwrap().insert(spec.name.clone(), cargo);
-        pass()
-    });
+    let exec = VerifyScript {
+        platform: Platform::current().unwrap_or(Platform::Linux),
+        kind: "local",
+        run: Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+            let cargo = spec
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "CARGO_BUILD_JOBS")
+                .map(|(_, v)| v.clone());
+            env_jobs.lock().unwrap().insert(spec.name.clone(), cargo);
+            pass()
+        }),
+        verify: || true,
+    };
     let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
     assert_eq!(summary.status, BuildStatus::Pass);
     assert_eq!(summary.steps[0].jobs, None);
