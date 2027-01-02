@@ -51,6 +51,14 @@
         "findings"
       ]
     },
+    "worst": {
+      "enum": [
+        "P1",
+        "P2",
+        "P3"
+      ],
+      "description": "Added (hgl-ai#9084): the worst finding of a receipt with verdict `findings`. `review.repeat_after` of doc.rules.v2 says which values are read again. Absent with that verdict: it counts as `P1`. With `clean` it says nothing. A batch has none, so a member with findings counts as `P1`."
+    },
     "evidence": {
       "type": "string"
     },
