@@ -1,0 +1,19 @@
+{
+  "v": 1,
+  "id": "20261127-083000-3fa9c1",
+  "repo": "hgl-ai",
+  "host": "lab1",
+  "platform": "linux",
+  "executor": "local",
+  "status": "pass",
+  "steps": [
+    {
+      "name": "pack",
+      "status": "pass",
+      "artifacts": ["artifacts/pack/one"],
+      "artifacts_total": -1
+    }
+  ],
+  "log_dir": "build-log",
+  "started_at": "20261127T083000Z"
+}
