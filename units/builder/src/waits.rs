@@ -448,6 +448,11 @@ impl Live {
         live
     }
 
+    #[cfg(unix)]
+    pub(crate) fn file(&self) -> Option<&std::path::Path> {
+        self.file.as_deref()
+    }
+
     /// Also waits that a table may not have.
     #[cfg(all(unix, test))]
     pub(crate) fn set(&self, in_force: Waits) {

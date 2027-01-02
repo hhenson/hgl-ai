@@ -977,7 +977,9 @@ fn host_a(root: &std::path::Path) -> Settings {
     cfg
 }
 
-/// hgl-ai#4090: the host file has a bad table, and a request waits already.
+/// hgl-ai#4090: the host file has a bad `[builder.waits]` table, and a request waits already.
+/// `restore_waits` finishes before `up`, while the kit's standby returns requests after
+/// `[kit] return_after_s`.
 #[tokio::test(start_paused = true)]
 async fn a_standby_returns_its_first_request_after_the_last_good_wait() {
     use hgl_ai_kit::hub::memory::Ev;
@@ -985,9 +987,14 @@ async fn a_standby_returns_its_first_request_after_the_last_good_wait() {
     hub.unit("bridge", "bridge", true);
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("host.toml");
-    std::fs::write(&file, "[builder.waits]\nstandby_return = '0s'\n").unwrap();
+    std::fs::write(
+        &file,
+        "[kit]\nreturn_after_s = 9\n[builder.waits]\nstandby_return = '0s'\n",
+    )
+    .unwrap();
     let mut cfg = host_a(root.path());
     cfg.waits = Live::of(file);
+    let waits = cfg.waits.clone();
     let lock = root.path().join("builder.lock");
     let _other = crate::lock::FileLock::try_lock(&lock).unwrap().unwrap();
     let builder = Arc::new(hub.connect("builder.host-a"));
@@ -1021,6 +1028,7 @@ async fn a_standby_returns_its_first_request_after_the_last_good_wait() {
         () = hub.until(|h| !h.events(&place).is_empty()) => {}
     }
     let wait = std::time::Duration::from_secs(9);
+    assert_eq!(waits.get().standby_return, wait);
     assert_eq!(hub.events(&place), [Ev::Nak(wait)]);
     asked.abort();
 }

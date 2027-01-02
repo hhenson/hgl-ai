@@ -1,23 +1,40 @@
-//! Exclusive `flock` locks on files: one builder taking a label's jobs on a host, one
-//! git operation at a time on a shared clone, a run or a cache slot held by the process
-//! using it (hgl-ai#1122). Released when dropped, by an explicit
-//! `LOCK_UN`: a `flock` belongs to the open file description, and a child forked by
-//! any thread holds a copy of it until `exec`, so closing the file alone does not
-//! release it then.
+//! File locks between builders on one host: one git operation at a time on a shared clone,
+//! a cache slot or checkout marker held by the process using it (hgl-ai#1122). Exclusive locks
+//! delegate to [`hgl_ai_kit::standby::lock::Lock`]; `builder.lock` itself is held by
+//! [`hgl_ai_kit::standby::post`].
 
-use std::os::unix::io::AsRawFd;
+use hgl_ai_kit::standby::lock::Lock;
+use std::fs::{File, TryLockError};
+use std::io;
 use std::path::Path;
 
-pub struct FileLock(std::fs::File);
+/// A shared hold (`LOCK_SH`); exclusive locks use the kit's [`Lock`].
+struct SharedLock(File);
 
-impl Drop for FileLock {
+impl Drop for SharedLock {
     fn drop(&mut self) {
-        // SAFETY: a valid descriptor. Unlocks the description, whoever else holds a copy.
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        // Explicit unlock even if a child forked by another thread still holds the descriptor.
+        let _ = self.0.unlock();
     }
 }
 
-fn open(path: &Path) -> std::io::Result<std::fs::File> {
+enum Held {
+    Exclusive(Lock),
+    Shared(SharedLock),
+}
+
+impl Held {
+    fn file(&self) -> &File {
+        match self {
+            Self::Exclusive(lock) => lock.file(),
+            Self::Shared(lock) => &lock.0,
+        }
+    }
+}
+
+pub struct FileLock(Held);
+
+fn open(path: &Path) -> io::Result<File> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -29,92 +46,89 @@ fn open(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-pub(crate) fn open_existing(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+fn open_existing(path: &Path) -> io::Result<Option<File>> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(path);
     match file {
         Ok(f) => Ok(Some(f)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-/// Whether `f` has its lock now.
-fn try_flock(f: &std::fs::File) -> std::io::Result<bool> {
-    try_flock_as(f, libc::LOCK_EX)
-}
-
-fn try_flock_as(f: &std::fs::File, kind: libc::c_int) -> std::io::Result<bool> {
-    // SAFETY: a valid descriptor.
-    if unsafe { libc::flock(f.as_raw_fd(), kind | libc::LOCK_NB) } == 0 {
-        return Ok(true);
-    }
-    let e = std::io::Error::last_os_error();
-    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-        Ok(false)
-    } else {
-        Err(e)
+fn acquire_shared(file: File, wait: bool) -> io::Result<Option<SharedLock>> {
+    loop {
+        let res = if wait {
+            file.lock_shared().map_err(TryLockError::Error)
+        } else {
+            file.try_lock_shared()
+        };
+        match res {
+            Ok(()) => return Ok(Some(SharedLock(file))),
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
     }
 }
 
 impl FileLock {
     /// [`FileLock::try_lock`] on `file`, which the caller opened. Without the lock it is
     /// there for the next try.
-    pub(crate) fn try_file(file: &mut Option<std::fs::File>) -> std::io::Result<Option<FileLock>> {
-        let held = file.as_ref().map(try_flock).transpose()? == Some(true);
-        Ok(file.take_if(|_| held).map(FileLock))
+    pub(crate) fn try_file(file: &mut Option<File>) -> io::Result<Option<FileLock>> {
+        let Some(f) = file.as_ref() else {
+            return Ok(None);
+        };
+        let Some(lock) = Lock::acquire(f.try_clone()?, false)? else {
+            return Ok(None);
+        };
+        *file = None;
+        Ok(Some(FileLock(Held::Exclusive(lock))))
     }
 
     /// Take it, or `None` when another process (or handle) holds it.
-    pub fn try_lock(path: &Path) -> std::io::Result<Option<FileLock>> {
-        let f = open(path)?;
-        Ok(try_flock(&f)?.then(|| FileLock(f)))
+    pub fn try_lock(path: &Path) -> io::Result<Option<FileLock>> {
+        Ok(Lock::acquire(open(path)?, false)?.map(|lock| FileLock(Held::Exclusive(lock))))
     }
 
     /// [`FileLock::try_lock`] on a file that exists: `None` also when there is none. A
     /// file listed a moment ago and removed since is not made again.
-    pub fn try_lock_existing(path: &Path) -> std::io::Result<Option<FileLock>> {
-        Self::try_existing(path, libc::LOCK_EX)
-    }
-
-    /// The same for a shared hold, which only an exclusive one refuses.
-    pub(crate) fn try_shared_existing(path: &Path) -> std::io::Result<Option<FileLock>> {
-        Self::try_existing(path, libc::LOCK_SH)
-    }
-
-    fn try_existing(path: &Path, kind: libc::c_int) -> std::io::Result<Option<FileLock>> {
+    pub fn try_lock_existing(path: &Path) -> io::Result<Option<FileLock>> {
         let Some(f) = open_existing(path)? else {
             return Ok(None);
         };
-        Ok(try_flock_as(&f, kind)?.then(|| FileLock(f)))
+        Ok(Lock::acquire(f, false)?.map(|lock| FileLock(Held::Exclusive(lock))))
     }
 
-    /// Let the lock go and keep the file open.
-    pub(crate) fn into_file(self) -> std::io::Result<std::fs::File> {
-        self.0.try_clone()
+    /// The same for a shared hold, which only an exclusive one refuses.
+    pub(crate) fn try_shared_existing(path: &Path) -> io::Result<Option<FileLock>> {
+        let Some(f) = open_existing(path)? else {
+            return Ok(None);
+        };
+        Ok(acquire_shared(f, false)?.map(|lock| FileLock(Held::Shared(lock))))
     }
 
     /// Another descriptor of the same open file, as a forked child has.
     #[cfg(test)]
-    pub(crate) fn copy(&self) -> std::fs::File {
-        self.0.try_clone().unwrap()
+    pub(crate) fn copy(&self) -> File {
+        self.0.file().try_clone().unwrap()
     }
 
     /// Replace the locked file's contents (what other processes read beside the lock).
-    pub fn rewrite(&self, bytes: &[u8]) -> std::io::Result<()> {
+    pub fn rewrite(&self, bytes: &[u8]) -> io::Result<()> {
         use std::io::{Seek, Write};
-        let mut f = &self.0;
+        let mut f = self.0.file();
         f.set_len(0)?;
         f.seek(std::io::SeekFrom::Start(0))?;
         f.write_all(bytes)
     }
 
     /// Read a bounded value from the same file descriptor that holds the lock.
-    pub(crate) fn read(&self, limit: u64) -> std::io::Result<String> {
+    pub(crate) fn read(&self, limit: u64) -> io::Result<String> {
         use std::io::{Read, Seek, SeekFrom};
-        let mut file = &self.0;
+        let mut file = self.0.file();
         file.seek(SeekFrom::Start(0))?;
         let mut text = String::new();
         file.take(limit).read_to_string(&mut text)?;
@@ -125,7 +139,7 @@ impl FileLock {
     /// stale lock file and created a new one there since it was opened.
     pub fn is_at(&self, path: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
-        match (self.0.metadata(), std::fs::metadata(path)) {
+        match (self.0.file().metadata(), std::fs::metadata(path)) {
             (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
             _ => false,
         }
@@ -133,28 +147,19 @@ impl FileLock {
 
     /// A shared hold, waited for: any number of processes hold it at once, and an
     /// exclusive [`FileLock::try_lock_existing`] fails while one does.
-    pub fn shared(path: &Path) -> std::io::Result<FileLock> {
-        let f = open(path)?;
-        loop {
-            // SAFETY: a valid descriptor.
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH) } == 0 {
-                return Ok(FileLock(f));
-            }
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::EINTR) {
-                return Err(e);
-            }
-        }
+    pub fn shared(path: &Path) -> io::Result<FileLock> {
+        let lock = acquire_shared(open(path)?, true)?.expect("waited for");
+        Ok(FileLock(Held::Shared(lock)))
     }
 
     /// [`FileLock::lock`] for a file that others remove when nobody holds it: `path` names
     /// the locked file at the return.
-    pub fn lock_file(path: &Path) -> std::io::Result<FileLock> {
+    pub fn lock_file(path: &Path) -> io::Result<FileLock> {
         lock_named(path, Self::lock)
     }
 
     /// Wait for it.
-    pub fn lock(path: &Path) -> std::io::Result<FileLock> {
+    pub fn lock(path: &Path) -> io::Result<FileLock> {
         Self::lock_open(open(path)?)
     }
 
@@ -162,31 +167,23 @@ impl FileLock {
     pub(crate) fn lock_waiting<G>(
         path: &Path,
         waiting: impl FnOnce() -> G,
-    ) -> std::io::Result<FileLock> {
+    ) -> io::Result<FileLock> {
         let f = open(path)?;
-        if try_flock(&f)? {
-            return Ok(FileLock(f));
+        if let Some(lock) = Lock::acquire(f.try_clone()?, false)? {
+            return Ok(FileLock(Held::Exclusive(lock)));
         }
         let _wait = waiting();
         Self::lock_open(f)
     }
 
     /// Wait for the lock on a file that the caller opened.
-    pub(crate) fn lock_open(f: std::fs::File) -> std::io::Result<FileLock> {
-        loop {
-            // SAFETY: a valid descriptor.
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                return Ok(FileLock(f));
-            }
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::EINTR) {
-                return Err(e);
-            }
-        }
+    pub(crate) fn lock_open(f: File) -> io::Result<FileLock> {
+        let lock = Lock::acquire(f, true)?.expect("waited for");
+        Ok(FileLock(Held::Exclusive(lock)))
     }
 
     /// [`FileLock::lock`] on a file that exists. `None`: there is none.
-    pub(crate) fn lock_existing(path: &Path) -> std::io::Result<Option<FileLock>> {
+    pub(crate) fn lock_existing(path: &Path) -> io::Result<Option<FileLock>> {
         match open_existing(path)? {
             Some(f) => Self::lock_open(f).map(Some),
             None => Ok(None),
@@ -199,20 +196,20 @@ impl FileLock {
 /// and so is a lock in it.
 pub(crate) async fn apart<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
-) -> std::io::Result<T> {
+) -> io::Result<T> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("lock".into())
         .spawn(move || drop(tx.send(work())))?;
-    rx.await.map_err(std::io::Error::other)
+    rx.await.map_err(io::Error::other)
 }
 
 /// Take the lock on `path` with `lock` until `path` names the locked file: another process
 /// can have locked and removed the file between its creation and the lock.
 pub(crate) fn lock_named(
     path: &Path,
-    mut lock: impl FnMut(&Path) -> std::io::Result<FileLock>,
-) -> std::io::Result<FileLock> {
+    mut lock: impl FnMut(&Path) -> io::Result<FileLock>,
+) -> io::Result<FileLock> {
     loop {
         let held = lock(path)?;
         if held.is_at(path) {
@@ -262,13 +259,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("a.lock");
         let a = FileLock::try_lock(&p).unwrap().unwrap();
-        // SAFETY: a valid descriptor; the copy is closed below.
-        let copy = unsafe { libc::dup(a.0.as_raw_fd()) };
-        assert!(copy >= 0);
+        let _copy = a.copy();
         drop(a);
-        let taken = FileLock::try_lock(&p).unwrap().is_some();
-        // SAFETY: the copy made above.
-        unsafe { libc::close(copy) };
-        assert!(taken);
+        assert!(FileLock::try_lock(&p).unwrap().is_some());
     }
 }

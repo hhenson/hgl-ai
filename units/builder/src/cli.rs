@@ -288,23 +288,29 @@ pub(crate) async fn serve(
     // Deploy takes a new version only from an `up` with the boot that its agent read.
     let boot = way::boot().context("cannot read boot")?;
     std::fs::create_dir_all(&cfg.root)?;
-    let path = cfg.root.join("builder.lock");
-    let lock = crate::lock::FileLock::try_lock(&path)?;
+    let post = hgl_ai_kit::standby::post(&cfg.root, "builder")?;
+    let serving = matches!(post, hgl_ai_kit::standby::Post::Serving(_));
     check_identity(h.as_ref(), &cfg)?;
     let (host, waits) = (cfg.host.clone(), cfg.waits.clone());
     // Before the service starts, which can be given a request to return at once.
     restore_waits(h.as_ref(), &host, &waits).await?;
-    if lock.is_some() {
+    if serving {
         // Before `up` goes out, so a handover ordered after this start is not consumed.
         clear_handover(h.as_ref(), &key).await?;
     } else {
         tracing::info!("standby: another builder has builder.lock");
     }
-    let (hub, open) = standby::hub(h.clone(), waits.clone(), lock.is_some());
-    let unit = standby::Late::new(lock.is_some());
+    let (open, live) = tokio::sync::watch::channel(false);
+    let unit = standby::Late::new(serving);
+    let host_file = waits
+        .file()
+        .map(std::path::Path::to_owned)
+        .unwrap_or_else(|| cfg.root.join("host.toml"));
     let start = || {
-        Builder::service(hub.clone())
+        Builder::service(h.clone())
             .boot(boot, Some(&host))
+            .host_file(&host_file)
+            .standby(live.clone())
             .start(unit.clone())
     };
     // Health is answered during startup too, before the lane ends what was left
@@ -314,10 +320,10 @@ pub(crate) async fn serve(
     let clock = h.clock();
     let begun = {
         let begin = async {
-            let lock = match lock {
-                Some(lock) => lock,
-                None => {
-                    let lock = standby::lock(path).await?;
+            let lock = match post {
+                hgl_ai_kit::standby::Post::Serving(lock) => lock,
+                hgl_ai_kit::standby::Post::Standby(waiting) => {
+                    let lock = waiting.taken().await?;
                     tracing::info!("builder.lock is free: taking work");
                     unit.starting();
                     // The outgoing owner may have published a newer baseline while we waited.
