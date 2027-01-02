@@ -57,7 +57,8 @@ Two exceptions, each by a ruling of the operator:
   v2, v4, v6 and v9, until the hub holds none of the first three. That day is 14 days, the age
   of the stream `EVT`, after the watcher that writes v9 alone is installed.
   `units/checks/version-exceptions.tsv` carries the row for `version-limit`.
-  hgl-ai#8518 records the date, deletes the old versions and then removes both exceptions.
+  hgl-ai#8518 records the date, deletes the old versions and then removes this exception
+  and that row.
 - By the ruling on hgl-ai#8448 (q-02b5e38d) work of main has a version of its own of
   `doc.builder.build`, v7, and of `evt.tester.run`, v4. Other builds and runs keep theirs.
   hgl-ai#8517 ends it.
@@ -1634,8 +1635,9 @@ The ids in the examples come from these outcome ids, hashed as UTF-8 with no new
 - Skipped, not-run and stopped work neither starts nor ends a streak.
   Nor does an outcome of an older main than the newest one counted for the same unit, pair
   and kind of outcome (`build` and `test` keep their newest main apart, by `main_place`).
-  Where the order to that newest main is unknown, a pass changes nothing and does not
-  advance the newest main; a failure is still told if no streak is open for that step or
+  Where the order to that newest main is unknown, the outcome does not become the newest
+  main counted.
+  A pass then changes nothing; a failure is still told if no streak is open for that step or
   test, with the first line saying that the order is unknown.
   After a forced push to a new line (`doc.builder.main-line.v1`), the first outcome on the
   line that main stands on now becomes the newest main counted, and open streaks go on.
@@ -1699,8 +1701,9 @@ tree, no round end, and a new session. The note gives the controller no new righ
    Every bridge that can serve the controller, also after a move, must have both installed.
    State and the other readers of `evt.coordinator.decision.v2` must take a decision without
    an issue and make no task of it.
-3. Only once step 2 is installed everywhere does the coordinator publish the decision and
-   send the note (hgl-ai#7984), since a note sent earlier would only fail its turn.
+3. The coordinator publishes the decision and sends the note (landed with hgl-ai#7984).
+   It does not check step 2, so that coordinator is installed only once step 2 is installed
+   everywhere, since a note sent earlier would only fail its turn.
 
 ## Named steps on main
 

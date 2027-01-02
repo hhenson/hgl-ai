@@ -17,7 +17,7 @@
       "properties": {
         "exit": {"const": 0},
         "result": {
-          "description": "The ask as the role took it; its fields differ by the role of the turn. A debugger's has `tests`, `times` and `custom`, as named. An implementor's has `unit`, `platform`, `arch`, and `test` with `--tests` or `steps` without (or both with `--steps` and `--tests`), as the role chose them from the checkout, also where the caller named none; with `--at` it also has `at`, the full commit ID. For `repository`, `platform` and `arch` can be absent: the builder then chooses. The round end chooses again at the pushed head (or at `at` with `--at`).",
+          "description": "The ask as the role took it; its fields differ by the role of the turn. A debugger's has `tests`, `times` and `custom`, as named. An implementor's has `unit`, `platform`, `arch`, and `test` with `--tests` or `steps` without (or both with `--steps` and `--tests`), as the role chose them from the checkout, also where the caller named none; with `--steps` it also has `worktree_trigger` (\"manual\"), and with `--at` it also has `at`, the full commit ID. For `repository`, `platform` and `arch` can be absent: the builder then chooses. The round end chooses again at the pushed head (or at `at` with `--at`).",
           "type": "object",
           "properties": {
             "deferred": {
@@ -38,9 +38,13 @@
               "enum": ["x86_64", "aarch64"]
             },
             "steps": {
-              "description": "The implementor's, without `--tests` or with `--steps`: the steps of the build recipe, by name as the checkout's recipe has them or as `--steps` named them. The role does not check the names here.",
+              "description": "The implementor's, without `--tests` or with `--steps`: the steps of the build recipe. Without `--steps` the names are the recipe's and are not checked against a form here; names given with `--steps` are checked against the recipe, and a wrong one is refused.",
               "type": "array",
               "items": {"type": "string"}
+            },
+            "worktree_trigger": {
+              "description": "The implementor's, with `--steps`: runs the named steps under the manual trigger rather than filtering them to pull-request steps.",
+              "const": "manual"
             },
             "at": {
               "description": "The implementor's, with `--at`: the full ID of the branch commit to build and test in place of the branch's head (hgl-ai#8521).",
