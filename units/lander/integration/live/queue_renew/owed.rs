@@ -488,27 +488,7 @@ async fn interrupted_forwards_answer_once_and_doc_keys_from() -> Result<()> {
         Interruption::Garbled("doc.lander.unused"),
     );
 
-    let mut requests = wrapped.requests("lander").await?;
-    let (mut env, body) = Draft::new("req.lander.land", Value::Null)
-        .id("once-1")
-        .stamp("operator", &clock);
-    let subject = "_INBOX.operator.once-1".to_owned();
-    env.until = Some(clock.now() + seconds(60));
-    env.reply = Some(subject.clone());
-    let request = Message {
-        env,
-        body,
-        place: Place::new("REQ", 0),
-    };
-    memory.inject(&request.env.kind, request.encode());
-    let delivery = requests.next().await.unwrap()?;
-    let req = delivery.message.as_ref().unwrap();
-    let first = Reply::value(json!("first")).body(&req.env.id);
-    let second = Reply::value(json!("second")).body(&req.env.id);
-    wrapped.answer_once(req, first.clone()).await?;
-    wrapped.answer_once(req, second).await?;
-    assert_eq!(memory.take_reply(&subject).unwrap().body, first);
-    delivery.ack().await?;
+    crate::forward::answer_once_keeps_the_first_reply(&wrapped, &memory, &clock).await?;
 
     let part = wrapped.doc_keys_from("doc.lander.page.", Some("a")).await?;
     assert_eq!(

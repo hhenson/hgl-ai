@@ -9,6 +9,10 @@ reports any unit that also claims one as a conflict. It passes `help <group> ...
 to the group's owner. An unreadable or invalid manifest stops dispatch
 because it could hide a second owner.
 
+In a turn of roles `HGL_AI_ROLES_CLIENT` is the absolute path of the program that serves the
+turn (hgl-ai#8575). The front starts it for the groups of the unit `roles`. If it cannot be
+started the front says so and starts the installed one. Its own exit status stands.
+
 `hgl-ai health [--json]` is the front's own too. It reports `health.v1` of the
 unit `cli`, with `running_commit` in a stamped build. Its check `groups` is ok
 without a command tree, since deploy starts the program where none is beside

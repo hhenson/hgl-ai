@@ -553,27 +553,7 @@ async fn count_forwards_answer_once_and_doc_keys_from() -> anyhow::Result<()> {
         Arc::default(),
     );
 
-    let mut requests = count.requests("lander").await?;
-    let (mut env, body) = Draft::new("req.lander.land", Value::Null)
-        .id("once-1")
-        .stamp("operator", &clock);
-    let subject = "_INBOX.operator.once-1".to_owned();
-    env.until = Some(clock.now() + chrono::Duration::minutes(1));
-    env.reply = Some(subject.clone());
-    let request = Message {
-        env,
-        body,
-        place: Place::new("REQ", 0),
-    };
-    memory.inject(&request.env.kind, request.encode());
-    let delivery = requests.next().await.unwrap()?;
-    let req = delivery.message.as_ref().unwrap();
-    let first = hgl_ai_kit::Reply::value(json!("first")).body(&req.env.id);
-    let second = hgl_ai_kit::Reply::value(json!("second")).body(&req.env.id);
-    count.answer_once(req, first.clone()).await?;
-    count.answer_once(req, second).await?;
-    assert_eq!(memory.take_reply(&subject).unwrap().body, first);
-    delivery.ack().await?;
+    super::forward::answer_once_keeps_the_first_reply(&count, &memory, &clock).await?;
 
     count.doc_create("doc.lander.page.a", json!(1)).await?;
     count.doc_create("doc.lander.page.b", json!(2)).await?;

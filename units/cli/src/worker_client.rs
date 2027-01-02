@@ -1,6 +1,6 @@
-//! Select the client executable of a local build or test service.
+//! Select the client executable of a local build or test service, or of a turn.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::process::CommandExt as _;
@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::Invocation;
+
+/// Roles names here the program that serves the turn (hgl-ai#8575).
+const ROLES_CLIENT: &str = "HGL_AI_ROLES_CLIENT";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Selection {
@@ -42,8 +45,10 @@ impl Selection {
 
 pub fn execute(root: &Path, run: Invocation<'_>) -> io::Result<i32> {
     let installed = root.join(run.program);
-    let selection = managed_home(root, run.unit, run.group, &installed)
-        .map_or_else(Selection::default, |home| resolve(home, run.unit));
+    let selection = in_turn(run.unit, std::env::var_os(ROLES_CLIENT)).unwrap_or_else(|| {
+        managed_home(root, run.unit, run.group, &installed)
+            .map_or_else(Selection::default, |home| resolve(home, run.unit))
+    });
     Err(selection.execute(
         &installed,
         |program| Command::new(program).args(run.argv).exec(),
@@ -55,6 +60,17 @@ pub fn execute(root: &Path, run: Invocation<'_>) -> io::Result<i32> {
             );
         },
     ))
+}
+
+/// The client of the turn that this command is in. It lives as long as the turn's run.
+fn in_turn(unit: &str, client: Option<OsString>) -> Option<Selection> {
+    let client = client
+        .map(PathBuf::from)
+        .filter(|path| unit == "roles" && path.is_absolute())?;
+    Some(Selection {
+        serving: [Some(client), None],
+        ..Selection::default()
+    })
 }
 
 fn managed_home<'a>(root: &'a Path, unit: &str, group: &str, installed: &Path) -> Option<&'a Path> {
@@ -330,6 +346,18 @@ mod tests {
         fs::remove_dir(home.join("queue-bridge")).unwrap();
         fs::write(&installed, b"#!/bin/sh").unwrap();
         assert_eq!(managed_home(&root, "builder", "build", &installed), None);
+    }
+
+    #[test]
+    fn a_turn_names_the_client_of_roles_alone() {
+        let named = |unit, path: &str| in_turn(unit, Some(path.into()));
+        let selection = named("roles", "/turn/client").unwrap();
+        assert_eq!(selection.serving, [Some("/turn/client".into()), None]);
+        assert!(selection.paired_fallback.is_none() && !selection.warn);
+        assert_eq!(named("builder", "/turn/client"), None);
+        assert_eq!(named("roles", "client"), None);
+        assert_eq!(named("roles", ""), None);
+        assert_eq!(in_turn("roles", None), None);
     }
 
     #[test]

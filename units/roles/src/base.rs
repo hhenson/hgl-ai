@@ -233,11 +233,11 @@ pub async fn load(
     // The turn runs once, so nothing was set before.
     let _ = j.figures.set(rules["roles"].clone());
     if !rules.is_null() {
-        let hosts = rules["builder"]["test_slots"].as_object();
-        let mut hosts = hosts.into_iter().flat_map(|hosts| hosts.values());
-        let _ = j
-            .places
-            .set(hosts.any(|repos| repos[j.repo()].as_u64().is_some_and(|n| n > 0)));
+        let slots = &rules["builder"]["test_slots"];
+        let has = |repos: &Value| repos[j.repo()].as_u64().is_some_and(|n| n > 0);
+        let mut hosts = slots.as_object().into_iter().flat_map(|all| all.values());
+        let _ = j.places.set(hosts.any(has));
+        let _ = j.own_places.set(has(&slots[&j.binding.host]));
     }
     if !base.unknown() {
         base.layers = wanted(j, &rules, extra);

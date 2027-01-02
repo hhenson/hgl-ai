@@ -4,6 +4,7 @@ use serde_json::json;
 
 const OLD: &str = "20261220T010000Z-host-a-1";
 const NEW: &str = "20261220T020000Z-host-a-2";
+const NONE: &[Message] = &[];
 
 fn hub() -> MemoryHub {
     let (hub, _) = MemoryHub::scripted();
@@ -119,7 +120,7 @@ async fn a_topics_turn_and_a_running_one_count_unless_they_could_not_write() {
         save(&hub, "topic.controller.demo.12", value).await;
         let lost = lost(&hub, &[(1, 1)]).await;
         let turns = read(&hub, &lost).await;
-        assert_eq!(unproved(&lost, &turns, &[]).is_some(), counts, "{turns:?}");
+        assert_eq!(unproved(&lost, &turns, NONE).is_some(), counts, "{turns:?}");
         // The start of a turn of the same id in another seat is not its own.
         started(&hub, "20261220T000000Z-host-a-0", "topic").await;
         let other = [started(&hub, NEW, "worker").await];
@@ -133,13 +134,13 @@ async fn a_topics_turn_and_a_running_one_count_unless_they_could_not_write() {
 async fn nothing_is_proved_by_other_documents_or_unreadable_ones() {
     let hub = hub();
     let known = lost(&hub, &[(1, 1)]).await;
-    assert_eq!(unproved(&known, &read(&hub, &known).await, &[]), None);
+    assert_eq!(unproved(&known, &read(&hub, &known).await, NONE), None);
 
     let unsaved = Lost {
         seats: None,
         ..known.clone()
     };
-    let why = unproved(&unsaved, &read(&hub, &unsaved).await, &[]).unwrap();
+    let why = unproved(&unsaved, &read(&hub, &unsaved).await, NONE).unwrap();
     assert!(why.ends_with("nothing lands"), "{why}");
 
     // Another seat's document, and one that breaks its schema.
@@ -176,7 +177,7 @@ async fn a_renewed_document_is_read_only_if_every_rewrite_kept_its_turns() {
         let lost = lost(&hub, &[(1, 1)]).await;
         let turns = read(&hub, &lost).await;
         // Its turn still has to be shown to have begun after the loss.
-        assert!(unproved(&lost, &turns, &[]).unwrap().contains(NEW));
+        assert!(unproved(&lost, &turns, NONE).unwrap().contains(NEW));
         started(&hub, OLD, "worker").await;
         let own = [started(&hub, NEW, "worker").await];
         assert_eq!(unproved(&lost, &turns, &own), None);
@@ -186,7 +187,7 @@ async fn a_renewed_document_is_read_only_if_every_rewrite_kept_its_turns() {
         save(&hub, "worker.impl.demo.12", renewed(whole)).await;
         let lost = lost(&hub, &[(1, 1)]).await;
         let turns = read(&hub, &lost).await;
-        let why = unproved(&lost, &turns, &[]).unwrap();
+        let why = unproved(&lost, &turns, NONE).unwrap();
         assert!(why.contains("worker.impl.demo.12 cannot be read"), "{why}");
         assert!(why.ends_with("nothing lands"), "{why}");
     }
@@ -248,7 +249,7 @@ async fn a_seat_document_with_a_refused_end_is_read_as_any_other() {
     let crashed = ended(json!({"kind":"crashed","why":"push refused"}));
     let other = writing(&crashed, "worker.impl.demo.12").unwrap();
     assert_eq!(turns.as_ref().unwrap(), &other);
-    assert!(unproved(&lost, &turns, &[]).unwrap().contains(NEW));
+    assert!(unproved(&lost, &turns, NONE).unwrap().contains(NEW));
     started(&hub, OLD, "worker").await;
     let own = [started_as(&hub, NEW, "worker", 3).await];
     assert_eq!(unproved(&lost, &turns, &own), None);
