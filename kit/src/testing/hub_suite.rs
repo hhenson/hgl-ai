@@ -34,9 +34,15 @@ pub trait Fixture: Send + Sync {
     async fn inject_note(&self, subject: &str, note: &Message);
     /// Store `bytes` as they are, under no id that the hub knows a repeat by.
     async fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place;
-    /// Store a pass of `request` to `host` as an older router did: with the legacy
-    /// `pass:<kind>:<id>` duplicate key and no request sequence or acceptance time.
-    async fn inject_legacy_pass(&self, request: &Message, host: &str) -> SendReceipt;
+    /// Store a request on `subject` under duplicate key `msg_id`, with no request
+    /// sequence or acceptance time (e.g. a legacy `pass:<kind>:<id>` from an older router).
+    async fn inject_request_with_id(
+        &self,
+        subject: &str,
+        id: &str,
+        msg_id: &str,
+        bytes: Vec<u8>,
+    ) -> SendReceipt;
     /// Store `reply` on `subject` as an older program does: with the binding of its
     /// request and without the sequence.
     async fn inject_reply(&self, subject: &str, binding: &str, reply: &Message);
@@ -99,8 +105,14 @@ impl Fixture for Memory {
         self.hub.inject(subject, bytes)
     }
 
-    async fn inject_legacy_pass(&self, request: &Message, host: &str) -> SendReceipt {
-        self.hub.inject_legacy_pass(request, host)
+    async fn inject_request_with_id(
+        &self,
+        subject: &str,
+        id: &str,
+        msg_id: &str,
+        bytes: Vec<u8>,
+    ) -> SendReceipt {
+        self.hub.inject_request_with_id(subject, id, msg_id, bytes)
     }
 
     async fn inject_reply(&self, subject: &str, binding: &str, reply: &Message) {
@@ -1835,6 +1847,17 @@ async fn hears_older_programs(f: &dyn Fixture) {
     // sequence-tagged ID. Both copies reach the destination; `answer_once` preserves
     // the first reply in either order, even when the untagged reply predates the new
     // pass copy, without blocking a later record under the same ID.
+    let legacy_pass = async |req: &Message, host: &str| {
+        let pass = req.to_host(host).unwrap();
+        let key = format!("pass:{}:{}", pass.env.kind, pass.env.id);
+        f.inject_request_with_id(
+            &pass.env.request_subject(),
+            &pass.env.id,
+            &key,
+            pass.encode(),
+        )
+        .await
+    };
     let long_until = || f.clock().now() + chrono::Duration::minutes(10);
     {
         let id = "older-pass-retry-old-first";
@@ -1844,9 +1867,9 @@ async fn hears_older_programs(f: &dyn Fixture) {
             let original = next(&mut shared).await;
             let orig_place = original.place().clone();
             let req = original.message.as_ref().unwrap();
-            let old_sent = f.inject_legacy_pass(req, "host-b").await;
+            let old_sent = legacy_pass(req, "host-b").await;
             assert!(!old_sent.duplicate);
-            let old_dup = f.inject_legacy_pass(req, "host-b").await;
+            let old_dup = legacy_pass(req, "host-b").await;
             assert!(old_dup.duplicate && old_dup.place == old_sent.place);
             // Lost ack on the old router: the original is redelivered.
             original.nak(Duration::ZERO).await.unwrap();
@@ -1928,7 +1951,7 @@ async fn hears_older_programs(f: &dyn Fixture) {
             let original = next(&mut shared).await;
             let orig_place = original.place().clone();
             let req = original.message.as_ref().unwrap();
-            let old_sent = f.inject_legacy_pass(req, "host-b").await;
+            let old_sent = legacy_pass(req, "host-b").await;
             assert!(!old_sent.duplicate);
             original.nak(Duration::ZERO).await.unwrap();
 

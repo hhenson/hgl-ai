@@ -1005,27 +1005,30 @@ impl MemoryHub {
         place
     }
 
-    /// Store a pass as an older router did: with the legacy `pass:<kind>:<id>` duplicate
-    /// key and no original sequence or acceptance time.
-    pub fn inject_legacy_pass(&self, request: &Message, host: &str) -> SendReceipt {
-        let pass = request.to_host(host).expect("passable request");
-        let subject = pass.env.request_subject();
-        let key = (REQUESTS, format!("pass:{}:{}", pass.env.kind, pass.env.id));
+    /// Store a request on `subject` under duplicate key `msg_id`, with no original
+    /// sequence or acceptance time (e.g. a pass from an older router).
+    pub fn inject_request_with_id(
+        &self,
+        subject: &str,
+        id: &str,
+        msg_id: &str,
+        bytes: Vec<u8>,
+    ) -> SendReceipt {
+        let key = (REQUESTS, msg_id.to_owned());
         let receipt = {
             let mut state = self.lock();
             let now = self.clock.now();
             if let Some((place, _)) = state.known(&key, now) {
                 SendReceipt {
-                    id: pass.env.id,
+                    id: id.to_owned(),
                     place,
                     duplicate: true,
                 }
             } else {
-                let stored =
-                    state.store(&subject, pass.encode(), REQUESTS, None, now, (None, None));
+                let stored = state.store(subject, bytes, REQUESTS, None, now, (None, None));
                 state.keep_id(key, &stored);
                 SendReceipt {
-                    id: pass.env.id,
+                    id: id.to_owned(),
                     place: stored.place,
                     duplicate: false,
                 }
