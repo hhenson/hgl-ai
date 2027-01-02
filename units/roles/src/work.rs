@@ -4703,7 +4703,14 @@ fn cleanup_archived(dir: &Path, rec: &mut WorkRecord) -> Result<()> {
     for (name, entry) in entries {
         let path = archive_dir.join(&name);
         match aside::cleanup_archive(&archive_fd, &name, &path, &entry.print)? {
-            aside::ArchiveCleanup::Removed | aside::ArchiveCleanup::Retained => {
+            aside::ArchiveCleanup::Removed => {
+                rec.archived.remove(&name);
+            }
+            aside::ArchiveCleanup::Retained => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "retaining archived original without writer exclusion"
+                );
                 rec.archived.remove(&name);
             }
             aside::ArchiveCleanup::Changed => {

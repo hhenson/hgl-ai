@@ -197,15 +197,15 @@ pub(crate) fn read_regular(p: &Path) -> std::io::Result<String> {
             metadata.len()
         )));
     }
-    let mut text = String::new();
-    (&f).take(MAX_BYTES + 1).read_to_string(&mut text)?;
-    if text.len() as u64 > MAX_BYTES {
-        let size = f.metadata()?.len().max(text.len() as u64);
+    let mut bytes = Vec::new();
+    (&f).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        let size = f.metadata()?.len().max(bytes.len() as u64);
         return Err(std::io::Error::other(format!(
             "file has {size} bytes, over {MAX_BYTES}"
         )));
     }
-    Ok(text)
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 #[cfg(all(test, feature = "integration"))]
