@@ -1,0 +1,25 @@
+{
+  "args": [
+    "--request",
+    "set-branch.json",
+    "--json"
+  ],
+  "request": {
+    "key": "host-a=demo=12",
+    "branch": "v3/q12-task",
+    "user": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      }
+    }
+  },
+  "exit": 1,
+  "result": {
+    "error": "a turn user names its turn",
+    "code": "bad-request"
+  }
+}

@@ -19,7 +19,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.reopen (hgl-ai#4418): `hgl-ai tree reopen KEY --reason TEXT --json`: the way out by hand for a place that its task's end removed: the next `tree make` or `copy` makes it again, in the life that it ended with and on the branch that it had. KEY is the task's whole place, `<host>=<repo>=<issue>`. Refused (`not-on-forge`) while the mark names unsaved work: a salvage file that is still where the removal put it, or a branch tip that no branch on the forge holds. The opening is recorded in the place with its time, its reason and what the mark said, and the next removal's mark keeps it. No v2 source. Level: the task's.",
+  "description": "cmd.tree.reopen (hgl-ai#4418): `hgl-ai tree reopen KEY --reason TEXT [--branch BRANCH] --json`: the way out by hand for a place that its task's end removed: the next `tree make` or `copy` makes it again, in the life that it ended with and on the branch that it had. Added (hgl-ai#8865): `--branch BRANCH` records the forge's currently claimed branch from doc.forge.branch.v1 instead of the stale branch saved in the host's removal mark. The caller matches the document's repo, issue and life before passing it; tree itself reads no hub. Without the option the command keeps its old behavior. The result's `branch` is the branch actually recorded. KEY is the task's whole place, `<host>=<repo>=<issue>`. Refused (`not-on-forge`) while the mark names unsaved work: a salvage file that is still where the removal put it, or a branch tip that no branch on the forge holds. The opening is recorded in the place with its time, its reason and the selected branch with what the mark said, and the next removal's mark keeps it. No v2 source. Level: the task's.",
   "oneOf": [
     {
       "properties": {
@@ -51,7 +51,7 @@
                 "string",
                 "null"
               ],
-              "description": "The branch that the task's tree had; null where the mark names none."
+              "description": "The branch recorded for the reopened tree: the `--branch` argument where given, else the branch that the task's tree had; null where no argument was given and the mark names none."
             },
             "life": {
               "type": "integer",

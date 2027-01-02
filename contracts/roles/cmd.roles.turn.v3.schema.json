@@ -547,6 +547,53 @@
           ],
           "description": "Added (card): a turn the bridge's `ready` override starts; no model runs."
         },
+        "mend": {
+          "type": "object",
+          "description": "Added (hgl-ai#8865): a wrong-branch Ready for the implementor's service to mend at round end, with no note and no model. The bridge supplies the original Ready, its structured refusal and the current doc.forge.branch value; roles reads no hub. Reader checks before any mutation: the role is implementor and target is that task's writable tree; the two env.kind and env.v pairs identify evt.roles.ready.v1 and evt.forge.refused.v1; ready.env.id equals refusal.body.ready; refusal.body.cause is `branch` and refusal.body.to is `worker`; refusal.body.expected_branch and branch.branch are equal and differ from ready.body.branch; ready, refusal and branch all name the same repo and issue; their head and pull request agree where both name one; branch.life equals the request's life, with an absent request life meaning 0; and the request has no notes, override, probe or owed. Any mismatch ends with prep-failed and changes no branch. At round end roles fetches the claimed branch and requires its head to be contained in the Ready's work head. A clean containing checkout is pushed to branch.branch, switched to it and registered through cmd.tree.set-branch.v1 with the turn's own active user. It then emits one evt.roles.ready with the original body and about, except body.branch is branch.branch, under a new envelope id. In particular text, headline, env.about.head, rule and tested are unchanged, so the same passing run and build make this Ready and no tests are selected anew. No other message and no model session is produced. If the claimed branch is not contained in the work, roles emits no Ready and fails once with failure.ready_refused; its head is the work head and its reason names both that head and the claimed branch's head. The bridge does not start another mend for that refusal, and no new Ready exists to trigger one. A dirty checkout, a set-branch refusal or an uncertain push leaves the ordinary round-end debt and switches nothing unless the complete operation can finish safely. The original refusal is never parsed for these facts.",
+          "properties": {
+            "ready": {
+              "type": "object",
+              "description": "The complete refused evt.roles.ready.v1 message, including its envelope. Its body is the source of the new draft; only body.branch changes.",
+              "properties": {
+                "env": {
+                  "type": "object"
+                },
+                "body": {
+                  "$ref": "evt.roles.ready.v1.schema.json"
+                }
+              },
+              "required": [
+                "env",
+                "body"
+              ]
+            },
+            "refusal": {
+              "type": "object",
+              "description": "The complete evt.forge.refused.v1 message that selected this mend. Its expected_branch, ready id, cause and recipient are reader checks, not text to parse.",
+              "properties": {
+                "env": {
+                  "type": "object"
+                },
+                "body": {
+                  "$ref": "../forge/evt.forge.refused.v1.schema.json"
+                }
+              },
+              "required": [
+                "env",
+                "body"
+              ]
+            },
+            "branch": {
+              "$ref": "../forge/doc.forge.branch.v1.schema.json",
+              "description": "The forge's current claimed branch document at the bridge's read. A later turn request carries a fresh value rather than reusing this one."
+            }
+          },
+          "required": [
+            "ready",
+            "refusal",
+            "branch"
+          ]
+        },
         "handoff": {
           "type": "object",
           "properties": {
@@ -910,6 +957,9 @@
             },
             "probe": {
               "type": "null"
+            },
+            "mend": {
+              "type": "null"
             }
           }
         },
@@ -927,6 +977,9 @@
             },
             "owed": {
               "type": "null"
+            },
+            "mend": {
+              "type": "null"
             }
           }
         },
@@ -940,6 +993,9 @@
             },
             "owed": {
               "type": "null"
+            },
+            "mend": {
+              "type": "null"
             }
           },
           "description": "A probe turn: no note."
@@ -951,9 +1007,32 @@
           "properties": {
             "notes": {
               "type": "null"
+            },
+            "mend": {
+              "type": "null"
             }
           },
           "description": "A round end alone: no note and no model."
+        },
+        {
+          "required": [
+            "mend"
+          ],
+          "properties": {
+            "notes": {
+              "type": "null"
+            },
+            "override": {
+              "type": "null"
+            },
+            "probe": {
+              "type": "null"
+            },
+            "owed": {
+              "type": "null"
+            }
+          },
+          "description": "A wrong-branch Ready mend: no note, no model and no other kind of turn. Its result is an ordinary clean or failed turn result. On success its one Ready draft preserves the original head and test evidence; on a non-containing branch it has no Ready draft."
         }
       ]
     },
@@ -1111,7 +1190,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.roles.turn: `roles turn --request FILE --json`: one turn. The turn request in (`request`, the file's contents); soft-limit warnings out and the controller's answers in while it runs (`control`); the checked messages and the turn result out last. Exit 0 where the turn ran, whatever its outcome; exit 1 where the request is missing or bad, with no turn. From v2 RoleService::turn (crates/bridge/src/role_service.rs), an in-process call today. A turn's end has one order, which the bridge keeps (doc.bridge.seat): the outcome is decided there first, then published (evt.bridge.turn), then marked published; it is published once. Every turn ends with the round end, so between turns every tree of a task is clean at a pushed head; the chain of turns that wrote a change, linked by their heads, is what the lander reads. The failure's note `from` is seat-ref.v1: a seat's parts, or v2's written name, which is legacy only (hgl-ai#2465). v3 (hgl-ai#4960): `result.record` is evt.bridge.turn.v3's, whose closed `ending.kind` gains `refused`, so the command takes the next major number; `matched` is doc.bridge.seat.v3's match, v2's ask with the optional `result`. Fields added in v3: `result.failure.ready_refused` (hgl-ai#6597), `request.flow` (hgl-ai#6694), `result.last_message` (hgl-ai#6827), `request.notes[].matched.result` (hgl-ai#6957; its `tree`, `base_sha` and `wall_ms`, hgl-ai#7223), `request.target.resume_head` (hgl-ai#7013), `request.owed.writer` (hgl-ai#2976) and `request.programs` (hgl-ai#7877). v4 has them by reference. Nothing else differs from cmd.roles.turn.v2, which stays while a unit.toml or a schema names it.",
+  "description": "cmd.roles.turn: `roles turn --request FILE --json`: one turn. The turn request in (`request`, the file's contents); soft-limit warnings out and the controller's answers in while it runs (`control`); the checked messages and the turn result out last. Exit 0 where the turn ran, whatever its outcome; exit 1 where the request is missing or bad, with no turn. From v2 RoleService::turn (crates/bridge/src/role_service.rs), an in-process call today. A turn's end has one order, which the bridge keeps (doc.bridge.seat): the outcome is decided there first, then published (evt.bridge.turn), then marked published; it is published once. Every turn ends with the round end, so between turns every tree of a task is clean at a pushed head; the chain of turns that wrote a change, linked by their heads, is what the lander reads. The failure's note `from` is seat-ref.v1: a seat's parts, or v2's written name, which is legacy only (hgl-ai#2465). v3 (hgl-ai#4960): `result.record` is evt.bridge.turn.v3's, whose closed `ending.kind` gains `refused`, so the command takes the next major number; `matched` is doc.bridge.seat.v3's match, v2's ask with the optional `result`. Fields added in v3: `result.failure.ready_refused` (hgl-ai#6597), `request.flow` (hgl-ai#6694), `result.last_message` (hgl-ai#6827), `request.notes[].matched.result` (hgl-ai#6957; its `tree`, `base_sha` and `wall_ms`, hgl-ai#7223), `request.target.resume_head` (hgl-ai#7013), `request.owed.writer` (hgl-ai#2976), `request.programs` (hgl-ai#7877) and `request.mend` (hgl-ai#8865). v4 has them by reference. Nothing else differs from cmd.roles.turn.v2, which stays while a unit.toml or a schema names it.",
   "oneOf": [
     {
       "properties": {
