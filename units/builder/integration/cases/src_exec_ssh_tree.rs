@@ -498,6 +498,8 @@ async fn lost_copy_reply_with_delayed_copy_does_not_fall_back_to_competing_artif
     assert!(lane.exec.unsettled());
 
     // Confirm the delayed copy is still live in its recorded session and nothing was uploaded.
+    // If the detached command exits before reaching `cp`, session-ssh writes `exited <code>`
+    // to the same FIFO so this read never hangs.
     let mut line = String::new();
     BufReader::new(events).read_line(&mut line).unwrap();
     assert_eq!(line.trim(), "started");
