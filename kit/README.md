@@ -41,7 +41,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `windows` | Windows only. Pinned directories and file locks. `job` assigns a waiting worker to a private Job Object with a tree-wide commit limit and drains it before reuse. |
 | `sys` | A command line as data (`Cmd`), and `System`, which runs it or stands in for the host in a test. `RealSystem` is for Unix. `Within` sets a time limit that names its setting. |
 | `tiers` | `integration_items!`, which leaves the integration cases out of the normal harness. |
-| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
+| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied; `waits`, which fail where they do not end. |
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
 `env` and `body`; one it cannot read is acknowledged and stops nothing. `Message::from_value`
@@ -1075,6 +1075,14 @@ refused. `tests/sample_unit` shows both
 tiers. The test target `contracts` checks every example under `contracts/`, and fails
 where that tree is absent. A test lists `contract::common()`, the common contracts of
 the checkout, with its own.
+
+A wait that never ends hangs the test, and with it the step.
+`testing::waits::until(&mut rows, what, is)` waits for a record of a `doc_watch`, and `testing::waits::ends(what, wait)` for anything else.
+At a limit they fail with `what`, the test and the line, and `until` also with the last record that it saw.
+The first limit is a day of Tokio's time: with `start_paused` a wait fails at once when no task can run and no timer is left, and a wait that needs more than a day of paused time fails too.
+The second is 50 seconds of real time, for where a task that can always run or a `spawn_blocking` holds paused time still.
+Where the test's thread is not over 5 seconds after that, as with a `spawn_blocking` that never returns, the whole test program exits with a failure.
+On paused time neither function is for a wait on a thread or a process.
 
 See [Contract fixtures in unit tests](contract-fixtures.md) for tests that run from
 an executable-only pack.
