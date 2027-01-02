@@ -3,14 +3,12 @@ unit = "owner"
 
 [[step]]
 name = "library"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl_ai_owner"
 parser = "cargo"
 time = "10m"
 
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/unit"
 parser = "cargo"
 needs = ["step:library"]

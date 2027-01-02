@@ -3,14 +3,12 @@ unit = "release"
 
 [[step]]
 name = "library"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl_ai_release"
 parser = "cargo"
 time = "10m"
 
 [[step]]
 name = "unit"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/unit"
 parser = "cargo"
 needs = ["step:library"]
@@ -18,7 +16,6 @@ time = "10m"
 
 [[step]]
 name = "prepare"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/prepare"
 parser = "cargo"
 needs = ["step:unit"]
@@ -26,7 +23,6 @@ time = "10m"
 
 [[step]]
 name = "prove"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/prove"
 parser = "cargo"
 needs = ["step:prepare"]
@@ -34,7 +30,6 @@ time = "10m"
 
 [[step]]
 name = "rehearse"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/rehearse"
 parser = "cargo"
 needs = ["step:prove"]
@@ -42,7 +37,6 @@ time = "10m"
 
 [[step]]
 name = "github"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/github"
 parser = "cargo"
 needs = ["step:rehearse"]
@@ -50,7 +44,6 @@ time = "10m"
 
 [[step]]
 name = "sync"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/sync"
 parser = "cargo"
 needs = ["step:github"]
@@ -58,7 +51,6 @@ time = "10m"
 
 [[step]]
 name = "intake"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/intake"
 parser = "cargo"
 needs = ["step:sync"]
@@ -66,7 +58,6 @@ time = "10m"
 
 [[step]]
 name = "stops"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/stops"
 parser = "cargo"
 needs = ["step:intake"]
@@ -74,7 +65,6 @@ time = "10m"
 
 [[step]]
 name = "past"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/past"
 parser = "cargo"
 needs = ["step:stops"]
@@ -82,7 +72,6 @@ time = "10m"
 
 [[step]]
 name = "approval"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/approval"
 parser = "cargo"
 needs = ["step:past"]
@@ -90,7 +79,6 @@ time = "10m"
 
 [[step]]
 name = "publish"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/publish"
 parser = "cargo"
 needs = ["step:approval"]
@@ -98,7 +86,6 @@ time = "10m"
 
 [[step]]
 name = "outcome"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/outcome"
 parser = "cargo"
 needs = ["step:publish"]
@@ -106,7 +93,6 @@ time = "10m"
 
 [[step]]
 name = "contracts"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/contracts"
 parser = "cargo"
 needs = ["step:outcome"]
@@ -114,7 +100,6 @@ time = "10m"
 
 [[step]]
 name = "hosted"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hosted"
 parser = "cargo"
 needs = ["step:contracts"]

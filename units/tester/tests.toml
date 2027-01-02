@@ -3,7 +3,6 @@ unit = "tester"
 
 [[step]]
 name = "engine"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl_ai_tester"
 parser = "cargo"
 time = "20m"
@@ -16,7 +15,6 @@ time = "10m"
 
 [[step]]
 name = "parsers"
-on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/parsers"
 parser = "cargo"
 time = "10m"
