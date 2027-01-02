@@ -90,7 +90,7 @@ operator's `fresh` stay, as do a gate, a Ready and the builds of other roles.
 
 ### No place for an author's build
 
-Ready and gate builds go first, so an author's own build can wait for hours.
+By default `gate`, `ready` and `artifact` builds go before `iterate` (a host's `queue_order` can rank `iterate` ahead while a TEST slot is free), and `builder.test_slots` caps them too, so an author's own build can wait for hours.
 With `waits.author_wait` set, one that is queued for that long ends as `not-run` with the reason `no place on HOST after Ns: hand in, or go on without it`.
 What it waits for does not matter: a place, a TEST slot, its checkout, an input of a release or the end of a drain.
 The time counts from `started_at`, also over a restart and until a host is chosen ([Placement](placement.md#an-authors-own-build)).
