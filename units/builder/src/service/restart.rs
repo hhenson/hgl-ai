@@ -63,8 +63,16 @@ impl Worker {
         self.reclaim_stages(None).await?;
         let history = self.history(h.as_ref()).await?;
         // Before any build starts, so that its steps reserve what former ones used.
-        if let Some(pool) = self.lane.pool() {
-            pool.learn(history.values().map(|doc| &doc.value), &self.lane.cfg.host);
+        if let Some(pool) = self.lane.pool().cloned() {
+            let host = self.lane.cfg.host.clone();
+            let builds: Vec<Value> = history
+                .values()
+                .filter(|doc| doc.value["host"] == host && doc.value["reused"].is_null())
+                .map(|doc| doc.value.clone())
+                .collect();
+            if !builds.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || pool.learn(&builds, &host)).await;
+            }
         }
         if h.host().is_some() {
             self.share_placements(h.as_ref(), None).await?;
