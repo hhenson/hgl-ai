@@ -1214,6 +1214,7 @@ install	owner.receiver.root	none	service	no	rights: local account or filesystem 
 install	owner.receiver.service	type default	service	no	rights: administrator provisioning	install/owner:Receiver
 install	owner.receiver.settings	type default	service	no	rights: administrator provisioning	install/owner:Receiver
 install	owner.receiver.sha256	required	service	no	rights: administrator provisioning	install/owner:Receiver
+install	owner.receiver.shared	empty	service	no	rights: administrator provisioning	install/owner:Receiver
 install	owner.receiver.state	none	service	no	rights: administrator provisioning	install/owner:Receiver
 install	owner.snapshot	type default	service	no	rights: administrator provisioning	install/owner:Plan
 install	owner.snapshot.accept	none	service	no	rights: administrator provisioning	install/owner:Snapshot
