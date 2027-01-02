@@ -62,6 +62,7 @@ impl SeatClaude {
 }
 
 impl Vendor for SeatClaude {
+    // new-copy: exception: required Vendor trait implementation for seat-claude (kit unchanged in hgl-ai#9019).
     const RUNTIME: &'static str = RUNTIME;
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const PROVEN: &[(&str, &str, &str)] = PROVEN;
@@ -112,6 +113,7 @@ impl Vendor for SeatClaude {
         Ok(prompt)
     }
 
+    // new-copy: exception: required Vendor::turn trait implementation for seat-claude (kit unchanged in hgl-ai#9019).
     fn turn(
         &self,
         cfg: &Self::Config,
@@ -130,6 +132,7 @@ impl Vendor for SeatClaude {
         }
     }
 
+    // new-copy: exception: required Vendor trait methods for seat-claude (kit unchanged in hgl-ai#9019).
     fn sign_in(
         &self,
         cfg: &Self::Config,
