@@ -132,6 +132,18 @@ impl Hold {
         self.restart && self.host.as_deref() == Some(host)
     }
 
+    /// Whether this hold applies to the whole of `host` (rather than one seat,
+    /// account, role, task, or the entire fleet).
+    pub fn host_for(&self, host: &str) -> bool {
+        if self.restart {
+            return self.host.as_deref() == Some(host);
+        }
+        if let Some(scope) = &self.covers {
+            return scope["kind"].as_str() == Some("host") && scope["host"].as_str() == Some(host);
+        }
+        self.host.as_deref() == Some(host) && self.seats.is_empty()
+    }
+
     pub fn covers(&self, seat: &SeatConfig, task: &Value) -> bool {
         let host = &seat.binding["host"];
         if !self.restart
@@ -259,15 +271,26 @@ impl Bridge {
             let (seats, holds) = self.seats_from_rules(&doc.value, &pins)?;
             Ok((seats, holds, pins, warning))
         })();
-        let (seats, holds, pins, warning) = match read {
+        let (seats, holds, pins, mut warning) = match read {
             Ok(read) => read,
             Err(error) => {
                 self.state.invalid = true;
                 self.state.rules_error = Some(format!("bridge rules: {error}"));
                 self.retune();
+                self.update_offer();
                 return Ok(());
             }
         };
+        match kit::fleet::Hosts::read(&doc.value) {
+            Ok(hosts) => self.state.hosts = hosts,
+            Err(error) => {
+                let msg = format!("bridge rules: {error}");
+                warning = Some(match warning {
+                    Some(prev) => format!("{prev}; {msg}"),
+                    None => msg,
+                });
+            }
+        }
         self.state.invalid = false;
         self.state.rules_error = warning;
         self.state.model_pins = pins;
@@ -278,6 +301,7 @@ impl Bridge {
         self.state.holds = holds;
         // A restart can be cleared while even the first seat read is pending.
         self.remember_holds().await?;
+        self.update_offer();
         self.assign(seats).await
     }
 

@@ -12,12 +12,12 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::command::{TurnInput, command};
-use super::kept::{self, Kept};
 use super::parser::{Parser, limit_line};
 use super::session::{self, Tag};
 use super::{Config, SECRET_KEYS, UNATTENDED, auth};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
 use hgl_ai_kit::adaptor::capture::Capture;
+use hgl_ai_kit::adaptor::kept::{self, Kept};
 use hgl_ai_kit::adaptor::login::LoginError;
 use hgl_ai_kit::adaptor::proc::{self, Ended};
 use hgl_ai_kit::adaptor::turn::{Parsed, ended};
@@ -50,9 +50,6 @@ pub struct Args {
 /// exit 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Usage(pub String);
-
-pub const USAGE: &str = "usage: seat-agy run --account NAME --serves NAME --binding FILE \
---cwd DIR --model MODEL [--effort E] [--resume SESSION] [--writable DIR]... [--capture] < PROMPT";
 
 impl Args {
     pub fn parse(args: &[String]) -> Result<Self, Usage> {
@@ -271,7 +268,7 @@ fn verify_login(
     }
     let name = auth::token(&native, version)?
         .ok_or_else(|| std::io::Error::other("login is not signed in"))?;
-    session::link_login(&cfg.home, dir, Some(name))
+    session::link_login(&cfg.home, dir, Some(name)).map(|_| ())
 }
 
 /// Send progress as it arrives and return the success flag and final result to the kit.

@@ -1431,6 +1431,23 @@ impl Trees {
         Ok(out)
     }
 
+    /// Raw `git status --porcelain=v1 -z --untracked-files=all --no-renames` matching tree's
+    /// cleanliness check (`clean_head`).
+    pub(crate) fn raw_changed(&self, src: &Path) -> Result<Vec<u8>> {
+        self.git.run_bytes_env(
+            src,
+            args(&[
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+            ]),
+            &[],
+        )
+    }
+
     /// `git status --porcelain -z` of every file.
     fn changed(&self, src: &Path, behind: &Behind) -> Result<Vec<u8>> {
         let mut a = args(&[
@@ -2133,7 +2150,7 @@ impl Trees {
 
     /// Keep the owed commit reachable (`refs/hgl-ai/owed/<local>`), or drop the ref when
     /// nothing is owed.
-    fn keep(&self, src: &Path, local: &str, commit: Option<&str>) -> Result<()> {
+    pub(crate) fn keep(&self, src: &Path, local: &str, commit: Option<&str>) -> Result<()> {
         let r = format!("{OWED_REF}/{local}");
         match commit {
             Some(c) => self.git.run(src, args(&["update-ref", &r, c])).map(|_| ()),
@@ -3817,7 +3834,11 @@ impl Trees {
     /// Origin's branch head, fetched into its tracking ref; `None` when origin has no such
     /// branch. Exact name only. Without the clone lock, which a turn's sandbox cannot
     /// write: the fetch names one ref, and git locks it.
-    async fn origin_head(&self, _file: &TaskFile, branch: &str) -> Result<Option<String>> {
+    pub(crate) async fn origin_head(
+        &self,
+        _file: &TaskFile,
+        branch: &str,
+    ) -> Result<Option<String>> {
         let clone = self.checkout.clone();
         let heads = format!("refs/heads/{branch}");
         let listed = self
@@ -5664,7 +5685,7 @@ fn pathspecs_follow_a_command_only_where_a_path_is_left_out() {
 }
 
 /// `git` arguments with the write-safety settings first.
-fn args(rest: &[&str]) -> Vec<String> {
+pub(crate) fn args(rest: &[&str]) -> Vec<String> {
     SAFE.iter().chain(rest).map(|s| s.to_string()).collect()
 }
 

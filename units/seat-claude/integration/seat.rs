@@ -217,6 +217,7 @@ impl Host {
             json!({"account": account, "binding": binding(number)}),
         );
         assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(out.result()["login_files"], json!([]), "{}", out.stdout);
         PathBuf::from(out.result()["dir"].as_str().unwrap())
     }
 }
@@ -1077,7 +1078,7 @@ fn bad_or_zero_cleanup_and_drain_timeouts_keep_last_good_and_never_stop_turns() 
     let health = h.call(&["health", "--json"], b"");
     assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
     for part in [
-        "cleanup_timeout: must be greater than 0s",
+        "cleanup_timeout: not a positive duration",
         "drain_timeout: not a duration",
         "cleanup_timeout 9s, drain_timeout 4s",
     ] {
@@ -1106,7 +1107,7 @@ fn bad_or_zero_usage_and_login_timeouts_keep_last_good_and_never_stop_commands()
     let health = h.call(&["health", "--json"], b"");
     assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
     for part in [
-        "usage_timeout: must be greater than 0s",
+        "usage_timeout: not a positive duration",
         "login_timeout: not a duration",
         "usage_timeout 45s, login_timeout 600s",
     ] {
@@ -1416,6 +1417,7 @@ async fn a_sign_in_given_up_or_failed_takes_its_cli_and_group_with_it() {
         let cfg = Config::load(&h.host_file, &Default::default()).unwrap();
         let dir = cfg.logins.create("claude-b").unwrap();
         std::fs::write(dir.join("helper"), "").unwrap();
+        fifo(&dir.join("detached"));
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let mut tx = Some(tx);
         let mut shown = Vec::new();
@@ -1460,6 +1462,10 @@ async fn a_sign_in_given_up_or_failed_takes_its_cli_and_group_with_it() {
         assert_eq!(shown.len(), 1);
         assert!(!alive(pid(&dir.join("login.pid"))), "the CLI is gone");
         assert!(!alive(pid(&dir.join("helper.pid"))), "its group is gone");
+        assert!(
+            !alive(pid(&dir.join("detached.pid"))),
+            "its detached helper is gone by marker"
+        );
         assert!(!dir.join(".credentials.json").exists());
         assert!(!sign_in_left(&dir));
     }

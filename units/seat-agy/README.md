@@ -1,7 +1,7 @@
 # seat-agy
 
 Agy implements the nine `cmd.seat.*.v1` commands and has no hub identity.
-The command frame follows seat-claude after #2605. The kit owns the shared
+The kit owns the shared adaptor command frame, bounded child helper, kept settings,
 process, masking, capture, turn, binding and directory logic.
 
 ## One native login
@@ -57,7 +57,8 @@ gained. It opens no other log, and says so when it cannot read one (#7900). It k
 account selection, login directories and credentials are controlled locally.
 
 `where` prepares and returns `<logins>/<account>/sessions/<binding>` (use
-`where`’s answer rather than assembling the path). `<binding>` is the kit’s
+`where`’s answer rather than assembling the path), together with `login_files`
+naming the regular native login files outside `dir` that the run has to read. `<binding>` is the kit’s
 lowercase binding key (`<kind>.<role-or-name>.<repo>.<issue>.<number>`, or
 `control.<name>.<number>`); when the repository name contains uppercase letters,
 the key is lowercased with a `~<mask>` hex suffix encoding the uppercase

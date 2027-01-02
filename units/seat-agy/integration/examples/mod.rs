@@ -3,40 +3,45 @@
 
 use std::path::{Path, PathBuf};
 
+use hgl_ai_kit::adaptor::frame::Frame;
 use hgl_ai_kit::adaptor::login::private_dir;
 use hgl_ai_kit::command::{self, Command as _};
 use hgl_ai_kit::testing::contract;
 use hgl_ai_kit::testing::player::Contracts;
-use hgl_ai_seat_agy::commands::{SeatAgy, VERBS};
+use hgl_ai_seat_agy::commands::SeatAgy;
 use serde_json::{Value, json};
 
 use super::Host;
+
+const VERBS: &[&str] = &[
+    "describe", "login", "run", "usage", "export", "accepts", "import", "where", "forget",
+];
 
 fn roots(host: &Host) -> [PathBuf; 3] {
     let root = host.root.join("contracts");
     [root.join("common"), root.join("seat"), root.join("bridge")]
 }
 
-fn adaptor(host: &Host) -> SeatAgy<'static> {
-    SeatAgy::stand_in(
+fn adaptor(host: &Host, account: &str) -> Frame<SeatAgy> {
+    Frame::new(SeatAgy::stand_in(
         &host.root.join("agy"),
         &host.root.join("logins"),
-        "claude-b",
-    )
+        account,
+    ))
 }
 
 #[test]
 fn seat_contracts() {
     let host = Host::new();
-    let cmd = adaptor(&host);
+    let cmd = adaptor(&host, "claude-b");
     for verb in VERBS {
         assert_eq!(cmd.words(&format!("cmd.seat.{verb}.v1")), [*verb]);
     }
     contract::command(&roots(&host), &host.root.join("unit.toml"), &cmd).assert_clean();
 }
 
-fn play(host: &Host, verb: &str, ex: &Value) -> Value {
-    let cmd = adaptor(host);
+fn play(host: &Host, account: &str, verb: &str, ex: &Value) -> Value {
+    let cmd = adaptor(host, account);
     let mut args = cmd.words(&format!("cmd.seat.{verb}.v1"));
     let flags: Vec<String> = serde_json::from_value(ex["args"].clone()).unwrap();
     args.extend(flags);
@@ -112,6 +117,7 @@ fn reproduces_the_adaptors_examples() {
     let mut contracts = Contracts::open(&roots(&host)).unwrap();
     for (verb, name) in [
         ("where", "where"),
+        ("where", "login-files"),
         ("forget", "usage-error"),
         ("usage", "not-signed-in"),
         ("login", "pasted"),
@@ -132,21 +138,33 @@ fn reproduces_the_adaptors_examples() {
             .find(|e| e.file.ends_with(format!("{name}.json")))
             .unwrap()
             .value;
-        let mut got = play(&host, verb, &expected);
+        let account = expected["request"]["account"]
+            .as_str()
+            .unwrap_or("claude-b");
+        let mut got = play(&host, account, verb, &expected);
         let errors = contracts.check(&id, &got);
         assert!(errors.is_empty(), "{id}/{name}: {got}: {errors:?}");
         if verb == "where" {
             // The example uses a login-relative display name. Check the actual
-            // private directory before spelling it in the example's notation.
+            // private directory and native login files before spelling them in the
+            // example's notation.
             let path = Path::new(got["result"]["dir"].as_str().unwrap());
             assert_eq!(
                 path,
                 host.root
-                    .join("logins/claude-b/sessions/worker.impl.demo.12.2")
+                    .join(format!("logins/{account}/sessions/worker.impl.demo.12.2"))
             );
             assert!(path.is_dir());
+            let native = host.root.join(super::NATIVE);
+            assert_eq!(
+                got["result"]["login_files"],
+                json!([
+                    native.join(super::UNIFIED).to_string_lossy(),
+                    native.join(super::SIDECAR).to_string_lossy(),
+                ])
+            );
             let key = path
-                .strip_prefix(host.root.join("logins/claude-b/sessions"))
+                .strip_prefix(host.root.join(format!("logins/{account}/sessions")))
                 .unwrap()
                 .to_str()
                 .unwrap()
@@ -154,6 +172,12 @@ fn reproduces_the_adaptors_examples() {
                 .unwrap();
             let (seat, number) = key.rsplit_once('.').unwrap();
             got["result"]["dir"] = format!("sessions/{}.{number}", seat.replace('.', "-")).into();
+            if name == "login-files" {
+                got["result"]["login_files"] = json!([
+                    format!("/srv/{account}/{}/{}", super::NATIVE, super::UNIFIED),
+                    format!("/srv/{account}/{}/{}", super::NATIVE, super::SIDECAR),
+                ]);
+            }
         }
         // within compares arrays exactly. Compare each line as an object so a
         // limit can also say rate_limit, preserving the number and order of lines.
