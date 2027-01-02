@@ -941,9 +941,8 @@ esac
         {
             cfg.insert("tree".into(), tree.clone());
         }
-        if host.role == Role::Hub
-            && crate::requests::WORKERS.contains(&name)
-            && let Some(cap) = worker_cap(&host.tables)
+        if crate::requests::WORKERS.contains(&name)
+            && let Some(cap) = worker_cap_for(host.role, &host.tables)
         {
             cfg.insert("cap".into(), cap.into());
         }
@@ -1285,6 +1284,21 @@ pub(crate) fn worker_cap(tables: &toml::Table) -> Option<toml::Table> {
         "unit_places".to_owned(),
         places.clone(),
     )]))
+}
+
+/// `[cap]` carried into a worker's settings file on `role`: on Linux (`Role::Hub`), only
+/// `unit_places` via [`worker_cap`]; on macOS (`Role::Build` / `Role::Single`), the host
+/// file's `[cap]` table (such as `shares_dir` and limits) when non-empty.
+pub(crate) fn worker_cap_for(role: Role, tables: &toml::Table) -> Option<toml::Table> {
+    match role {
+        Role::Hub => worker_cap(tables),
+        Role::Build | Role::Single => tables
+            .get("cap")
+            .and_then(|v| v.as_table())
+            .filter(|t| !t.is_empty())
+            .cloned(),
+        Role::Seat => None,
+    }
 }
 
 /// Whether a replacement of the file at `path` is open that began or ends with `sha`.

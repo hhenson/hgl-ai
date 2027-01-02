@@ -13,6 +13,7 @@ case "$mode" in --dry-run|--check|--apply|--back|--retire-plan) ;; *) exit 1 ;; 
 library=/Library
 parent=@PARENT@
 units=$parent/units
+shares=$parent/cap-shares
 daemons=$library/LaunchDaemons
 rules=/private/etc/sudoers.d
 grant=$rules/hgl-v3-mac-units
@@ -39,6 +40,7 @@ explain() {
         echo "Check retired.json for $lane and the PID of $v2 ($olduser UID $olduid). Require fresh idle heartbeats for every lane of this daemon after retirement."
     fi
     echo "Create or verify $parent and pin this plan."
+    echo "Create or verify $shares for cap admission."
     echo "Place the reviewed installer and helpers under $parent."
     echo "Create or verify hidden @BUILD@ (@BUILD_UID@), extract build.tar as that user and stage build.toml."
     echo "Create or verify hidden @DEPLOY@ (@DEPLOY_UID@), extract deploy.tar as that user and stage deploy.toml."
@@ -87,6 +89,11 @@ file() {
     [ ! -L "$1" ] && [ -f "$1" ] && [ "$(stat -f '%u %Lp %l' "$1")" = "0 $2 1" ] || exit 1
     no_acl "$1"
 }
+check_shares() {
+    [ ! -L "$shares" ] && [ -d "$shares" ] &&
+        [ "$(stat -f '%u %g %Lp' "$shares")" = '0 20 1770' ] || exit 1
+    no_acl "$shares"
+}
 sum() {
     value=$(shasum -a 256 < "$1")
     printf '%s\n' "${value%% *}"
@@ -133,13 +140,14 @@ if exists "$parent"; then
         "$generation") owned=yes ;;
         "$retired")
             case "$mode" in --apply|--check) ;; *) exit 1 ;; esac
-            for name in build deploy build.staged deploy.staged units install helper reboot v2.saved; do
+            for name in build deploy build.staged deploy.staged units cap-shares install helper reboot v2.saved; do
                 if exists "$parent/$name"; then exit 1; fi
             done
             owned=retired ;;
         *) exit 1 ;;
     esac
     if exists "$units"; then protected "$units"; fi
+    if exists "$shares"; then check_shares; fi
     if exists "$parent/install"; then file "$parent/install" 755; fi
     if exists "$parent/undone"; then
         file "$parent/undone" 600
@@ -350,7 +358,7 @@ if [ "$mode" = --retire-plan ]; then
     lock_homes
     archive=$(mktemp -d "$parent/.retired.XXXXXXXX")
     cp "$parent/plan" "$archive/plan"
-    for name in deploy.staged build.staged build deploy install helper reboot; do
+    for name in deploy.staged build.staged build deploy cap-shares install helper reboot; do
         if exists "$parent/$name"; then mv "$parent/$name" "$archive/$name"; fi
     done
     new=$(mktemp "$parent/.plan.XXXXXXXX")
@@ -525,6 +533,14 @@ provision() (
     fi
     file "$parent/$role.staged" 600
 )
+step='cap shares directory'
+if ! exists "$shares"; then
+    new=$(mktemp -d "$parent/.cap-shares.XXXXXXXX")
+    chown 0:20 "$new"
+    chmod 1770 "$new"
+    mv "$new" "$shares"
+fi
+check_shares
 step='build role and private stage'
 provision @BUILD@ @BUILD_UID@ build
 step='deploy role and private stage'
