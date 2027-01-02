@@ -160,11 +160,9 @@ the new set is missing, and one of the tables that was removed is registered aga
 Include the stopped bridge in `SKIP_READERS` for `roll.sh`.
 Use `check` for missing inputs, launch state and health, or `doctor` for
 installer diagnostics. A stop refuses a running adaptor. Repeat stop to
-wait again if the bridge process stays. A launch job that stays `spawn
-scheduled` is only a note once the process and ready file are gone. Tune
-`JOBS`, `START_SECONDS`, `STABLE_SECONDS`, `STOP_SECONDS`, `WAIT_MINUTES`,
-`SETTLE_SECONDS`, `WAIT_SECONDS`, `RETRY_SECONDS` and `MAX_AGE_SECONDS` for
-the installation.
+wait again. Tune `JOBS`, `START_SECONDS`, `STABLE_SECONDS`, `STOP_SECONDS`,
+`WAIT_MINUTES`, `SETTLE_SECONDS`, `WAIT_SECONDS`, `RETRY_SECONDS` and
+`MAX_AGE_SECONDS` for the installation.
 
 ## Local proof
 
