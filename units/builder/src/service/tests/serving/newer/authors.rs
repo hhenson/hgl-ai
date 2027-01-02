@@ -99,27 +99,60 @@ impl Site {
     }
 }
 
+/// Where an author's build is with the list of builds as its wait for a place ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum At {
+    Read,
+    Pause,
+    /// The list is there, and the hub does not take the end of the statement.
+    Clear,
+}
+
 /// hgl-ai#8747
 #[tokio::test(start_paused = true)]
 async fn the_wait_for_the_list_of_builds_counts_as_one_for_a_place() {
-    let mut site = Site::answering(WAIT).await;
-    site.queued(&ask(OLD, HEAD, |_| {})).await;
-    site.unlist(0, 1000);
-    let (worker, h) = (site.worker.clone(), site.h.clone());
-    worker.start_queued(site.h.clone(), OLD).await.unwrap();
-    site.waits(OLD, "its list of builds could not be read whole")
-        .await;
-    site.pauses().await;
-    site.clock.advance(minutes(20));
-    tokio::select! {
-        () = worker.drained() => {}
-        () = site.pauses() => panic!("it waits for the list past its limit"),
+    for at in [At::Read, At::Pause, At::Clear] {
+        let mut site = Site::answering(WAIT).await;
+        site.queued(&ask(OLD, HEAD, |_| {})).await;
+        let worker = site.worker.clone();
+        let waited = Mutex::new(false);
+        let h = Faulty::picked(&site.h, move |call, name, value| {
+            if call != "put" || name != key(OLD) || value["status"] != "queued" {
+                return Fault::No;
+            }
+            let waits = listed::says_wait(value);
+            let clears = std::mem::replace(&mut *waited.lock().unwrap(), true) && !waits;
+            match clears {
+                true => Fault::Away,
+                false => Fault::No,
+            }
+        });
+        let read = site.memory.gate(listed::LIST);
+        if at != At::Read {
+            read.open();
+            site.unlist(0, if at == At::Clear { 1 } else { 1000 });
+        }
+        worker.start_queued(h, OLD).await.unwrap();
+        read.reached().await;
+        if at != At::Read {
+            site.pauses().await;
+        }
+        if at == At::Clear {
+            site.clock.advance(listed::retry());
+            site.pauses().await;
+        }
+        site.clock.advance(minutes(20));
+        tokio::select! {
+            () = worker.drained() => {}
+            () = site.pauses() => panic!("{at:?}: it waits past its limit"),
+        }
+        let row = site.saved(OLD).await;
+        assert_eq!(row["status"], "not-run", "{at:?}: {row}");
+        let waited = if at == At::Clear { 1215 } else { 1200 };
+        let reason = no_place("host-a", Duration::from_secs(waited));
+        assert_eq!(row["reason"], reason, "{at:?}: {row}");
+        site.check_note(OLD, &reason);
     }
-    let row = get(h.as_ref(), OLD).await.unwrap().value;
-    let reason = no_place("host-a", WAIT);
-    assert_eq!(row["status"], "not-run", "{row}");
-    assert_eq!(row["reason"], reason, "{row}");
-    site.check_note(OLD, &reason);
 }
 
 #[tokio::test(start_paused = true)]

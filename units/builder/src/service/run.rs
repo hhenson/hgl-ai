@@ -409,6 +409,12 @@ impl Worker {
         Ok(QueuedAgain.into())
     }
 
+    /// Whether the task of `r` is over, for a build that moved here. The cleanup of the task
+    /// can have looked for its builds here just before that. A later cleanup finds it.
+    pub(super) async fn moved_task_over(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
+        Ok((!r["moved"].is_null() || accepted::is_placed(r)) && self.task_over(h, r).await?)
+    }
+
     /// Why the build `r` must not begin, if it was stopped or its task is over.
     pub(super) async fn stopped(&self, h: &dyn Hub, r: &mut Value) -> Result<Option<String>> {
         if let Some(reason) = cancel::reason(h, r).await? {
@@ -426,9 +432,7 @@ impl Worker {
             r["superseded_by"] = by.into();
             return Ok(Some(reason));
         }
-        // The cleanup of the task can have looked for its builds here just before this one
-        // moved here. A later cleanup finds it.
-        if (!r["moved"].is_null() || accepted::is_placed(r)) && self.task_over(h, r).await? {
+        if self.moved_task_over(h, r).await? {
             r["not_run_cause"] = "ended".into();
             return Ok(Some(absent::TASK_OVER.into()));
         }

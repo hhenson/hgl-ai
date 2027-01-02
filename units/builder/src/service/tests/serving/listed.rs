@@ -4,7 +4,7 @@ use super::*;
 use crate::service::landing::UnitTurn;
 
 const LINT: &str = "[[step]]\nname='lint'\nrun='true'\n";
-const LIST: &str = "newest:doc.builder.build.";
+pub(super) const LIST: &str = "newest:doc.builder.build.";
 
 impl Site {
     /// After `whole` more reads of the list the next `n` are incomplete, as NATS gives them.
@@ -32,14 +32,14 @@ impl Site {
     }
 }
 
-fn retry() -> chrono::Duration {
+pub(super) fn retry() -> chrono::Duration {
     chrono::Duration::from_std(crate::waits::Waits::default().result_retry).unwrap()
 }
 
 const INCOMPLETE: &str =
     "the hub answered, but its list of builds could not be read whole; it is read again";
 
-fn says_wait(row: &Value) -> bool {
+pub(super) fn says_wait(row: &Value) -> bool {
     let reason = row["reason"].as_str().unwrap_or_default();
     reason == INCOMPLETE
         || reason.starts_with("the list of builds could not be read: ")
@@ -200,6 +200,44 @@ async fn a_failed_write_of_the_statement_does_not_end_the_build() {
     }
 }
 
+/// The start has changed the record only here by then: the hub's is not equal to it.
+#[tokio::test(start_paused = true)]
+async fn a_statement_that_the_hub_refused_is_made_again() {
+    let mut site = Site::new(LINT).await;
+    site.submit(FIRST).await;
+    assert_eq!(site.ended(FIRST).await["status"], "pass");
+    site.worker.drained().await;
+    let mut ask = site.ask(SECOND);
+    ask["for"] = FIRST.into();
+    let tries = Arc::new(Mutex::new(0));
+    let seen = tries.clone();
+    let h = Faulty::picked(&site.h, move |call, name, value| {
+        if call != "put" || name != key(SECOND) || !says_wait(value) {
+            return Fault::No;
+        }
+        assert_eq!(value["artifact_source"], FIRST);
+        let mut tries = seen.lock().unwrap();
+        *tries += 1;
+        match *tries {
+            1 => Fault::Away,
+            _ => Fault::No,
+        }
+    });
+    site.unlist(0, 2);
+    site.worker.submit(h, ask).await.unwrap();
+    site.pauses().await;
+    assert!(!says_wait(&site.saved(SECOND).await));
+    site.clock.advance(retry());
+    site.pauses().await;
+    let row = site.saved(SECOND).await;
+    assert!(says_wait(&row), "{row}");
+    assert_eq!(*tries.lock().unwrap(), 2);
+    site.clock.advance(retry());
+    let row = site.ended_after_tries(SECOND).await;
+    assert!(!says_wait(&row), "{row}");
+    site.worker.drained().await;
+}
+
 /// Also where the end itself finds no list, which could name a build that replaces this one.
 #[tokio::test(start_paused = true)]
 async fn a_stop_ends_the_wait_and_frees_the_place() {
@@ -288,6 +326,22 @@ async fn the_end_of_a_wait_does_not_put_the_announcement_behind_a_peers() {
     let row = site.ended_after_tries(FIRST).await;
     assert_eq!(row["status"], "pass", "{row}");
     assert!(row["reason"].is_null(), "{row}");
+}
+
+/// Also while the hub has not answered the read.
+#[tokio::test(start_paused = true)]
+async fn a_queued_build_is_left_during_its_read_of_the_list() {
+    let site = Site::new(LINT).await;
+    let ask = site.packaging(FIRST, 1);
+    site.h.doc_create(&key(FIRST), ask).await.unwrap();
+    let read = site.memory.gate(LIST);
+    let worker = &site.worker;
+    worker.start_queued(site.h.clone(), FIRST).await.unwrap();
+    read.reached().await;
+    worker.quiesce();
+    worker.drained().await;
+    let row = site.saved(FIRST).await;
+    assert_eq!(row["status"], "queued", "{row}");
 }
 
 /// The next builder takes it from the queue.

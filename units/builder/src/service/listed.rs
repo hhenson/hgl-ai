@@ -22,9 +22,11 @@ impl Unlisted {
     }
 }
 
+const AGAIN: &str = "; it is read again";
+
 /// The `reason` of a build that waits, for `error`.
 pub(super) fn waits_for(error: &anyhow::Error) -> String {
-    format!("{error}; it is read again")
+    format!("{error}{AGAIN}")
 }
 
 /// The held copy of every build record.
@@ -63,33 +65,70 @@ pub(super) struct Left;
 /// What the record of a waiting build says on the hub beyond its [`Doc`] here.
 #[derive(Default)]
 pub(super) struct ListWait {
-    /// The last statement that the hub has or may have.
-    sent: Option<Value>,
-    /// Its write failed, so the hub may have it or not.
-    unsure: bool,
-    /// The build has its place already, so its author's wait for one is over.
-    placed: bool,
+    /// The hub has the statement.
+    pub(super) stated: bool,
+    /// A write with no answer: its value, and whether that has the statement.
+    unsure: Option<(Value, bool)>,
 }
 
-/// Do the read `$read` of a starting build until the list of builds is there.
+/// Why a queued build waits no longer, though it has no list.
+pub(super) enum Leave {
+    /// This builder starts no more builds.
+    Closing,
+    /// Its author has waited for a place too long.
+    WaitedOut,
+}
+
+/// Do the read `$read` of a starting build until the list of builds is there. The whole of it
+/// ends with a stop, and for a queued build also as [`Leave`] says: the reads, the pauses and
+/// the writes. `$placed`: the build has its place already. `$end`: what ends the statement.
 macro_rules! listed {
     ($worker:expr, $h:expr, $doc:expr, $cancel:expr, $read:expr) => {{
         let mut wait = listed::ListWait::default();
+        listed!(
+            wait,
+            false,
+            $worker,
+            $h,
+            $doc,
+            $cancel,
+            $read,
+            $worker.end_list_wait($h, $doc, &mut wait)
+        )
+    }};
+    ($wait:ident, $placed:expr, $worker:expr, $h:expr, $doc:expr, $cancel:expr, $read:expr, $end:expr) => {
         loop {
-            match $worker.unless_ended($cancel, $read).await {
-                Err(error) if error.is::<listed::Unlisted>() => {
-                    let pause = $worker.wait_for_list($h, $doc, $cancel, &mut wait, error);
-                    pause.await?;
+            let row = $doc.value.clone();
+            let read = async {
+                loop {
+                    match $read.await {
+                        Err(error) if error.is::<listed::Unlisted>() => {
+                            $worker.wait_for_list($h, $doc, &mut $wait, error).await?;
+                        }
+                        read => {
+                            let got = read?;
+                            $end.await?;
+                            break anyhow::Ok(got);
+                        }
+                    }
                 }
-                read => {
-                    let got = read?;
-                    let end = $worker.end_list_wait($h, $doc, &mut wait);
-                    $worker.unless_ended($cancel, end).await?;
-                    break got;
+            };
+            let done = tokio::select! {
+                biased;
+                // A limit that is due goes before another try that is due with it.
+                why = $worker.leaves($h, &row, $placed) => Err(why),
+                got = $worker.unless_ended($cancel, read) => Ok(got?),
+            };
+            match done {
+                Ok(got) => break got,
+                Err(why) => {
+                    // A stop goes before both.
+                    anyhow::ensure!(!$cancel.is_cancelled(), "ended");
+                    $worker.leave_unlisted($h, $doc, &mut $wait, why).await?
                 }
             }
         }
-    }};
+    };
 }
 pub(super) use listed;
 
@@ -118,18 +157,84 @@ impl Worker {
         d: &mut Doc,
         cancel: &Cancel,
     ) -> Result<(landing::UnitTurn, bool)> {
-        let mut wait = ListWait {
-            placed: true,
-            ..Default::default()
+        let mut wait = ListWait::default();
+        let none = || std::future::ready(anyhow::Ok(()));
+        let turn = listed!(wait, true, self, h, d, cancel, self.unit_turn(h, d), none());
+        Ok((turn, wait.stated))
+    }
+
+    /// Wait until the build `row` is to be left without the list. Never for one that runs.
+    pub(super) async fn leaves(&self, h: &dyn Hub, row: &Value, placed: bool) -> Leave {
+        if row["status"] != "queued" {
+            return std::future::pending().await;
+        }
+        let waited_out = async {
+            match placed {
+                true => std::future::pending().await,
+                false => self.waits_out(h, row).await,
+            }
         };
-        loop {
-            match self.unless_ended(cancel, self.unit_turn(h, d)).await {
-                Err(error) if error.is::<Unlisted>() => {
-                    self.wait_for_list(h, d, cancel, &mut wait, error).await?;
+        tokio::select! {
+            biased;
+            () = self.none_starts() => Leave::Closing,
+            () = waited_out => Leave::WaitedOut,
+        }
+    }
+
+    /// Leave the queued build `d`, for `why`. `Ok`: it is to be looked at again.
+    pub(super) async fn leave_unlisted(
+        &self,
+        h: &dyn Hub,
+        d: &mut Doc,
+        wait: &mut ListWait,
+        why: Leave,
+    ) -> Result<()> {
+        match why {
+            Leave::Closing => {
+                // No peer may wait for a start that does not come.
+                let announced = d.value.as_object_mut().unwrap().remove("starting_unit");
+                let clear = self.clear_list_wait(h, d, wait, announced.is_some());
+                if let Err(error) = clear.await {
+                    tracing::warn!(build = %d.name, %error, "the next builder clears what it waited for");
                 }
-                turn => return Ok((turn?, wait.sent.is_some())),
+            }
+            Leave::WaitedOut => {
+                let id = field(&d.value, "id")?.to_owned();
+                loop {
+                    // A write of this wait can have been cut short, and can still arrive.
+                    let mut now = self.insist(h, &id, || self.stated(h, &d.name)).await?;
+                    let revision = now.revision;
+                    match self.end_waited_out(h, &mut now).await {
+                        Err(error)
+                            if matches!(error.downcast_ref(), Some(HubError::Conflict { .. })) => {}
+                        Err(error) if is_away(&error) => self.result_pause(h).await,
+                        Ok(false) => {
+                            // The setting has changed since.
+                            let reason = now.value["reason"].as_str().unwrap_or_default();
+                            wait.stated = reason.ends_with(AGAIN);
+                            (d.revision, wait.unsure) = (revision, None);
+                            return Ok(());
+                        }
+                        ended => {
+                            ended?;
+                            break;
+                        }
+                    }
+                }
             }
         }
+        Err(Left.into())
+    }
+
+    /// The normal end of an author's build without a place, but for a task that is over: that
+    /// has no author to answer.
+    async fn end_waited_out(&self, h: &dyn Hub, d: &mut Doc) -> Result<bool> {
+        if self.moved_task_over(h, &d.value).await? {
+            d.value["not_run_cause"] = "ended".into();
+            self.conclude(h, d.clone(), Some(absent::TASK_OVER)).await?;
+            return Ok(true);
+        }
+        self.end_without_place(h, &mut Row::of(d)).await
     }
 
     /// A read of the starting build `d` lacked the list, for `error`: say so and wait until it
@@ -139,77 +244,34 @@ impl Worker {
         &self,
         h: &dyn Hub,
         d: &mut Doc,
-        cancel: &Cancel,
         wait: &mut ListWait,
         error: anyhow::Error,
     ) -> Result<()> {
         tracing::warn!(build = %d.name, %error, "a build waits for the list of builds");
-        let queued = d.value["status"] == "queued";
-        let (row, placed) = (d.value.clone(), wait.placed);
-        let pause = async {
-            self.state_list_wait(h, d, wait, &error).await;
+        if let Err(error) = self.state_list_wait(h, d, wait, &error).await {
+            // Nothing acts on the statement, so a failed write ends no build.
+            tracing::warn!(build = %d.name, %error, "could not state what a build waits for");
+        }
+        self.result_pause(h).await;
+        while let Err(error) = self.settle_list_wait(h, d, wait).await {
+            if !is_away(&error) {
+                return Err(error);
+            }
             self.result_pause(h).await;
-            while let Err(error) = self.settle_list_wait(h, d, wait).await {
-                if !is_away(&error) {
-                    return Err(error);
-                }
-                self.result_pause(h).await;
-            }
-            Ok(())
-        };
-        let stops = async {
-            match queued {
-                true => self.none_starts().await,
-                false => std::future::pending().await,
-            }
-        };
-        let waited_out = async {
-            match queued && !placed {
-                true => self.waits_out(h, &row).await,
-                false => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            biased;
-            () = stops => {}
-            () = waited_out => {
-                let id = field(&row, "id")?;
-                let name = key(id);
-                let mut doc = self.insist(h, id, || self.stated(h, &name)).await?;
-                // The setting can have changed since. Then the build is looked at again.
-                let ended = self.end_without_place(h, &mut Row::of(&mut doc)).await?;
-                if !ended {
-                    (d.revision, wait.unsure) = (doc.revision, false);
-                    return Ok(());
-                }
-                return Err(Left.into());
-            }
-            paused = self.unless_ended(cancel, pause) => return paused,
         }
-        // No peer may wait for a start that does not come.
-        let announced = d.value.as_object_mut().unwrap().remove("starting_unit");
-        if (announced.is_some() || wait.sent.is_some())
-            && let Err(error) = self.clear_list_wait(h, d, wait).await
-        {
-            tracing::warn!(build = %d.name, %error, "the next builder clears what it waited for");
-        }
-        Err(Left.into())
+        Ok(())
     }
 
-    /// Nothing acts on the statement, so a failed write ends no build.
     async fn state_list_wait(
         &self,
         h: &dyn Hub,
         d: &mut Doc,
         wait: &mut ListWait,
         error: &anyhow::Error,
-    ) {
-        if self.fenced.is_cancelled() || wait.sent.is_some() && !wait.unsure {
-            return;
-        }
-        if let Err(error) = self.settle_list_wait(h, d, wait).await {
-            tracing::warn!(build = %d.name, %error, "could not state what a build waits for");
-            return;
+    ) -> Result<()> {
+        self.settle_list_wait(h, d, wait).await?;
+        if wait.stated {
+            return Ok(());
         }
         let mut shown = d.value.clone();
         if shown["status"] == "running" {
@@ -217,43 +279,54 @@ impl Worker {
         }
         shown["reason"] = waits_for(error).into();
         // Before the write: this can be dropped while the hub has not answered.
-        (wait.sent, wait.unsure) = (Some(shown.clone()), true);
+        wait.unsure = Some((shown.clone(), true));
         match h.doc_update(&d.name, shown, d.revision).await {
             Ok(revision) => {
                 d.revision = revision;
-                wait.unsure = false;
+                *wait = ListWait {
+                    stated: true,
+                    unsure: None,
+                };
+                Ok(())
             }
             Err(error) => {
                 if matches!(error, HubError::Conflict { .. }) {
-                    (wait.sent, wait.unsure) = (None, false);
+                    wait.unsure = None;
                 }
-                tracing::warn!(build = %d.name, %error, "could not state what a build waits for");
+                Err(error.into())
             }
         }
     }
 
-    /// Know the revision of `d` after a write with no answer. A record with another writer
-    /// keeps the old one, so that the next write of the build fails.
+    /// Know the revision of `d` after a write with no answer, and what the hub has. A record
+    /// with another writer keeps the old one, so that the next write of the build fails.
     async fn settle_list_wait(&self, h: &dyn Hub, d: &mut Doc, wait: &mut ListWait) -> Result<()> {
-        if wait.unsure {
-            let now = h.doc_get(&d.name).await?.context("lost build record")?;
-            if Some(&now.value) == wait.sent.as_ref() {
-                d.revision = now.revision;
-            } else if now.value == d.value {
-                // The hub did not get it, so the next try states it again.
-                d.revision = now.revision;
-                wait.sent = None;
-            }
-            wait.unsure = false;
+        let Some((value, states)) = &wait.unsure else {
+            return Ok(());
+        };
+        let now = h.doc_get(&d.name).await?.context("lost build record")?;
+        // Not by the value of `d`, which can have more than was ever saved.
+        if now.revision != d.revision && now.value == *value {
+            (d.revision, wait.stated) = (now.revision, *states);
         }
+        wait.unsure = None;
         Ok(())
     }
 
-    async fn clear_list_wait(&self, h: &dyn Hub, d: &mut Doc, wait: &mut ListWait) -> Result<()> {
+    /// `write`: also where the hub has no statement.
+    async fn clear_list_wait(
+        &self,
+        h: &dyn Hub,
+        d: &mut Doc,
+        wait: &mut ListWait,
+        write: bool,
+    ) -> Result<()> {
         self.settle_list_wait(h, d, wait).await?;
-        (wait.sent, wait.unsure) = (Some(d.value.clone()), true);
-        self.save(h, d).await?;
-        (wait.sent, wait.unsure) = (None, false);
+        if wait.stated || write {
+            wait.unsure = Some((d.value.clone(), false));
+            self.save(h, d).await?;
+            *wait = ListWait::default();
+        }
         Ok(())
     }
 
@@ -264,8 +337,8 @@ impl Worker {
         d: &mut Doc,
         wait: &mut ListWait,
     ) -> Result<()> {
-        while wait.sent.is_some() {
-            match self.clear_list_wait(h, d, wait).await {
+        loop {
+            match self.clear_list_wait(h, d, wait, false).await {
                 Err(error) if is_away(&error) => {
                     tracing::warn!(build = %d.name, %error, "the end of a wait is stated again");
                     self.result_pause(h).await;
@@ -273,7 +346,6 @@ impl Worker {
                 done => return done,
             }
         }
-        Ok(())
     }
 }
 
