@@ -77,8 +77,7 @@ impl TurnOut {
         let mut out = Self::failed("crashed");
         if let Some(why) = error.downcast_ref::<NotStarted>() {
             out.diagnostics.insert("error".into(), why.stated());
-        } else if let Some(Failed { why: Some(_) }) = error.downcast_ref() {
-            let why = error.to_string();
+        } else if let Some(Failed { why: Some(why) }) = error.downcast_ref() {
             out.diagnostics.insert("error".into(), json!(why));
         }
         out
@@ -174,34 +173,48 @@ impl std::error::Error for NotStarted {}
 /// The command of a turn exited with a failure.
 #[derive(Debug)]
 struct Failed {
-    /// The `error` of its last line, fit for the log and for the end of the turn. None where
-    /// it gave none.
+    /// The complete rendered reason, fit for the log and for the end of the turn. None where
+    /// the command gave no `error`.
     why: Option<String>,
 }
 
 impl Failed {
     const TEXT: &str = "roles turn failed";
+    const MAX_CHARS: usize = 512;
 
     /// `said` is the last line of the command, where it printed one.
     fn new(said: Option<&Value>) -> Self {
-        let why = said.and_then(|said| said["error"].as_str()).map(str::trim);
-        // With the text before it, within what the contract gives the event's `error`.
-        let most = 512 - Self::TEXT.len() - ": ".len();
-        Self {
-            why: why
-                .filter(|why| !why.is_empty())
-                .map(|why| kit::redact::single_line(why, most)),
-        }
+        let why = said
+            .and_then(|said| said["error"].as_str())
+            .map(str::trim)
+            .filter(|why| !why.is_empty())
+            .map(|why| {
+                let escaped = kit::redact::escape(&kit::redact::redact(why));
+                cut_chars(format!("{}: {escaped}", Self::TEXT), Self::MAX_CHARS)
+            });
+        Self { why }
     }
+}
+
+/// At most `max_chars` characters of a rendered line, with `…` where cut.
+fn cut_chars(mut s: String, max_chars: usize) -> String {
+    if max_chars == 0 {
+        s.clear();
+        return s;
+    }
+    let mut indices = s.char_indices();
+    if let Some((end, _)) = indices.nth(max_chars - 1)
+        && indices.next().is_some()
+    {
+        s.truncate(end);
+        s.push('…');
+    }
+    s
 }
 
 impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(Self::TEXT)?;
-        match &self.why {
-            Some(why) => write!(f, ": {why}"),
-            None => Ok(()),
-        }
+        f.write_str(self.why.as_deref().unwrap_or(Self::TEXT))
     }
 }
 
@@ -918,13 +931,29 @@ mod tests {
         assert_eq!(logged, r"roles turn failed: no room\nfor the tree");
         assert_eq!(stated, Some(json!(logged)));
 
+        // Multibyte text is bounded by characters, not UTF-8 bytes, to match the event schema.
+        let prefix = Failed::TEXT.chars().count() + ": ".chars().count();
+        for count in [300, Failed::MAX_CHARS - prefix] {
+            let accents = "é".repeat(count);
+            let (logged, stated) = end(Some(json!({"error":accents})));
+            assert_eq!(logged, format!("{}: {accents}", Failed::TEXT));
+            assert_eq!(stated, Some(json!(logged)));
+        }
+        let over = "é".repeat(Failed::MAX_CHARS - prefix + 1);
+        let (logged, stated) = end(Some(json!({"error":over})));
+        assert_eq!(logged.chars().count(), Failed::MAX_CHARS, "{logged}");
+        assert!(logged.ends_with('…'), "{logged}");
+        assert_eq!(stated, Some(json!(logged)));
+
         // A secret is masked before the text is cut, also where the cut is within it.
         let secret = format!("ghp_{}", "a1".repeat(18));
-        for before in [0, 470] {
+        for before in [0, 470, 490] {
             let text = format!("{} token={secret} {}", "x".repeat(before), "é".repeat(600));
             let (logged, stated) = end(Some(json!({"error":text})));
             assert!(!logged.contains("ghp_"), "{logged}");
-            assert!(logged.len() <= 512, "{logged}");
+            assert!(!logged.contains("token="), "{logged}");
+            assert_eq!(logged.chars().count(), Failed::MAX_CHARS, "{logged}");
+            assert!(logged.ends_with('…'), "{logged}");
             assert_eq!(stated, Some(json!(logged)));
         }
 

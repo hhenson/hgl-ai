@@ -1104,8 +1104,10 @@ the program is not there, ends as `crashed` with that reason in `error`.
 One whose command exits with a failure ends so too. Its `error` is then `roles turn failed:`
 and the `error` of the last line that roles printed, masked, on one line and cut to the 512
 characters of the event; the log says the same. Where roles printed none, the end has no
-`error`. The coordinator counts stated reasons: a reviewer that fails twice with the same one is
-reported and not asked again, and so is an implementor whose two ends state the same head.
+`error`. The coordinator counts stated reasons on turns with notes: a reviewer that fails twice
+with the same one is reported and not asked again. An implementor's crash on this path has no
+result and states no `end_head`, so it does not reach that stop even where both start heads
+match.
 
 Both halves of a turn keep the saved binding, head and `can_write`. The end
 of a turn that never prepared is decided with its start in one write: both
