@@ -44,7 +44,7 @@ pub(crate) struct Question {
     /// The text of the issue names it. The question itself names another
     /// issue, or none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    text: bool,
+    pub(crate) text: bool,
 }
 
 pub(crate) fn is_open(thread: &Value) -> bool {

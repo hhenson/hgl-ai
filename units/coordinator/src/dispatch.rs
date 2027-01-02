@@ -219,6 +219,33 @@ impl<'a> Handling<'a> {
             })
         })
     }
+
+    /// Refresh `doc.coordinator.wait` for a task whose retry list changed without a
+    /// subsequent `Journal::save`.
+    pub(super) async fn sync_wait(&self, hub: &dyn Hub, task: &Task) -> Result<()> {
+        self.sync_waits(hub, std::slice::from_ref(task)).await
+    }
+
+    /// Refresh `doc.coordinator.wait` for multiple tasks after a retry list change,
+    /// invalidating the cached retry lists once for the whole batch.
+    pub(super) async fn sync_waits(&self, hub: &dyn Hub, tasks: &[Task]) -> Result<()> {
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        self.reading.invalidate_retries();
+        for task in tasks {
+            let row = match beside::<Journal>(hub, KEY).await? {
+                Some(journal) if journal.row.task == *task => Some(journal.row),
+                _ => beside::<Archive>(hub, &Row::key(task))
+                    .await?
+                    .map(|archive| archive.row),
+            };
+            if let Some(row) = row {
+                crate::waiting::sync(hub, &self.reading, &row).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl std::ops::Deref for Handling<'_> {
@@ -267,9 +294,9 @@ struct ReservedAsk {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Row {
-    task: Task,
-    work: Work,
+pub(crate) struct Row {
+    pub(crate) task: Task,
+    pub(crate) work: Work,
     #[serde(default)]
     review: crate::review::History,
     #[serde(default)]
@@ -305,7 +332,7 @@ struct Row {
     // Due a worker once state has folded the task's document through this
     // EVT place. The wake then tries it again (wake.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    awaits: Option<u64>,
+    pub(crate) awaits: Option<u64>,
     // The refused step whose completion owes this wait another wake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     renewal: Option<String>,
@@ -315,9 +342,9 @@ struct Row {
     short: Option<Short>,
     // What the last refusal on record says that the task waits for (#3886).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    parked: Option<For>,
+    pub(crate) parked: Option<For>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    repo_full: bool,
+    pub(crate) repo_full: bool,
     // Rules delivery and the independent wake can both see one resume.
     // Save the revision and time with the reservation, before the bind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -388,7 +415,7 @@ struct Row {
     waits: Box<crate::waits_for::Waits>,
     // The open questions to the owner that the last decision on them names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    questions: Vec<crate::question::Question>,
+    pub(crate) questions: Vec<crate::question::Question>,
     // The first answer to each request for the review of a landed change, by the
     // request's ID (#4638). It outlives the lifetime that it was given in.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -624,6 +651,7 @@ impl Journal {
             row.saved = self.row.saved;
             let saved = crate::evidence::save_marked(hub, KEY, rev, value, &self.marked).await?;
             self.reading.saved(rev, saved, row);
+            crate::waiting::sync(hub, &self.reading, &self.row).await?;
             Ok(saved)
         })
     }
@@ -928,7 +956,20 @@ impl Handling<'_> {
             review.writers.recover(hub, &row.task, None, reads).await?;
             open.push((&row.task, review));
         }
+        self.plan_reviews(hub, revision, open).await
+    }
+
+    /// Confirm the pool has not moved since `revision`, then plan and priority-order
+    /// each recovered review step.
+    async fn plan_reviews(
+        &self,
+        hub: &dyn Hub,
+        revision: Revision,
+        open: Vec<(&Task, crate::review::History)>,
+    ) -> Result<Vec<crate::ReviewDecision>> {
         unmoved(hub, revision).await?;
+        let rules = self.reading.rules(hub).await?;
+        let rules = &rules.rules;
         let mut out = Vec::new();
         for (task, review) in open {
             self.kept.judges(|j| j.planned += 1);
@@ -938,6 +979,45 @@ impl Handling<'_> {
         }
         out.sort_by(|a, b| a.order(rules).cmp(&b.order(rules)));
         Ok(out)
+    }
+
+    /// Route each task in `tasks` (except `past`), skipping those held on an unanswered
+    /// bind unless `own`. When `checked` is `Some`, record any task that saved a change
+    /// without being in that set as a `touch-misses` entry.
+    async fn route_tasks(
+        &self,
+        hub: &dyn Hub,
+        trigger: u64,
+        tasks: &[Task],
+        (past, own): (Option<&Task>, Option<&Task>),
+        mut inputs: BTreeMap<Task, still::Inputs>,
+        checked: Option<&BTreeSet<Task>>,
+    ) -> Result<()> {
+        for task in tasks {
+            if past == Some(task) {
+                continue;
+            }
+            // Read for each: a route before this one can take a while.
+            if own != Some(task) && again::held(&BIND, hub).await?.contains(task) {
+                continue;
+            }
+            let before = if checked.is_some() {
+                Some(self.reading.row(hub, task).await?)
+            } else {
+                None
+            };
+            let whole = Box::pin(self.route_whole(hub, task, trigger)).await?;
+            if let (Some(before), Some(selected)) = (before, checked) {
+                let after = self.reading.row(hub, task).await?;
+                if !Arc::ptr_eq(&before, &after) && !selected.contains(task) {
+                    self.kept.touch_miss(task.clone());
+                }
+            }
+            if let Some(inputs) = inputs.remove(task).filter(|_| whole) {
+                self.rests(hub, task, inputs).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Publish the step that a stop can have kept off the record. The forge never
@@ -1031,7 +1111,7 @@ impl Handling<'_> {
         if selected.is_empty() {
             return Ok(selected);
         }
-        let (still, mut inputs) = if keys.contains(&touch::Key::any_rule()) {
+        let (still, inputs) = if keys.contains(&touch::Key::any_rule()) {
             self.still(hub, None).await?
         } else {
             Default::default()
@@ -1057,33 +1137,12 @@ impl Handling<'_> {
         }
         let mut tasks = Vec::new();
         if !open.is_empty() {
-            unmoved(hub, revision).await?;
-            let rules = self.reading.rules(hub).await?;
-            let rules = &rules.rules;
-            let mut due = Vec::new();
-            for (task, review) in open {
-                self.kept.judges(|j| j.planned += 1);
-                if let Some(step) = review.current(task, rules, &self.landing) {
-                    due.push(step);
-                }
-            }
-            due.sort_by(|a, b| a.order(rules).cmp(&b.order(rules)));
+            let due = self.plan_reviews(hub, revision, open).await?;
             tasks.extend(due.into_iter().map(|input| input.task));
         }
         tasks.extend(pins);
-        for task in &tasks {
-            if past == Some(task) {
-                continue;
-            }
-            // Read for each: a route before this one can take a while.
-            if again::held(&BIND, hub).await?.contains(task) {
-                continue;
-            }
-            let whole = Box::pin(self.route_whole(hub, task, trigger)).await?;
-            if let Some(inputs) = inputs.remove(task).filter(|_| whole) {
-                self.rests(hub, task, inputs).await?;
-            }
-        }
+        self.route_tasks(hub, trigger, &tasks, (None, None), inputs, None)
+            .await?;
         Ok(selected)
     }
 
@@ -1118,7 +1177,7 @@ impl Handling<'_> {
         past: Option<&Task>,
         own: Option<&Task>,
     ) -> Result<()> {
-        let (still, mut inputs) = if look.each() {
+        let (still, inputs) = if look.each() {
             self.still(hub, own).await?
         } else {
             Default::default()
@@ -1135,25 +1194,8 @@ impl Handling<'_> {
                 }
             }
         }
-        for task in &tasks {
-            if past == Some(task) {
-                continue;
-            }
-            // Read for each: a route before this one can take a while.
-            if own != Some(task) && again::held(&BIND, hub).await?.contains(task) {
-                continue;
-            }
-            let before = self.reading.row(hub, task).await?;
-            let whole = Box::pin(self.route_whole(hub, task, trigger)).await?;
-            let after = self.reading.row(hub, task).await?;
-            if !Arc::ptr_eq(&before, &after) && !selected.contains(task) {
-                self.kept.touch_miss(task.clone());
-            }
-            if let Some(inputs) = inputs.remove(task).filter(|_| whole) {
-                self.rests(hub, task, inputs).await?;
-            }
-        }
-        Ok(())
+        self.route_tasks(hub, trigger, &tasks, (past, own), inputs, Some(&selected))
+            .await
     }
 }
 
@@ -1480,6 +1522,14 @@ mod touch_tests {
             rule_keys(&["lander.hold_labels.demo".into()]),
             BTreeSet::from([Key::Main("demo".into())])
         );
+        assert_eq!(
+            rule_keys(&["lander.group_conflict.demo".into()]),
+            BTreeSet::from([Key::Main("demo".into())])
+        );
+        assert_eq!(
+            rule_keys(&["lander.group_conflict".into()]),
+            BTreeSet::from([Key::any_rule()])
+        );
         for ignored in [
             "builder.test_slots",
             "builder",
@@ -1524,6 +1574,30 @@ mod touch_tests {
         let mut off_row = Row::new(&task(1));
         off_row.wants_room = true;
         assert!(off_row.waits().contains(&Key::Cap("demo".into())));
+
+        // A pending step or untold refusal with wants_room cleared keeps admission wait keys
+        // so redelivery of a narrow rules change still selects it.
+        let mut untold_row = Row::new(&task(5));
+        untold_row.unassigned = Some(Unassigned {
+            at: 1,
+            at_in: None,
+            why: "refused".into(),
+            offered: true,
+            admission: Some(1),
+            told: false,
+            review: false,
+            turn: false,
+        });
+        for key in [
+            Key::Hand,
+            Key::Cap("demo".into()),
+            Key::Rules("start_labels".into()),
+            Key::Rules("start_labels.demo".into()),
+        ] {
+            assert!(untold_row.waits().contains(&key), "untold missing {key:?}");
+        }
+        untold_row.unassigned.as_mut().unwrap().told = true;
+        assert!(!untold_row.waits().contains(&Key::Hand));
 
         // routing.group waits on its blocking member PR.
         let mut grouped = Row::new(&task(2));

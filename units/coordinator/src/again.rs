@@ -305,24 +305,26 @@ pub(crate) async fn quiet(list: &List, hub: &dyn Hub, repo: Option<&str>) -> Res
 }
 
 /// Record when this task's ask is tried again, or that none is due.
+/// Returns `true` if the retry list document changed.
 pub(crate) async fn set(
     list: &List,
     hub: &dyn Hub,
     task: &Task,
     trigger: u64,
     later: Option<Later>,
-) -> Result<()> {
+) -> Result<bool> {
     set_all(list, hub, task, trigger, later.as_slice()).await
 }
 
 /// Schedule the earliest wake while retaining every pending request's health.
+/// Returns `true` if the retry list document changed.
 pub(crate) async fn set_all(
     list: &List,
     hub: &dyn Hub,
     task: &Task,
     trigger: u64,
     pending: &[Later],
-) -> Result<()> {
+) -> Result<bool> {
     let now = hub.clock().now();
     let result = update(list, hub, |asks| {
         let _ = asks.set(task, trigger, pending, now, None);
@@ -337,7 +339,7 @@ pub(crate) async fn set_all(
                 && e.downcast_ref::<serde_json::Error>()
                     .is_some_and(serde_json::Error::is_data) =>
         {
-            Ok(())
+            Ok(false)
         }
         other => other,
     }
@@ -352,7 +354,7 @@ pub(crate) async fn step(
     pool: Revision,
     trigger: u64,
     later: Option<Later>,
-) -> Result<()> {
+) -> Result<bool> {
     let now = hub.clock().now();
     update(&STEP, hub, |asks| {
         let _ = asks.set(task, trigger, later.as_slice(), now, Some(pool));
@@ -369,7 +371,7 @@ pub(crate) async fn failed_step(
     trigger: u64,
     at: Time,
     reason: String,
-) -> Result<()> {
+) -> Result<bool> {
     let now = hub.clock().now();
     update(&STEP, hub, |asks| {
         if let Some(ask) = asks.set(task, trigger, &[Later::Record(at)], now, Some(pool)) {
@@ -381,16 +383,17 @@ pub(crate) async fn failed_step(
 
 /// A bind that has no answer from this host, with the text for the health
 /// check. With `asked`, one was just sent: each other bind that waits for the
-/// host then waits as long, so that one ask at a time finds out.
+/// host then waits as long, so that one ask at a time finds out. Returns each
+/// task whose entry changed.
 pub(crate) async fn unanswered(
     hub: &dyn Hub,
     task: &Task,
     trigger: u64,
     at: Time,
     (host, reason, asked): (&str, &str, bool),
-) -> Result<()> {
+) -> Result<Vec<Task>> {
     let now = hub.clock().now();
-    update(&BIND, hub, |asks| {
+    update_changed(&BIND, hub, |asks| {
         let on_host = |a: &&mut Ask| a.host.as_deref() == Some(host);
         let mut at = at;
         if asked {
@@ -417,7 +420,7 @@ pub(crate) async fn unread(
     trigger: u64,
     at: Time,
     reason: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let now = hub.clock().now();
     update(&BIND, hub, |asks| {
         if let Some(ask) = asks.set(task, trigger, &[Later::Record(at)], now, None) {
@@ -429,10 +432,10 @@ pub(crate) async fn unread(
 
 /// A listed bind has its outcome. Its entry stays for one wake, which offers
 /// the room to the tasks that were refused for the host. The others that wait
-/// for the host are due as well.
-pub(crate) async fn over(hub: &dyn Hub, task: &Task) -> Result<()> {
+/// for the host are due as well. Returns each task whose entry changed.
+pub(crate) async fn over(hub: &dyn Hub, task: &Task) -> Result<Vec<Task>> {
     let now = hub.clock().now();
-    update(&BIND, hub, |asks| {
+    update_changed(&BIND, hub, |asks| {
         let Some(own) = asks.asks.iter_mut().find(|a| a.task == *task) else {
             return;
         };
@@ -486,6 +489,87 @@ pub(crate) async fn held(list: &List, hub: &dyn Hub) -> Result<BTreeSet<Task>> {
     Ok(held.map(|a| a.task).collect())
 }
 
+/// Which retry list holds an entry for a task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetryKind {
+    Land,
+    Step,
+    Bind,
+    Run,
+}
+
+/// Summary of a task's retry list entry, for [`crate::waiting::of`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Retry {
+    pub kind: RetryKind,
+    pub since: Time,
+    pub at: Time,
+    pub reason: Option<String>,
+    pub host: Option<String>,
+    pub unread: bool,
+    pub not_run: bool,
+    pub unanswered: bool,
+    pub failing: bool,
+}
+
+/// Snapshot of all entries across the four retry lists, keyed by task.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RetryLists {
+    entries: BTreeMap<Task, Vec<Retry>>,
+}
+
+impl RetryLists {
+    /// Read all four retry lists once. Malformed list documents are skipped so
+    /// they never block saving a row.
+    pub(crate) async fn read(hub: &dyn Hub) -> Result<Self> {
+        let lists = [
+            (&LAND, RetryKind::Land),
+            (&STEP, RetryKind::Step),
+            (&BIND, RetryKind::Bind),
+            (&RUN, RetryKind::Run),
+        ];
+        let mut entries: BTreeMap<Task, Vec<Retry>> = BTreeMap::new();
+        for (list, kind) in lists {
+            let asks = match Asks::read(list, hub).await {
+                Ok((asks, _)) => asks,
+                Err(e)
+                    if e.downcast_ref::<serde_json::Error>()
+                        .is_some_and(serde_json::Error::is_data) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            for ask in asks.asks {
+                let unread = ask.unread();
+                entries.entry(ask.task).or_default().push(Retry {
+                    kind,
+                    since: ask.since,
+                    at: ask.at,
+                    reason: ask.reason,
+                    host: ask.host,
+                    unread,
+                    not_run: ask.not_run,
+                    unanswered: ask.unanswered,
+                    failing: ask.failing,
+                });
+            }
+        }
+        Ok(Self { entries })
+    }
+
+    /// Earliest future retry entry for `task`, if any.
+    pub(crate) fn for_task(&self, task: &Task, now: Time) -> Option<Retry> {
+        use chrono::SubsecRound;
+        self.entries
+            .get(task)?
+            .iter()
+            .filter(|r| r.at.trunc_subsecs(0) > now)
+            .min_by_key(|r| r.at)
+            .cloned()
+    }
+}
+
 /// Whether the list has an entry of this task.
 pub(crate) async fn lists(list: &List, hub: &dyn Hub, task: &Task) -> Result<bool> {
     let (asks, _) = Asks::read(list, hub).await?;
@@ -493,7 +577,8 @@ pub(crate) async fn lists(list: &List, hub: &dyn Hub, task: &Task) -> Result<boo
 }
 
 /// Keep the last error of an open step after its initial tries.
-pub(crate) async fn step_error(hub: &dyn Hub, task: &Task, reason: Option<String>) -> Result<()> {
+/// Returns `true` if the retry list document changed.
+pub(crate) async fn step_error(hub: &dyn Hub, task: &Task, reason: Option<String>) -> Result<bool> {
     update(&STEP, hub, |asks| {
         if let Some(ask) = asks.asks.iter_mut().find(|a| a.task == *task) {
             ask.unanswered = reason.is_none();
@@ -503,7 +588,34 @@ pub(crate) async fn step_error(hub: &dyn Hub, task: &Task, reason: Option<String
     .await
 }
 
-async fn update(list: &List, hub: &dyn Hub, edit: impl Fn(&mut Asks)) -> Result<()> {
+fn changed_tasks(before: &Asks, after: &Asks) -> Vec<Task> {
+    let mut tasks = BTreeSet::new();
+    for a in &after.asks {
+        if before.asks.iter().find(|b| b.task == a.task) != Some(a) {
+            tasks.insert(a.task.clone());
+        }
+    }
+    for b in &before.asks {
+        if !after.asks.iter().any(|a| a.task == b.task) {
+            tasks.insert(b.task.clone());
+        }
+    }
+    tasks.into_iter().collect()
+}
+
+async fn update(list: &List, hub: &dyn Hub, edit: impl Fn(&mut Asks)) -> Result<bool> {
+    Ok(update_with(list, hub, edit).await?.0)
+}
+
+async fn update_changed(list: &List, hub: &dyn Hub, edit: impl Fn(&mut Asks)) -> Result<Vec<Task>> {
+    Ok(update_with(list, hub, edit).await?.1)
+}
+
+async fn update_with(
+    list: &List,
+    hub: &dyn Hub,
+    edit: impl Fn(&mut Asks),
+) -> Result<(bool, Vec<Task>)> {
     loop {
         let (before, revision) = Asks::read(list, hub).await?;
         let mut asks = Asks {
@@ -512,8 +624,9 @@ async fn update(list: &List, hub: &dyn Hub, edit: impl Fn(&mut Asks)) -> Result<
         };
         edit(&mut asks);
         if asks == before {
-            return Ok(());
+            return Ok((false, Vec::new()));
         }
+        let changed = changed_tasks(&before, &asks);
         let now = hub.clock().now();
         asks.quiet.retain(|_, until| *until > now);
         let value = serde_json::to_value(&asks)?;
@@ -522,7 +635,7 @@ async fn update(list: &List, hub: &dyn Hub, edit: impl Fn(&mut Asks)) -> Result<
             None => hub.doc_create(list.doc, value).await,
         };
         match written {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok((true, changed)),
             // Another writer moved the list: read it again.
             Err(HubError::Conflict { .. }) => continue,
             Err(e) => return Err(e.into()),

@@ -183,6 +183,45 @@ async fn a_start_labels_key_starts_only_its_repository_and_another_unit_routes_n
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
+/// A cut after saving `row.pending` (which clears `wants_room`) must still be
+/// selected and finished on redelivery of the same narrow `start_labels.<repo>` event.
+#[tokio::test]
+async fn a_cut_during_a_narrow_start_labels_offer_finishes_on_redelivery() {
+    let (mut p, unit, ctx, m) = setup().await;
+    let answering = p.answer_requests(&unit).await;
+    held_by(&p, json!({"hgl-ai":["unit:rules"]})).await;
+    let m = with(&m, &["unit:state"]);
+    let d = dispatch();
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+
+    held_by(&p, json!({"hgl-ai":["unit:rules","unit:state"]})).await;
+    let mut own_repo = rules_changed(7);
+    own_repo.env.id = "rules-hgl-ai-cut".into();
+    own_repo.body["keys"] = json!(["start_labels.hgl-ai"]);
+
+    // Cut right before publishing the decision, after `admit` saved `pending`
+    // and cleared `wants_room`.
+    p.hub.cut("evt.coordinator.decision", 0);
+    let cut = d.handle(&ctx, &own_repo).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    assert_eq!(kinds(&p), ["req.bridge.bind"]);
+
+    // Redelivery on the same persistent `Dispatch` must still select the pending
+    // task via `Waiters`, retry the bind, and complete admission once.
+    assert_eq!(d.handle(&ctx, &own_repo).await, Handled::Done);
+    assert_eq!(
+        kinds(&p),
+        [
+            "req.bridge.bind",
+            "req.bridge.bind",
+            "evt.coordinator.decision",
+            "note.assign",
+        ]
+    );
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn health_shows_the_labels_in_force() {
     let (p, _, ctx, _) = setup().await;

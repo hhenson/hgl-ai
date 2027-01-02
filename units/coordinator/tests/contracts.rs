@@ -2078,8 +2078,15 @@ mod start_labels;
 mod step;
 #[path = "contracts/triage.rs"]
 mod triage;
+#[path = "contracts/waiting.rs"]
+mod waiting;
 #[path = "contracts/why.rs"]
 mod why;
+
+pub(crate) async fn assert_tasks_covered(ctx: &Ctx) {
+    let open = row::open_items(ctx.hub.as_ref()).await;
+    hgl_ai_kit::testing::waits::assert_covered(ctx.hub.as_ref(), "coordinator", &open).await;
+}
 
 #[test]
 fn landing_settings_contract() {

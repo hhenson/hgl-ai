@@ -2557,8 +2557,37 @@ fn summary(e: &Event) -> Option<String> {
         )),
         "evt.lander.status" => Some(text(&b["summary"]).to_owned()),
         "evt.roles.receipt" => Some(text(&b["verdict"]).to_owned()),
+        "evt.watcher.stall" if b["kind"] == "wait_overdue" => Some(wait_overdue_summary(b)),
         _ => None,
     }
+}
+
+fn wait_debtor(owed: &Value) -> String {
+    let Some((kind, value)) = owed.as_object().and_then(|map| map.iter().next()) else {
+        return "other".into();
+    };
+    match kind.as_str() {
+        "unit" => match value["host"].as_str() {
+            Some(host) => format!("{}@{host}", text(&value["name"])),
+            None => text(&value["name"]).to_owned(),
+        },
+        "seat" => serde_json::from_value::<hgl_ai_kit::Seat>(value.clone())
+            .map(|seat| seat.written())
+            .unwrap_or_else(|_| fleet::address(value)),
+        "owner" => "owner".into(),
+        "operator" => "operator".into(),
+        _ => "other".into(),
+    }
+}
+
+fn wait_overdue_summary(b: &Value) -> String {
+    let cause = text(&b["cause"]);
+    let on = b["on"].as_str().unwrap_or(cause);
+    let debtor = match b.get("owed_by") {
+        Some(owed) => wait_debtor(owed),
+        None => text(&b["unit"]).to_owned(),
+    };
+    format!("wait_overdue ({cause}): {on}, owed by {debtor}")
 }
 
 // gh/state.rs. The timeline holds the history and the PR row holds

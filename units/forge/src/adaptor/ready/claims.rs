@@ -465,6 +465,7 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
             let intent = serde_json::from_value(doc.value)
                 .map_err(|_| invalid(format!("invalid task binding {key}")))?;
             ingress.claims.keep(&key, &intent);
+            super::branch::reconcile(ingress, &key, &intent).await?;
         }
     }
     ingress.claims.inner().loaded = true;

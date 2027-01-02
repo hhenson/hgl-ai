@@ -382,6 +382,45 @@ pub(crate) fn switch_reason(verb: &str, summary: &str, result: Result<()>) -> St
     }
 }
 
+/// The builder's complete inventory of a build's kept artifacts.
+const INVENTORY: &str = "artifacts/@artifacts.txt";
+/// Bound on the inventory text kept in memory.
+const INVENTORY_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// A path under `artifacts/<step>@first/` belongs to a failed attempt before retry.
+fn is_first_attempt_artifact(path: &str) -> bool {
+    path.strip_prefix("artifacts/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(step, _)| step.ends_with("@first"))
+}
+
+fn check_artifacts_total_field(obj: &Value) -> Result<()> {
+    let Some(total) = obj.get("artifacts_total") else {
+        return Ok(());
+    };
+    let total = total.as_u64().context("invalid artifacts_total")?;
+    let shown = match obj.get("artifacts") {
+        None => 0,
+        Some(Value::Array(list)) => list.len() as u64,
+        Some(_) => bail!("invalid artifacts"),
+    };
+    ensure!(total > shown, "invalid artifacts_total");
+    Ok(())
+}
+
+/// Validate `artifacts_total` on steps and `first_attempt`: when present it must be an
+/// integer strictly greater than `artifacts.len()` (`summary.v1`, hgl-ai#8918).
+pub(crate) fn validate_artifacts_total(build: &Value) -> Result<()> {
+    for step in build["steps"].as_array().into_iter().flatten() {
+        check_artifacts_total_field(step)?;
+        if let Some(first) = step.get("first_attempt") {
+            ensure!(first.is_object(), "invalid first_attempt");
+            check_artifacts_total_field(first)?;
+        }
+    }
+    Ok(())
+}
+
 /// The host that keeps the artifacts of a verified build: that of the work it states, where
 /// it did none itself. The builder there reads them with no look for their host first
 /// (hgl-ai#6778).
@@ -428,20 +467,23 @@ impl Local {
         Selection::parse(&self.helper("selection").await?).context("invalid slot journal")
     }
 
-    /// The answer for one range of the program, and the ID of the request that got it. A
-    /// refusal is final for its ID and a silence can be a lost answer, so each try is a new
-    /// request. `taken` is the request before, whose bytes are in the file: the builder can
-    /// free them. A piece that did not come is never named so. Each try goes to `host`.
+    /// The answer for one range of an artifact or inventory, and the ID of the request that
+    /// got it. A refusal is final for its ID and a silence can be a lost answer, so each try
+    /// is a new request. `taken` is the request before, whose bytes are in the file: the
+    /// builder can free them. A piece that did not come is never named so. Each try goes to
+    /// `host`.
+    #[allow(clippy::too_many_arguments)]
     async fn piece(
         &self,
         h: &dyn Hub,
         host: &str,
         build: &str,
+        step: &str,
         bytes: &str,
         taken: Option<&str>,
         report: &mut dyn Report,
     ) -> Result<(String, Value)> {
-        let mut body = json!({"id":build,"step":self.artifact,"bytes":bytes});
+        let mut body = json!({"id":build,"step":step,"bytes":bytes});
         if let Some(taken) = taken {
             body["taken"] = taken.into();
         }
@@ -459,13 +501,61 @@ impl Local {
                 let bytes = bytes.into();
                 return Err(e.context(Unfetched { why, bytes, tries }));
             }
-            tracing::warn!(%host, %build, %bytes, tries, %why, "asking for the piece again");
+            tracing::warn!(%host, %build, %step, %bytes, tries, %why, "asking for the piece again");
             report.while_waiting().await?;
         }
     }
 
-    // Fetch exactly the configured program from the artifact list. An
-    // independent receipt below binds its private copy to the streamed bytes.
+    /// Fetch `artifacts/@artifacts.txt` from `host` and verify that `self.artifact` is listed
+    /// as an exact line outside `artifacts/<step>@first/`. Returns the last request ID so the
+    /// program fetch that follows can mark it `taken`.
+    async fn verify_in_inventory(
+        &self,
+        h: &dyn Hub,
+        host: &str,
+        build: &str,
+        report: &mut dyn Report,
+    ) -> Result<Option<String>> {
+        let mut raw = Vec::new();
+        let mut offset = 0;
+        let mut size = None;
+        let mut taken: Option<String> = None;
+        loop {
+            let bytes = format!("{offset}-{}", offset + 65536);
+            let (id, reply) = self
+                .piece(h, host, build, INVENTORY, &bytes, taken.as_deref(), report)
+                .await?;
+            let n = reply["size"].as_u64().context("missing artifact size")?;
+            ensure!(
+                n <= INVENTORY_LIMIT
+                    && *size.get_or_insert(n) == n
+                    && reply["mode"].as_u64().is_some(),
+                "invalid artifact inventory"
+            );
+            let data = base64::engine::general_purpose::STANDARD.decode(string(&reply["data"]))?;
+            ensure!(
+                data.len() as u64 == (n - offset).min(65536),
+                "incomplete artifact"
+            );
+            raw.extend_from_slice(&data);
+            offset += data.len() as u64;
+            taken = Some(id);
+            if offset == n {
+                break;
+            }
+            report.while_waiting().await?;
+        }
+        let text = String::from_utf8(raw).context("invalid artifact inventory")?;
+        let found = text.lines().any(|line| {
+            !line.is_empty() && !is_first_attempt_artifact(line) && line == self.artifact
+        });
+        ensure!(found, "missing program artifact");
+        Ok(taken)
+    }
+
+    // Fetch exactly the configured program from the artifact list (or from the
+    // complete inventory when a passed step's list was cut). An independent
+    // receipt below binds its private copy to the streamed bytes.
     async fn snapshot(
         &self,
         h: &dyn Hub,
@@ -473,27 +563,49 @@ impl Local {
         main: &Image,
         report: &mut dyn Report,
     ) -> Result<String> {
-        ensure!(
-            build["steps"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|s| s["status"] == "pass"
-                    && s["artifacts"]
-                        .as_array()
-                        .is_some_and(|a| a.contains(&json!(self.artifact)))),
-            "missing program artifact"
-        );
+        validate_artifacts_total(build)?;
+        let steps = build["steps"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let listed = !is_first_attempt_artifact(&self.artifact)
+            && steps.iter().any(|s| {
+                s["status"] == "pass"
+                    && s["artifacts"].as_array().is_some_and(|a| {
+                        a.iter().any(|v| v.as_str() == Some(self.artifact.as_str()))
+                    })
+            });
+        let cut = !listed
+            && steps
+                .iter()
+                .any(|s| s["status"] == "pass" && s.get("artifacts_total").is_some());
+        ensure!(listed || cut, "missing program artifact");
         let host = artifact_host(build)?;
+        let mut taken: Option<String> = if cut {
+            let taken = self
+                .verify_in_inventory(h, host, &main.build, report)
+                .await?;
+            report.while_waiting().await?;
+            taken
+        } else {
+            None
+        };
         let mut file = self.staging_file("program")?;
         let mut offset = 0;
         let mut size = None;
-        let mut taken: Option<String> = None;
         let mut hash = Sha256::new();
         loop {
             let bytes = format!("{offset}-{}", offset + 65536);
             let (id, reply) = self
-                .piece(h, host, &main.build, &bytes, taken.as_deref(), report)
+                .piece(
+                    h,
+                    host,
+                    &main.build,
+                    &self.artifact,
+                    &bytes,
+                    taken.as_deref(),
+                    report,
+                )
                 .await?;
             let n = reply["size"].as_u64().context("missing artifact size")?;
             ensure!(
@@ -962,6 +1074,18 @@ mod tests {
         parts: usize,
         stage: tempfile::TempDir,
     }
+    /// The bytes that the request asks for, of a byte slice with this mode.
+    fn bytes_part(m: &Message, data: &[u8], mode: u32) -> Reply {
+        let from = string(&m.body["bytes"])
+            .split_once('-')
+            .unwrap()
+            .0
+            .parse::<usize>()
+            .unwrap();
+        let end = data.len().min(from + 65536);
+        let chunk = base64::engine::general_purpose::STANDARD.encode(&data[from..end]);
+        Reply::value(json!({"size":data.len(),"mode":mode,"data":chunk}))
+    }
     /// The bytes that the request asks for, of a program with this mode.
     fn part(m: &Message, mode: u32) -> Reply {
         let from = string(&m.body["bytes"]).split_once('-').unwrap().0;
@@ -986,6 +1110,15 @@ mod tests {
         fetch_into(build, plays, tempfile::tempdir().unwrap()).await
     }
     async fn fetch_into(build: &Value, plays: &[Play], stage: tempfile::TempDir) -> Fetched {
+        fetch_with(build, "program", b"", plays, stage).await
+    }
+    async fn fetch_with(
+        build: &Value,
+        artifact: &str,
+        inventory: &[u8],
+        plays: &[Play],
+        stage: tempfile::TempDir,
+    ) -> Fetched {
         use futures::StreamExt;
         let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         hub.only("req.builder.artifact", &["deploy"]);
@@ -996,7 +1129,7 @@ mod tests {
             helper: "/helper".into(),
             stage: stage.path().into(),
             binary: "/binary".into(),
-            artifact: "program".into(),
+            artifact: artifact.into(),
             service: false,
             host_file: PathBuf::new(),
             live: Live::default(),
@@ -1018,11 +1151,18 @@ mod tests {
                 let m = ask.message.as_ref().unwrap();
                 asked.push(m.clone());
                 let body = |reply: Reply| reply.body(&m.env.id);
+                let reply_bytes = |mode: u32| {
+                    if m.body["step"] == INVENTORY {
+                        bytes_part(m, inventory, 0o644)
+                    } else {
+                        part(m, mode)
+                    }
+                };
                 match plays.next().unwrap_or(Play::Bytes) {
-                    Play::Bytes => builder.answer(m, body(part(m, 0o755))).await.unwrap(),
-                    Play::Plain => builder.answer(m, body(part(m, 0o644))).await.unwrap(),
+                    Play::Bytes => builder.answer(m, body(reply_bytes(0o755))).await.unwrap(),
+                    Play::Plain => builder.answer(m, body(reply_bytes(0o644))).await.unwrap(),
                     Play::Refused(why) => {
-                        builder.answer(m, body(part(m, 0o755))).await.unwrap();
+                        builder.answer(m, body(reply_bytes(0o755))).await.unwrap();
                         let (target, gone) = (m.reply_target().unwrap(), Reply::refused(why));
                         builder.replace_reply(&target, body(gone)).await.unwrap();
                     }
@@ -1168,6 +1308,260 @@ mod tests {
             let want = [RANGES[0], RANGES[1], RANGES[1]];
             assert_eq!(ranges(&fetched.asked, &[1, 2]), want);
             assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
+        }
+    }
+
+    /// hgl-ai#8982: uncut records without the program fail without reading `@artifacts.txt`,
+    /// including when only a non-passed step or `first_attempt` carries `artifacts_total`.
+    #[tokio::test(start_paused = true)]
+    async fn uncut_record_missing_program_does_not_read_inventory() {
+        for build in [
+            json!({
+                "host": "host-a",
+                "steps": [{"name": "pack", "status": "pass", "artifacts": ["artifacts/pack/other"]}]
+            }),
+            json!({
+                "host": "host-a",
+                "steps": [
+                    {
+                        "name": "compile",
+                        "status": "fail",
+                        "artifacts": ["artifacts/compile/a"],
+                        "artifacts_total": 2
+                    },
+                    {
+                        "name": "pack",
+                        "status": "pass",
+                        "first_attempt": {
+                            "exit": 1,
+                            "reason": "disk full",
+                            "wall_ms": 1,
+                            "log_bytes": 1,
+                            "errors": 1,
+                            "warnings": 0,
+                            "artifacts": ["artifacts/pack@first/a"],
+                            "artifacts_total": 2
+                        },
+                        "artifacts": ["artifacts/pack/other"]
+                    }
+                ]
+            }),
+        ] {
+            let fetched = fetch_with(
+                &build,
+                "artifacts/pack/program",
+                b"artifacts/pack/program\n",
+                &[],
+                tempfile::tempdir().unwrap(),
+            )
+            .await;
+            let e = fetched.hash.unwrap_err();
+            assert_eq!(e.to_string(), "missing program artifact");
+            assert!(!passing(&e));
+            assert!(fetched.asked.is_empty());
+            assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
+        }
+    }
+
+    /// hgl-ai#8982: when the program is already inside the cut `steps[].artifacts`, fetch it
+    /// directly without reading `artifacts/@artifacts.txt`.
+    #[tokio::test(start_paused = true)]
+    async fn cut_record_with_program_inside_cut_skips_inventory() {
+        let mut build: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/summary.v1.examples/ok/bounded-artifacts.json"
+        ))
+        .unwrap();
+        build["host"] = json!("host-a");
+        let artifact = "artifacts/pack/contracts/builder/summary.v1.schema.json";
+        let fetched = fetch_with(&build, artifact, b"", &[], tempfile::tempdir().unwrap()).await;
+        check_whole(&fetched);
+        assert_eq!(fetched.parts, 3);
+        assert_eq!(ranges(&fetched.asked, &[]), RANGES);
+        assert!(
+            fetched
+                .asked
+                .iter()
+                .all(|m| string(&m.body["step"]) == artifact)
+        );
+    }
+
+    /// hgl-ai#8982: when a passed step is cut and the program is past the cut, read
+    /// `artifacts/@artifacts.txt` (including across multiple chunks and retries) before fetching
+    /// the program.
+    #[tokio::test(start_paused = true)]
+    async fn cut_record_with_program_past_cut_reads_inventory_then_fetches_program() {
+        let mut build: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/summary.v1.examples/ok/bounded-artifacts.json"
+        ))
+        .unwrap();
+        build["host"] = json!("host-b");
+        build["reused"] =
+            json!({"from": "20261218-150000-000000", "host": "host-a", "how": "pass"});
+        let artifact = "artifacts/pack/hgl-ai-deploy";
+        // Build an inventory larger than one 64 KiB chunk so multi-range reads are exercised.
+        let mut inventory = String::new();
+        inventory.push_str("artifacts/pack@first/hgl-ai-deploy\n");
+        for i in 0..2500 {
+            inventory.push_str(&format!("artifacts/pack/filler-{i:05}-padding-line\n"));
+        }
+        inventory.push_str(&format!("{artifact}\n"));
+        assert!(inventory.len() > 65536);
+
+        let fetched = fetch_with(
+            &build,
+            artifact,
+            inventory.as_bytes(),
+            &[Play::Lost, Play::Bytes],
+            tempfile::tempdir().unwrap(),
+        )
+        .await;
+        check_whole(&fetched);
+        let steps: Vec<_> = fetched
+            .asked
+            .iter()
+            .map(|m| string(&m.body["step"]))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                INVENTORY, INVENTORY, INVENTORY, artifact, artifact, artifact, artifact
+            ]
+        );
+        // 1 failed inventory chunk + 2 succeeded inventory chunks + 4 program chunks = 7 requests;
+        // while_waiting runs between every adjacent pair (6 times).
+        assert_eq!(fetched.parts, 6);
+        let want = [
+            "0-65536",
+            "0-65536",
+            "65536-131072",
+            RANGES[0],
+            RANGES[1],
+            RANGES[2],
+            RANGES[3],
+        ];
+        assert_eq!(ranges(&fetched.asked, &[0]), want);
+    }
+
+    async fn assert_missing_in_inventory(artifact: &str, inventory: &str) {
+        let build = json!({
+            "host": "host-a",
+            "steps": [{
+                "name": "pack",
+                "status": "pass",
+                "artifacts": ["artifacts/pack/other"],
+                "artifacts_total": 3
+            }]
+        });
+        let fetched = fetch_with(
+            &build,
+            artifact,
+            inventory.as_bytes(),
+            &[],
+            tempfile::tempdir().unwrap(),
+        )
+        .await;
+        let e = fetched.hash.unwrap_err();
+        assert_eq!(e.to_string(), "missing program artifact");
+        assert!(!passing(&e));
+        let steps: Vec<_> = fetched
+            .asked
+            .iter()
+            .map(|m| string(&m.body["step"]))
+            .collect();
+        assert_eq!(steps, [INVENTORY]);
+        assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
+    }
+
+    /// hgl-ai#8982: paths under `artifacts/<step>@first/` are failed attempts and never match.
+    #[tokio::test(start_paused = true)]
+    async fn first_attempt_artifacts_are_excluded_from_inventory() {
+        for (artifact, inventory) in [
+            (
+                "artifacts/pack@first/program",
+                "artifacts/pack@first/program\nartifacts/pack/other\n",
+            ),
+            (
+                "artifacts/pack/program",
+                "artifacts/pack@first/program\nartifacts/pack/other\n",
+            ),
+        ] {
+            assert_missing_in_inventory(artifact, inventory).await;
+        }
+    }
+
+    /// hgl-ai#8982: when the program is absent from `@artifacts.txt` (or only a substring),
+    /// fail with `"missing program artifact"` and do not fetch the program.
+    #[tokio::test(start_paused = true)]
+    async fn missing_or_partial_match_in_inventory_fails_without_fetching_program() {
+        for inventory in [
+            "",
+            "artifacts/pack/other\nartifacts/pack/program-extra\nprefix/artifacts/pack/program\n",
+        ] {
+            assert_missing_in_inventory("artifacts/pack/program", inventory).await;
+        }
+    }
+
+    /// hgl-ai#8982: reject `artifacts_total` that is not an integer strictly greater than
+    /// `artifacts.len()` on steps and `first_attempt`, including the contract's `reader-bad`
+    /// example even when the program is listed in `steps[].artifacts`.
+    #[tokio::test(start_paused = true)]
+    async fn artifacts_total_not_greater_is_rejected() {
+        let mut reader_bad: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/summary.v1.examples/reader-bad/artifacts-total-not-greater.json"
+        ))
+        .unwrap();
+        reader_bad["host"] = json!("host-a");
+
+        // Reject both when the target is listed in steps[].artifacts and when it is not.
+        for artifact in ["artifacts/pack/one", "artifacts/pack/three"] {
+            let fetched = fetch_with(
+                &reader_bad,
+                artifact,
+                b"artifacts/pack/one\nartifacts/pack/two\nartifacts/pack/three\n",
+                &[],
+                tempfile::tempdir().unwrap(),
+            )
+            .await;
+            let e = fetched.hash.unwrap_err();
+            assert_eq!(e.to_string(), "invalid artifacts_total");
+            assert!(!passing(&e));
+            assert!(fetched.asked.is_empty());
+            assert_eq!(std::fs::read_dir(fetched.stage.path()).unwrap().count(), 0);
+        }
+
+        // Also reject bad values on steps (float, negative, zero, less-than, null, string)
+        // and on `first_attempt`.
+        for bad in [
+            json!({"steps": [{"status": "pass", "artifacts": ["a", "b"], "artifacts_total": 1}]}),
+            json!({"steps": [{"status": "pass", "artifacts": [], "artifacts_total": 0}]}),
+            json!({"steps": [{"status": "pass", "artifacts": ["a"], "artifacts_total": 2.0}]}),
+            json!({"steps": [{"status": "pass", "artifacts": ["a"], "artifacts_total": -1}]}),
+            json!({"steps": [{"status": "pass", "artifacts": ["a"], "artifacts_total": "2"}]}),
+            json!({"steps": [{"status": "pass", "artifacts": ["a"], "artifacts_total": null}]}),
+            json!({"steps": [{"status": "fail", "artifacts": ["a"], "artifacts_total": 1}]}),
+            json!({
+                "steps": [{
+                    "status": "pass",
+                    "artifacts": ["artifacts/pack/program"],
+                    "first_attempt": {
+                        "artifacts": ["artifacts/pack@first/a", "artifacts/pack@first/b"],
+                        "artifacts_total": 2
+                    }
+                }]
+            }),
+            json!({
+                "steps": [{
+                    "status": "pass",
+                    "artifacts": ["artifacts/pack/program"],
+                    "first_attempt": {
+                        "artifacts": ["artifacts/pack@first/a"],
+                        "artifacts_total": 2.0
+                    }
+                }]
+            }),
+        ] {
+            let err = validate_artifacts_total(&bad).unwrap_err();
+            assert_eq!(err.to_string(), "invalid artifacts_total", "{bad}");
         }
     }
     #[test]

@@ -60,7 +60,11 @@ pub(super) fn sweep(dir: &Path, held: &BTreeSet<String>) -> std::io::Result<()> 
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let of_run = name.strip_prefix(ENDED).or(name.strip_prefix(LAUNCH));
+        let of_run = name
+            .strip_prefix(ENDED)
+            .or(name.strip_prefix(LAUNCH))
+            .or(name.strip_prefix(crate::live::BESIDE))
+            .or(name.strip_prefix(crate::live::DONE));
         if let Some(id) = of_run {
             if !held.contains(id) {
                 std::fs::remove_file(entry.path())?;

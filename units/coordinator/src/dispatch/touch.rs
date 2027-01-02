@@ -53,7 +53,9 @@ impl Row {
             || self.routing.waits_for_a_rule()
             || self.routing.quota.is_some()
             || nothing_out;
-        if self.wants_room
+        let untold = self.unassigned.as_ref().is_some_and(|u| !u.told);
+        let admission_wait = self.wants_room || self.pending.is_some() || untold;
+        if admission_wait
             || self.stopped()
             || waits_place
             || self.routing.quota.is_some()
@@ -61,14 +63,14 @@ impl Row {
         {
             keys.insert(Key::Hand);
         }
-        if self.wants_room {
+        if admission_wait {
             keys.insert(Key::Rules("start_labels".into()));
             keys.insert(Key::Rules(format!("start_labels.{}", self.task.repo)));
         }
         if has_review {
             keys.insert(Key::Main(self.task.repo.clone()));
         }
-        if self.wants_room || self.repo_full || waits_place || self.routing.waits_for_a_rule() {
+        if admission_wait || self.repo_full || waits_place || self.routing.waits_for_a_rule() {
             keys.insert(Key::Cap(self.task.repo.clone()));
         }
         if let Some(wait) = self.routing.group.as_deref() {
@@ -108,7 +110,7 @@ impl Row {
         if needs_login {
             keys.insert(Key::any_login());
         }
-        let needs_host = self.wants_room
+        let needs_host = admission_wait
             || waiting_review
             || self.spent.is_some()
             || matches!(self.parked, Some(For::Hold));
@@ -191,13 +193,13 @@ const NO_TASK_FLEET: &[&str] = &[
     "track",
 ];
 
-/// Subkeys of `lander` never read by the coordinator (`lander.hold_labels` is read).
+/// Subkeys of `lander` never read by the coordinator (`lander.hold_labels` and
+/// `lander.group_conflict` are read).
 const NO_TASK_LANDER: &[&str] = &[
     "batch",
     "compile_ahead",
     "figures",
     "gate",
-    "group_conflict",
     "group_proof",
     "recipe_wait",
     "review_wait",
@@ -295,7 +297,7 @@ pub(super) fn rule_keys(changed: &[String]) -> BTreeSet<Key> {
                 }
             },
             "lander" => match field {
-                Some(("hold_labels", Some(repo))) if !repo.is_empty() => {
+                Some(("hold_labels" | "group_conflict", Some(repo))) if !repo.is_empty() => {
                     keys.insert(Key::Main(repo.into()));
                 }
                 Some((sub, _)) if NO_TASK_LANDER.contains(&sub) => {}
