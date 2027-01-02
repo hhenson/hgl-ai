@@ -10,8 +10,9 @@ and the next one makes it good.
   Those whose checkout is free come first, by their `rank` in
   [the order of builds](../../../design/v3/hosts.md#order), with the defaults and
   settings of today in [Until it is built](../../../design/v3/hosts.md#until-it-is-built).
-  Those that wait for a checkout follow in the order asked, and those that wait
-  for the same one by their `rank`. A build that starts at once states
+  Those that wait for a checkout follow: across different checkouts they keep
+  the order asked, while those waiting for the same checkout are ranked by their
+  `rank` in the configured order of builds. A build that starts at once states
   neither.
 - **Running:** `steps` has a row for each step that started, ended or was left
   out, with its `selection`, `trigger_skip` or `reason`. `total_steps` counts

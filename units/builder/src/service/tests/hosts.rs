@@ -219,12 +219,19 @@ async fn a_passed_build_keeps_when_the_hub_took_the_original() {
         let mut passer = mac.serve().await;
         passer.wait(|s| !s.passed.is_empty()).await;
         let copy = memory.stored().last().unwrap().decode().unwrap();
-        assert!(copy.accepted_at().is_some_and(|at| at > asked));
         passer.stop().await.unwrap();
         let saved = linux.h.doc_get(route).await.unwrap().unwrap().value;
         assert_eq!(saved["passed"], true);
         clock.advance(chrono::Duration::minutes(5));
         sign(linux.h.as_ref(), LINUX).await;
+        // Before the kit attaches the route's original time, a passed copy has none,
+        // and `date` falls back to the copy's hub acceptance time, not local now.
+        assert_eq!(copy.original_accepted_at(), None);
+        let copy_at = copy.accepted_at().unwrap();
+        assert!(copy_at > asked && copy_at < linux.h.clock().now());
+        let mut fallback = json!({"purpose":"ready"});
+        date(linux.h.as_ref(), &copy, &mut fallback);
+        assert_eq!(crate::rank::of_record(&fallback).asked, Some(copy_at));
         let service = linux.serve().await;
         let answer = reply(ask.await);
         assert_eq!(answer.env.sender, "builder.host-a");

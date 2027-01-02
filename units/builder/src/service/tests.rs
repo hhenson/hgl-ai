@@ -2556,34 +2556,29 @@ async fn the_hub_dates_an_ask_and_not_its_sender() {
     let old = record(FIRST, "not-run");
     h.doc_create(&key(FIRST), old.clone()).await.unwrap();
     let ms = chrono::Duration::milliseconds;
-    for (n, (skew, taken, passed, original, want)) in [
-        (-90, Some(now - ms(1500)), false, None, now - ms(1500)),
-        (90, Some(now - ms(1500)), false, None, now - ms(1500)),
+    for (n, (skew, taken, original, want)) in [
+        (-90, Some(now - ms(1500)), None, now - ms(1500)),
+        (90, Some(now - ms(1500)), None, now - ms(1500)),
         // The hub's clock is ahead of this host's.
-        (-90, Some(now + ms(1500)), false, None, now + ms(1500)),
-        // A copy passed by the kit carries the original's time, or falls back to the copy's.
+        (-90, Some(now + ms(1500)), None, now + ms(1500)),
+        // A carried original acceptance time wins over the copy's own.
         (
             -90,
             Some(now - ms(100)),
-            true,
             Some(now - ms(5000)),
             now - ms(5000),
         ),
-        (-90, Some(now - ms(100)), true, None, now - ms(100)),
-        (-90, None, false, None, now),
+        (-90, None, None, now),
     ]
     .into_iter()
     .enumerate()
     {
         let id = &format!("20261218-170000-00000{n}");
-        let mut raw = message(&json!({})).to_json();
-        raw["env"]["passed"] = passed.into();
-        let mut place = hgl_ai_kit::Place::new("REQ", 1);
-        if let Some(at) = taken {
-            place = place.with_accepted_at(at);
-        }
-        let mut m = Message::decode(raw.to_string().as_bytes(), place).unwrap();
+        let mut m = message(&json!({}));
         m.env.time = now + chrono::Duration::minutes(skew);
+        if let Some(at) = taken {
+            m.place = m.place.with_accepted_at(at);
+        }
         if let Some(at) = original {
             m = m.with_original_accepted_at(at);
         }
