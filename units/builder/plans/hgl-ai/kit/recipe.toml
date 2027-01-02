@@ -21,5 +21,6 @@ name = "compile"
 run = "cargo build --release --locked --tests --features integration --message-format=json"
 parser = "cargo"
 needs = ["tool:cargo", "step:clippy"]
-memcap_gb = 8
+# 2 January: normal builds on a Mac took 6.1 to 6.7 GB; two reached 8 GB and stopped a landing each.
+memcap_gb = 12
 time = "30m"

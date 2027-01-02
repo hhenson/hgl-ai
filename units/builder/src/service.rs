@@ -757,8 +757,14 @@ impl Worker {
                 }
                 if let Some(why) = self.no_test_slot_here(&r) {
                     if authors::answerable(&r) {
-                        not_run(h.as_ref(), &mut r, &why, None);
-                        r["note_owed"] = true.into();
+                        if let Some(by) = self.superseded(h.as_ref(), &r).await? {
+                            let reason = superseded::reason(&by);
+                            r["superseded_by"] = by.into();
+                            not_run(h.as_ref(), &mut r, &reason, Some("ended"));
+                        } else {
+                            not_run(h.as_ref(), &mut r, &why, None);
+                            r["note_owed"] = true.into();
+                        }
                         return self.submit(h, r).await;
                     }
                     bail!(why);

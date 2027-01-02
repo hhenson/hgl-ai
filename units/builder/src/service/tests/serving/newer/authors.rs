@@ -636,3 +636,118 @@ async fn a_queued_test_build_ends_at_once_when_test_slots_drop_to_zero_or_are_re
         site.check_note(OLD, &want);
     }
 }
+
+/// hgl-ai#8850 review finding 1: before rules have loaded at startup, TEST builds are not
+/// falsely refused or terminated; once rules load, they either run or end with settings fault.
+#[tokio::test(start_paused = true)]
+async fn unloaded_rules_at_startup_hold_test_builds_until_rules_apply() {
+    // Subcase A: rules later load with 1 slot -> recovered & new builds both run and pass.
+    let site = Site::with(LINT, |r| r.slots = Some(2)).await;
+    site.take(&ask(OLD, HEAD, |_| {})).await;
+    site.waits(OLD, "waits for rules to load on host-a").await;
+    assert_eq!(site.saved(OLD).await["status"], "queued");
+    site.test_slots(1);
+    assert_eq!(site.ended(OLD).await["status"], "pass");
+    site.worker.drained().await;
+
+    // Subcase B: rules later load with missing key (still empty map!) or explicit 0 ->
+    // waiting build wakes immediately and ends with settings fault + note.build.v2.
+    for (case, slots, detail) in [
+        ("missing", BTreeMap::new(), "is not set in the rules"),
+        ("zero", BTreeMap::from([("hgl-ai".to_owned(), 0)]), "is 0"),
+    ] {
+        let site = Site::with(LINT, |r| r.slots = Some(2)).await;
+        site.take(&ask(OLD, HEAD, |_| {})).await;
+        site.waits(OLD, "waits for rules to load on host-a").await;
+        site.worker.slots.resize(2, slots);
+        let row = site.ended(OLD).await;
+        let want = format!(
+            "settings fault: no TEST slot on host-a for hgl-ai: \
+             builder.test_slots.host-a.hgl-ai {detail}"
+        );
+        assert_eq!(row["status"], "not-run", "{case}: {row}");
+        assert_eq!(row["reason"], want, "{case}: {row}");
+        assert!(row["queue_position"].is_null(), "{case}: {row}");
+        assert_eq!(row["note_owed"], true, "{case}: {row}");
+        site.worker.drained().await;
+        site.check_note(OLD, &want);
+    }
+}
+
+/// hgl-ai#8850 review finding 2: a coordinator retry of an answerable TEST build whose
+/// host now has missing/0 `test_slots` ends `not-run` with `note.build.v2`, while an
+/// operator retry is refused and a pending build still fails the state check first.
+#[tokio::test(start_paused = true)]
+async fn a_coordinator_retry_without_test_slots_notifies_the_seat() {
+    for (case, slots, detail) in [
+        ("missing", BTreeMap::new(), "is not set in the rules"),
+        ("zero", BTreeMap::from([("hgl-ai".to_owned(), 0)]), "is 0"),
+    ] {
+        let site = Site::with(LINT, |r| r.slots = Some(2)).await;
+        site.worker.slots.resize(2, slots);
+        let want = format!(
+            "settings fault: no TEST slot on host-a for hgl-ai: \
+             builder.test_slots.host-a.hgl-ai {detail}"
+        );
+
+        // Pending build still fails the state check before the settings fault check.
+        let pending_row = site.row(&ask(OTHER, HEAD, |_| {})).await;
+        site.h.doc_create(&key(OTHER), pending_row).await.unwrap();
+        let err = site
+            .worker
+            .request(site.h.clone(), &again(OTHER, "coordinator"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("still in force"), "{case}: {err}");
+
+        // Ended build without note_owed (e.g. "builder restarted"): operator retry is
+        // refused, coordinator retry ends not-run with note.build.v2 for the seat.
+        let mut old = site.row(&ask(OLD, HEAD, |_| {})).await;
+        old["status"] = "not-run".into();
+        old["not_run_cause"] = "ended".into();
+        old["reason"] = "builder restarted".into();
+        old["published"] = true.into();
+        site.h.doc_create(&key(OLD), old).await.unwrap();
+
+        let err = site
+            .worker
+            .request(site.h.clone(), &again(OLD, "operator"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, want, "{case} operator: {err}");
+
+        let reply = site.take(&again(OLD, "coordinator")).await;
+        let retry = reply.value.unwrap()["id"].as_str().unwrap().to_owned();
+        let row = site.saved(&retry).await;
+        assert_eq!(row["status"], "not-run", "{case}: {row}");
+        assert_eq!(row["reason"], want, "{case}: {row}");
+        assert!(row["queue_position"].is_null(), "{case}: {row}");
+        assert_eq!(row["note_owed"], true, "{case}: {row}");
+        assert_eq!(row["published"], true, "{case}: {row}");
+        let notes = site.notes(&retry);
+        assert_eq!(notes.len(), 1, "{case}");
+        assert_eq!(notes[0].env.v, 2, "{case}");
+        assert_eq!(notes[0].body["reason"], want, "{case}");
+    }
+}
+
+/// hgl-ai#8850 review finding 4: a late delivery of a superseded ask when `test_slots` is
+/// missing/0 ends superseded without sending a spurious `note.build.v2`.
+#[tokio::test(start_paused = true)]
+async fn a_late_superseded_ask_without_test_slots_ends_superseded_with_no_note() {
+    let site = Site::with(LINT, |r| r.slots = Some(2)).await;
+    site.worker.slots.resize(2, BTreeMap::new());
+    site.take(&ask(NEW, HEAD, |_| {})).await;
+    assert_eq!(site.notes(NEW).len(), 1);
+
+    site.take(&ask(OLD, &other_head(), |_| {})).await;
+    let old = site.saved(OLD).await;
+    assert_eq!(old["status"], "not-run", "{old}");
+    assert_eq!(old["superseded_by"], NEW, "{old}");
+    assert_eq!(old["not_run_cause"], "ended", "{old}");
+    assert_eq!(old["reason"], superseded::reason(NEW), "{old}");
+    assert!(old["note_owed"].is_null(), "{old}");
+    assert!(site.notes(OLD).is_empty());
+}

@@ -1319,3 +1319,69 @@ async fn a_zero_or_missing_test_slot_avoids_the_host_or_refuses_at_once() {
         assert_eq!(notes[0].body["reason"], want, "{case}");
     }
 }
+
+/// hgl-ai#8850 review finding 3: an unplaced (`placing: {}`) TEST build ends with a settings
+/// fault and notifies the seat once all eligible hosts drop `builder.test_slots` to 0/missing,
+/// while still waiting if a host with a slot merely has its tester down.
+#[tokio::test(start_paused = true)]
+async fn an_unplaced_test_build_ends_with_settings_fault_when_all_hosts_lose_test_slots() {
+    let (memory, _) = setup();
+    let a = Site::new(&memory, LINUX).await;
+    enable(&a);
+    offer(&memory, LINUX, json!(["demo"]), 0).await;
+    offer(&memory, MAC, json!(["demo"]), 0).await;
+    slots(&memory, &[&a.worker], &[(LINUX, 1), (MAC, 1)]).await;
+    let mut ask = open(FIRST, &"a".repeat(40));
+    ask.env.seat_parts = Some(
+        serde_json::from_value(json!({"kind":"worker","role":"impl","repo":"demo","issue":12}))
+            .unwrap(),
+    );
+    accept(&a, &ask).await.unwrap();
+
+    // LINUX loses slots, MAC still has 1 slot but its tester is momentarily offline ->
+    // place_accepted does NOT falsely end it as a settings fault.
+    slots(&memory, &[&a.worker], &[(LINUX, 0)]).await;
+    let t = memory.connect(&format!("tester.{MAC}"));
+    let alive = format!("doc.tester.alive.{MAC}");
+    let rev = t.doc_get(&alive).await.unwrap().unwrap().revision;
+    t.doc_delete(&alive, rev).await.unwrap();
+    assert!(look(&a, FIRST).await.is_err());
+    assert_eq!(
+        get(a.h.as_ref(), FIRST).await.unwrap().value["status"],
+        "queued"
+    );
+
+    // Once MAC's test_slots key is also removed (missing), every eligible host has 0/missing ->
+    // place_accepted ends it as not-run with settings fault and sends note.build.v2.
+    let b_hub = memory.connect(&format!("builder.{MAC}"));
+    owner::replace(
+        &b_hub,
+        &format!("doc.builder.resources.{MAC}"),
+        json!({"host":MAC,"owner":0,"in_force":{"figures":{"slots":4},"set":{}},"used":0,"waiting":0}),
+    )
+    .await
+    .unwrap();
+    assert!(look(&a, FIRST).await.unwrap());
+    let row = get(a.h.as_ref(), FIRST).await.unwrap().value;
+    let want = format!(
+        "settings fault: no TEST slot on any eligible host for demo: \
+         builder.test_slots.{LINUX}.demo (0), builder.test_slots.{MAC}.demo (not set)"
+    );
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["reason"], want, "{row}");
+    assert_eq!(row["note_owed"], true, "{row}");
+    assert_eq!(row["published"], true, "{row}");
+    assert!(!is_unplaced(&row), "{row}");
+    let status = crate::render::status(&row);
+    assert!(status.contains("NOT-RUN (settings fault)"), "{status}");
+    assert!(status.contains(&want), "{status}");
+    let notes: Vec<_> = memory
+        .stored()
+        .into_iter()
+        .map(|m| m.decode().unwrap())
+        .filter(|m| m.env.kind == "note.build" && m.body["id"] == FIRST)
+        .collect();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].env.v, 2);
+    assert_eq!(notes[0].body["reason"], want);
+}

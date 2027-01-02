@@ -353,6 +353,8 @@ pub(super) struct Held {
     limit: isize,
     // Iterate counts are a subset of the host's places, including a draining predecessor.
     test_slots: BTreeMap<String, u32>,
+    /// True once `configure` has applied rules (or last-good rules) at least once.
+    test_slots_loaded: bool,
     testing: BTreeMap<String, u32>,
     /// Within those, for builds whose steps an implementor named. Without an entry: no limit.
     named_slots: BTreeMap<String, u32>,
@@ -802,6 +804,7 @@ impl Places {
             limit: free.try_into().unwrap_or(isize::MAX),
             used: 0,
             test_slots: Default::default(),
+            test_slots_loaded: false,
             testing: Default::default(),
             named_slots: Default::default(),
             stopped: 0,
@@ -834,13 +837,15 @@ impl Places {
     ) {
         self.0.send_if_modified(|held| {
             let limit = slots as isize;
-            if limit == held.limit
+            if held.test_slots_loaded
+                && limit == held.limit
                 && tests == held.test_slots
                 && named == held.named_slots
                 && held.ranks == ranks
             {
                 return false;
             }
+            held.test_slots_loaded = true;
             held.ranks = ranks;
             held.test_slots = tests;
             held.named_slots = named;
@@ -855,10 +860,17 @@ impl Places {
         self.0.borrow().test_slots.get(repo).copied().unwrap_or(0)
     }
 
-    /// What `builder.test_slots.<host>.<repo>` is in force: `None` when the rules do not name
-    /// it, `Some(0)` when the rules give it as 0, or `Some(n)` with `n > 0`.
-    pub(super) fn test_slot_setting(&self, repo: &str) -> Option<u32> {
-        self.0.borrow().test_slots.get(repo).copied()
+    /// What `builder.test_slots.<host>.<repo>` is in force, distinguishing an unloaded
+    /// startup state from a confirmed missing key or count.
+    pub(super) fn test_slot_setting(&self, repo: &str) -> TestSlotSetting {
+        let held = self.0.borrow();
+        if !held.test_slots_loaded {
+            return TestSlotSetting::Unknown;
+        }
+        match held.test_slots.get(repo).copied() {
+            Some(n) => TestSlotSetting::Count(n),
+            None => TestSlotSetting::Missing,
+        }
     }
 
     /// How many of them may have steps that an implementor named. `None`: no limit of its own.
@@ -1232,6 +1244,17 @@ pub(super) fn tree(r: &Value) -> Tree {
 /// Prefix for a build reason caused by a missing or zero slot rule rather than a queue wait.
 pub(crate) const SETTINGS_FAULT: &str = "settings fault: ";
 
+/// Local `builder.test_slots.<host>.<repo>` state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TestSlotSetting {
+    /// Rules have not been loaded yet (e.g. a transient hub outage at startup).
+    Unknown,
+    /// Rules are loaded and do not name `builder.test_slots.<host>.<repo>`.
+    Missing,
+    /// Rules are loaded and set `builder.test_slots.<host>.<repo>` to this count.
+    Count(u32),
+}
+
 pub(crate) fn test_repo(r: &Value) -> Option<&str> {
     let env = &r["asked"]["request"]["env"];
     (r["purpose"] == "iterate"
@@ -1260,13 +1283,14 @@ pub(crate) fn no_test_slot(host: &str, repo: &str, configured: Option<u32>) -> O
 
 impl Worker {
     /// Why this host cannot start the TEST build `r` under its rules in force.
+    /// Returns `None` while rules have not yet loaded at startup.
     pub(super) fn no_test_slot_here(&self, r: &Value) -> Option<String> {
         let repo = test_repo(r)?;
-        no_test_slot(
-            &self.lane.cfg.host,
-            repo,
-            self.slots.test_slot_setting(repo),
-        )
+        match self.slots.test_slot_setting(repo) {
+            TestSlotSetting::Unknown => None,
+            TestSlotSetting::Missing => no_test_slot(&self.lane.cfg.host, repo, None),
+            TestSlotSetting::Count(n) => no_test_slot(&self.lane.cfg.host, repo, Some(n)),
+        }
     }
 
     fn wait_reason(&self, what: For, r: &Value, input: &str) -> String {
@@ -1282,9 +1306,14 @@ impl Worker {
             (For::Activation, _) => format!("waits for recipe activation on {host}"),
             (For::TestSlot, _) => {
                 let repo = r["repo"].as_str().unwrap_or_default();
-                no_test_slot(&host, repo, self.slots.test_slot_setting(repo)).unwrap_or_else(|| {
-                    format!("waits for a TEST slot (builder.test_slots.{host}.{repo})")
-                })
+                match self.slots.test_slot_setting(repo) {
+                    TestSlotSetting::Unknown => format!("waits for rules to load on {host}"),
+                    TestSlotSetting::Missing => no_test_slot(&host, repo, None).unwrap(),
+                    TestSlotSetting::Count(0) => no_test_slot(&host, repo, Some(0)).unwrap(),
+                    TestSlotSetting::Count(_) => {
+                        format!("waits for a TEST slot (builder.test_slots.{host}.{repo})")
+                    }
+                }
             }
             (For::NamedSlot, _) => format!(
                 "waits for a slot for steps that an author names \
@@ -1601,22 +1630,18 @@ impl Worker {
         Ok(true)
     }
 
-    /// Wait until this host's in-force TEST slots for `r` drop to 0 or are removed.
+    /// Wait until this host's in-force TEST slots for `r` are loaded and drop to 0 or are removed.
     async fn loses_test_slot(&self, r: &Value) {
         let Some(repo) = test_repo(r) else {
             return std::future::pending().await;
         };
         let mut changes = self.slots.changes();
         loop {
-            if changes
-                .borrow_and_update()
-                .test_slots
-                .get(repo)
-                .copied()
-                .unwrap_or(0)
-                == 0
             {
-                return;
+                let held = changes.borrow_and_update();
+                if held.test_slots_loaded && held.test_slots.get(repo).copied().unwrap_or(0) == 0 {
+                    return;
+                }
             }
             if changes.changed().await.is_err() {
                 return std::future::pending().await;

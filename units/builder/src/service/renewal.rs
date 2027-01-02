@@ -323,7 +323,10 @@ impl Worker {
             self.validate_local(h.as_ref(), &r["asked"], r["without"].as_str(), retry)
                 .await?;
         }
-        if !known && let Some(why) = self.no_test_slot_here(&r) {
+        if !known
+            && way != "again"
+            && let Some(why) = self.no_test_slot_here(&r)
+        {
             bail!(why);
         }
         match way {
@@ -380,6 +383,17 @@ impl Worker {
                 "build is still in force; `hgl-ai build override fresh {} --reason TEXT` replaces it",
                 field(old, "id")?
             ),
+        }
+        if !known
+            && way == "again"
+            && let Some(why) = self.no_test_slot_here(&r)
+        {
+            if m.env.sender == "coordinator" && authors::answerable(&r) {
+                not_run(h.as_ref(), &mut r, &why, None);
+                r["note_owed"] = true.into();
+                return self.submit(h, r).await;
+            }
+            bail!(why);
         }
         if way == "fresh" {
             let of = field(&r, "replaces")?.to_owned();
