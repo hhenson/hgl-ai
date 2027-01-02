@@ -1032,9 +1032,9 @@ fix delta starts at its exact predecessor. Text that is not UTF-8 is shown
 with replacement characters, and the prompt names its files. An unreadable
 patch or a prompt over the selected seat's limit fails preparation before
 the run. Roles counts the entire prompt, including the diff.
-The host table's `[seat-<runtime>] max_prompt` sets the UTF-8 byte limit for runtimes whose adaptor accepts it (currently `seat-codex` and `seat-kimi`, defaulting to 16 MiB and 100 KiB respectively).
+The host table's `[seat-<runtime>] max_prompt` sets the UTF-8 byte limit for runtimes whose adaptor accepts it (currently `seat-codex`, defaulting to 16 MiB).
 For Agy, roles enforces a 160 KiB (163,840-byte) default — headroom under Agy CLI's ~192 KB user-input truncation — and bounds `[seat-agy] max_prompt` to that ceiling; setting `[seat-agy] max_prompt` in the host file is pending companion support in `seat-agy` (hgl-ai#8727).
-For Kimi, `[seat-kimi] max_prompt` has a 100 KiB (102,400-byte) ceiling, matching the adaptor's print-mode limit.
+For Kimi, roles enforces a 100 KiB (102,400-byte) default and bounds `[seat-kimi] max_prompt` to that ceiling, matching the adaptor's print-mode limit; `seat-kimi` itself does not yet accept `max_prompt` in the host file.
 For Codex, `max_prompt_chars` separately limits Unicode scalar values and defaults to 1,048,576.
 When a prompt fits under the limit, it is sent unchanged.
 When it exceeds the limit, the starting note, the last sendback, and open review findings always go in whole.

@@ -294,20 +294,25 @@ impl Draft {
 
         // Step 2: still over limit; first keep all spillable notes spilled if doing so saves
         // space in a dimension the runtime bounds, and drop oldest comments, reviews, and
-        // resolved findings (never open findings). If that still fails, retry from the
-        // untrimmed texts with the notes inline.
+        // resolved findings (never open findings). If that still fails and spilling worsened
+        // a bounded dimension, retry from the untrimmed texts with the notes inline.
         let all_notice =
             (!spillable.is_empty()).then(|| spill_notice(spillable.len(), &file_path, limit));
-        let spill_first = all_notice.as_ref().is_some_and(|notice| {
+        let (spill_first, retry_inline) = all_notice.as_ref().map_or((false, true), |notice| {
             let size = PromptSize::of(notice);
-            spilled_sum.bytes > size.bytes
-                || limit.chars.is_some_and(|_| spilled_sum.chars > size.chars)
+            let saves = spilled_sum.bytes > size.bytes
+                || limit.chars.is_some_and(|_| spilled_sum.chars > size.chars);
+            let worsens = spilled_sum.bytes < size.bytes
+                || limit.chars.is_some_and(|_| spilled_sum.chars < size.chars);
+            (saves, worsens)
         });
         let mut attempts = Vec::new();
         if spill_first {
             attempts.push((spillable.clone(), all_notice));
         }
-        attempts.push((Vec::new(), None));
+        if !spill_first || retry_inline {
+            attempts.push((Vec::new(), None));
+        }
         let original_texts = self.texts.clone();
         let mut current = full_size;
         let mut trimmed_any = false;
@@ -1074,6 +1079,40 @@ mod tests {
                 .unwrap()
                 .contains("note-old-")
         );
+    }
+
+    #[test]
+    fn a_dominant_spill_keeps_its_size_when_neither_form_fits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = example("history-new-session");
+        v["binding"]["runtime"] = json!("agy");
+        let job = Job::parse(&v).unwrap();
+        let draft = draft_with_comment_and_history;
+        let limit = PromptLimit {
+            bytes: 1,
+            chars: None,
+        };
+        let file = history_file_path(dir.path(), &job.seat, &job.turn_id);
+        let notice = spill_notice(1, &file, limit);
+        let entry = history_entry_size(&draft().history[0].raw);
+        assert!(entry.bytes > PromptSize::of(&notice).bytes);
+        let spilled = without_comment(draft(), OmissionNotice::None)
+            .render(Some(&notice), &BTreeSet::from([0]));
+        let spilled_size = PromptSize::of(&spilled);
+        let inline = without_comment(draft(), OmissionNotice::None).render(None, &BTreeSet::new());
+        let inline_size = PromptSize::of(&inline);
+        assert!(spilled_size.bytes < inline_size.bytes);
+
+        let why = draft().fit(dir.path(), &job, None, limit).err().unwrap();
+        assert!(
+            why.to_string().contains(&format!("at {spilled_size}")),
+            "{why}"
+        );
+        assert!(
+            !why.to_string().contains(&format!("at {inline_size}")),
+            "{why}"
+        );
+        assert!(existing_history_dir(dir.path(), &job.seat).is_none());
     }
 
     #[test]
