@@ -1420,20 +1420,57 @@ mod tests {
         assert!(w.lane.memory().borrow().get("unavailable").is_none());
     }
 
+    /// Two testers of one host. In the earlier one a run has a step that waits.
+    struct Handover {
+        site: Site,
+        earlier: Worker,
+        next: Worker,
+        clocks: [Box<dyn Fn(u64)>; 2],
+        held: Box<dyn std::any::Any>,
+    }
+
+    impl Handover {
+        fn new() -> Self {
+            let site = Site::new();
+            let (mut before, mut after) = (site.lane(), site.lane());
+            let clocks: [Box<dyn Fn(u64)>; 2] = [
+                Box::new(before.script_pool()),
+                Box::new(after.script_pool()),
+            ];
+            let (earlier, next) = (Worker::new(before), Worker::new(after));
+            let held = earlier.lane.pool().unwrap().hold_and_wait("run-a");
+            Self {
+                site,
+                earlier,
+                next,
+                clocks,
+                held,
+            }
+        }
+
+        /// The next tester has the work, and the step has waited six minutes.
+        async fn hand_over(&self) {
+            self.earlier.quiesce();
+            self.earlier.hand_over().await;
+            for clock in &self.clocks {
+                clock(360);
+            }
+        }
+
+        async fn shutdown(self) {
+            self.earlier.shutdown().await;
+            self.next.shutdown().await;
+        }
+    }
+
     /// hgl-ai#7288: a run goes on in the earlier tester, which writes the row no more.
     #[tokio::test(start_paused = true)]
     async fn after_a_handover_the_row_has_the_waits_of_the_earlier_tester() {
-        let site = Site::new();
-        let (mut before, mut after) = (site.lane(), site.lane());
-        let clocks = (before.script_pool(), after.script_pool());
-        let (earlier, next) = (Worker::new(before), Worker::new(after));
-        let held = earlier.lane.pool().unwrap().hold_and_wait("run-a");
-        earlier.quiesce();
-        earlier.hand_over().await;
+        let mut pair = Handover::new();
+        pair.hand_over().await;
+        let (site, next) = (&pair.site, &pair.next);
         let h = site.h.as_ref();
-        let mut figures = Following::new(&next);
-        clocks.0(360);
-        clocks.1(360);
+        let mut figures = Following::new(next);
         next.lane.look_at_memory();
         figures.take(h, None).await.unwrap();
         let memory = site.row().await["memory"].take();
@@ -1445,14 +1482,13 @@ mod tests {
             "{alarm}"
         );
 
-        drop(held);
+        pair.held = Box::new(());
         next.lane.look_at_memory();
         figures.show(h).await;
         let memory = site.row().await["memory"].take();
         assert_eq!(memory["waiting_steps"], 0);
         assert!(memory["oldest_wait"].is_null() && memory["alarm"].is_null());
-        earlier.shutdown().await;
-        next.shutdown().await;
+        pair.shutdown().await;
     }
 
     /// hgl-ai#8603: the first look was before the rules, and its fix named the host file's
@@ -1461,29 +1497,22 @@ mod tests {
     async fn the_first_alarm_after_a_handover_names_the_figure_in_force() {
         // With a bad set the last good one is in force.
         for bad in [false, true] {
-            let site = Site::new();
-            let (mut before, mut after) = (site.lane(), site.lane());
-            let clocks = (before.script_pool(), after.script_pool());
-            let (earlier, next) = (Worker::new(before), Worker::new(after));
-            let _held = earlier.lane.pool().unwrap().hold_and_wait("run-a");
+            let pair = Handover::new();
+            let site = &pair.site;
             site.set(json!({"step_count_percent":{"test-a":50}})).await;
             if bad {
-                let mut figures = Following::new(&earlier);
+                let mut figures = Following::new(&pair.earlier);
                 drop(figures.open(site.h.as_ref()).await.unwrap());
                 site.set(json!({"step_count_percent":{"test-a":0}})).await;
             }
-            earlier.quiesce();
-            earlier.hand_over().await;
-            clocks.0(360);
-            clocks.1(360);
-            next.follow_figures(site.h.clone()).await;
+            pair.hand_over().await;
+            pair.next.follow_figures(site.h.clone()).await;
             let row = site.row().await;
             assert_eq!(row["refused"].is_object(), bad);
             assert_eq!(row["in_force"]["figures"]["step_count_percent"], 50);
             let fix = row["memory"]["fix"].as_str().unwrap();
             assert!(fix.contains("step_count_percent (now 50)"), "{fix}");
-            earlier.shutdown().await;
-            next.shutdown().await;
+            pair.shutdown().await;
         }
     }
 

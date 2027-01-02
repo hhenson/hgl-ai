@@ -3641,19 +3641,22 @@ mod tests {
             Arc::get_mut(&mut new).unwrap().readings = Some(Mutex::new(Readings::by(pass)));
             let client = old.build().client(|| {}).for_run("run-a");
             let _held = start(&client, &step("jobs=8\nmemory_per_job_mib=1024"));
-            let figures = |row: &serde_json::Value| {
-                let holder = &row["holders"][0];
-                let of = |name: &str| (row[name].as_u64(), holder[name].as_u64());
-                let (used, growth) = (of("in_use_bytes"), of("growth_bytes"));
-                assert_eq!((used.0, growth.0), (used.1, growth.1), "{row}");
-                used.0.zip(growth.0).map(|(u, g)| (u >> 30, g >> 30))
+            // Each figure by itself, in the sums and of the holder. Unknown is null.
+            let has = |row: &serde_json::Value, read: Option<(u64, u64)>| {
+                let (used, growth) = read.unzip();
+                for part in [row, &row["holders"][0]] {
+                    for (name, gib) in [("in_use_bytes", used), ("growth_bytes", growth)] {
+                        let bytes = serde_json::json!(gib.map(|n| n << 30));
+                        assert_eq!(part.get(name), Some(&bytes), "{name}: {row}");
+                    }
+                }
             };
             let free = || {
                 let state = new.state.lock().unwrap();
                 let (free, pool, _) = new.free(&state, ORDINARY).unwrap();
                 (free.bytes >> 30, pool >> 30)
             };
-            assert_eq!(figures(&shown(&new)), read);
+            has(&shown(&new), read);
             let (used, _) = read.unwrap_or_default();
             assert_eq!(free(), (24 + used, 24));
 
@@ -3662,7 +3665,7 @@ mod tests {
             std::fs::write(details(&old.ledger.as_ref().unwrap().path), "[{").unwrap();
             let row = shown(&new);
             assert_eq!(row["reserved_bytes"], 8u64 << 30);
-            assert_eq!(figures(&row), None);
+            has(&row, None);
             assert_eq!(free(), (24, 24));
         }
     }
