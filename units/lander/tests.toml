@@ -8,6 +8,12 @@ parser = "cargo"
 time = "10m"
 
 [[step]]
+name = "cli"
+run = "tests/hgl-ai-lander"
+parser = "cargo"
+time = "10m"
+
+[[step]]
 name = "contracts"
 run = "tests/contracts"
 parser = "cargo"
