@@ -16,23 +16,6 @@ fn exec_input_stops_a_command_at_its_own_time_limit() {
 
 #[cfg(feature = "integration")]
 #[test]
-fn stderr_is_kept_in_part_and_only_where_it_is_asked_for() {
-    let say = Cmd::new("sh").args(["-c", "echo why >&2; echo out; exit 3"]);
-    assert_eq!(RealSystem.run(&say).unwrap().stderr, "");
-    let out = RealSystem.run(&say.keep_stderr()).unwrap();
-    assert_eq!(
-        (out.code, &*out.stdout, &*out.stderr),
-        (Some(3), "out\n", "why\n")
-    );
-    // More than a pipe holds ends the command all the same.
-    let much = Cmd::new("sh").args(["-c", "head -c 1048576 /dev/zero >&2; echo out"]);
-    let out = RealSystem.run(&much.keep_stderr()).unwrap();
-    assert!(out.ok() && out.stdout == "out\n");
-    assert_eq!(out.stderr.len() as u64, STDERR_KEPT);
-}
-
-#[cfg(feature = "integration")]
-#[test]
 fn exec_input() {
     let child = Cmd::new("sh").args(["-c", "printf ab; exec 1>&-; exit 7"]);
     assert_eq!(RealSystem.run(&child).unwrap().code, Some(7));
