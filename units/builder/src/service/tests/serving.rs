@@ -817,7 +817,7 @@ async fn a_step_reserves_what_the_records_show_after_a_start() {
     assert_eq!(first["peak_bytes"], 64 * MIB);
     site.worker.drained().await;
 
-    fs::remove_file(site.worker.lane.cfg.root.join("ledger/.peaks")).unwrap();
+    fs::remove_file(site.worker.lane.cfg.root.join("ledger/.peaks.v2")).unwrap();
     site.worker = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
     site.worker.shows.send_replace(Some(1));
     let ended = site.saved(FIRST).await;
