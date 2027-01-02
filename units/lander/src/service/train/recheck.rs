@@ -64,7 +64,7 @@ pub(super) struct Group<'g, 'a> {
 #[derive(Default)]
 struct Tail {
     through: Option<u64>,
-    events: Vec<Message>,
+    events: Vec<Arc<Message>>,
 }
 
 /// One member as the short read found it.
@@ -192,7 +192,7 @@ impl Lander {
         ensure!(place >= from, "train event history moved back");
         for seq in from + 1..=place {
             self.keep_lease(&lane.repo, r, s).await?;
-            tail.events.push(self.attempt_event(seq).await?);
+            tail.events.push(Arc::new(self.attempt_event(seq).await?));
         }
         tail.through = Some(place);
         Ok(())
@@ -481,7 +481,11 @@ fn current_labels(
 }
 
 /// The labels in the last event of the forge that gives all of this pull request.
-fn told_labels(events: &[Message], repo: &str, pr: u64) -> Option<Vec<String>> {
+fn told_labels<M: std::borrow::Borrow<Message>>(
+    events: &[M],
+    repo: &str,
+    pr: u64,
+) -> Option<Vec<String>> {
     let of = |m: &&Message| {
         let about = m.env.about.as_ref();
         m.env.sender == "forge"
@@ -489,7 +493,11 @@ fn told_labels(events: &[Message], repo: &str, pr: u64) -> Option<Vec<String>> {
             && m.body["kind"] == "pull-request-labelled"
             && about.is_some_and(|a| a.repo.as_deref() == Some(repo) && a.pr == Some(pr))
     };
-    let last = events.iter().filter(of).max_by_key(|m| m.place.seq)?;
+    let last = events
+        .iter()
+        .map(std::borrow::Borrow::borrow)
+        .filter(of)
+        .max_by_key(|m| m.place.seq)?;
     serde_json::from_value(last.body["names"].clone()).ok()
 }
 
