@@ -51,6 +51,8 @@ pub struct Ledger {
     pub(crate) last_end: BTreeMap<String, u64>,
     #[serde(default)]
     pub(crate) turns_seeded: bool,
+    #[serde(default, skip_serializing_if = "crate::hub_store::Samples::is_empty")]
+    pub(crate) hub_store: crate::hub_store::Samples,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +109,7 @@ impl Ledger {
             && self.ends.is_empty()
             && self.last_end.is_empty()
             && !self.turns_seeded
+            && self.hub_store.is_empty()
             && self.schedules.is_empty()
             && self.idle.seats.is_empty()
             && self.idle.checked_at.is_empty()

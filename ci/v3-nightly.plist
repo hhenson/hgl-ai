@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+The nightly run of v3 on a Mac (ci/v3-nightly.sh, hgl-ai#8238): at 02:00 of the host's local
+time, as a system job of a plain user, so that it needs no login. A Mac that slept then runs it
+when it wakes. To install:
+1. Copy ci/v3-nightly.sh to a place of its own: a checkout may change under a run.
+2. As that user write .config/hgl-ai/v3-nightly.env in the home directory. A shell reads it, so
+   quote a value that has spaces. Full paths:
+     HGL_AI_NIGHTLY_SCRIPT=the copy of v3-nightly.sh
+     HGL_AI_NIGHTLY_DIR=a directory for the run alone, by a short path
+     HGL_AI_NIGHTLY_REPO=the URL that this user clones hgl-ai from
+     HGL_AI_NIGHTLY_TELL='a command that takes the text of a failed night on its stdin'
+     HGL_AI_NIGHTLY_JOBS=fewer than 16 on a small Mac: launchd sets no memory limit
+     PATH=where cargo, rustc, git, nats-server, jq and tar are, and /usr/bin:/bin:/usr/sbin:/sbin
+3. Copy this file and v3-nightly-check.plist to /Library/LaunchDaemons, owned by root, mode 644.
+   Name the user in each copy: sudo plutil -insert UserName -string USER COPY
+4. sudo launchctl bootstrap system COPY, for each. The check runs at once. With no result yet it
+   tells so, which shows that a failure arrives.
+A run by hand: sudo launchctl kickstart system/v3-nightly
+The result: the file `result` in HGL_AI_NIGHTLY_DIR. `logs/` there has each test, as passed,
+failed or ignored. What the job itself says is in HGL_AI_NIGHTLY_DIR with `.out` at its end.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>v3-nightly</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>export HOME=~; set -a; . ~/.config/hgl-ai/v3-nightly.env || exit; set +a; exec /bin/sh "$HGL_AI_NIGHTLY_SCRIPT" "$HGL_AI_NIGHTLY_DIR" &gt;"$HGL_AI_NIGHTLY_DIR.out" 2&gt;&amp;1</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>2</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>Nice</key>
+  <integer>10</integer>
+  <!-- The script answers a stop and still writes its result. -->
+  <key>ExitTimeOut</key>
+  <integer>120</integer>
+</dict>
+</plist>

@@ -45,6 +45,8 @@
 # example in a process of its own only without a runner (hgl-ai#3583).
 # What the failed tests printed comes again at the end, where `hgl-ai build log` opens the log:
 # at most HGL_AI_V3_FAILED_BYTES bytes of each target (default 16384, 0 for none; hgl-ai#3753).
+# HGL_AI_V3_PLATFORM, a platform as unit.toml names it (macos-arm64), leaves the units that do
+# not list it out of a run of the whole integration tier (hgl-ai#8238). The kit stays.
 # Exit 0: passed. 1: a check failed or the change is refused. 2: a usage error.
 set -u
 
@@ -300,6 +302,18 @@ elif [ "$integration" = 1 ]; then
   say "the integration tier of every target; no change is judged"
   [ "$hub" = 1 ] || kit=1
   tree_units >"$scratch/selected" || die "cannot read the units"
+  if [ -n "${HGL_AI_V3_PLATFORM:-}" ]; then
+    . ci/unit-platforms.sh
+    while IFS= read -r unit; do
+      platforms "units/$unit/unit.toml" >"$scratch/platforms" ||
+        die "units/$unit: cannot read the platforms of its unit.toml"
+      if matches -qxF "$HGL_AI_V3_PLATFORM" "$scratch/platforms"; then
+        echo "$unit"
+      elif in_run "$unit"; then
+        say "units/$unit: not for $HGL_AI_V3_PLATFORM" >&2
+      fi
+    done <"$scratch/units" >"$scratch/selected"
+  fi
 else
   git diff --ignore-submodules=dirty --name-only -z --no-renames "$base" HEAD >"$scratch/changed.z" ||
     die "cannot compare HEAD with $base"
@@ -415,7 +429,11 @@ say "gates:${targets:- nothing}"
 tools=
 [ -z "$targets" ] && [ -z "$checked" ] || tools=cargo
 [ "$kit" = 0 ] && [ -z "$gated" ] || tools="$tools nats-server"
-[ "$hub" = 0 ] || [ -z "$gated" ] || tools="$tools forgejo node npm"
+# The tests that start these are Linux only.
+case ${HGL_AI_V3_PLATFORM:-} in
+  macos-*) ;;
+  *) [ "$hub" = 0 ] || [ -z "$gated" ] || tools="$tools forgejo node npm" ;;
+esac
 [ "$landing$integration" != 11 ] || tools="$tools nats-server forgejo sqlite3"
 for tool in $tools; do
   command -v "$tool" >/dev/null 2>&1 || fail "missing tool $tool, which the v3 targets need"

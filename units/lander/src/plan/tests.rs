@@ -1067,3 +1067,114 @@ async fn legacy_retry_beyond_chain_errors_instead_of_treating_gate_fresh() -> Re
     assert!(matches!(state, State::Open(_)));
     Ok(())
 }
+
+#[test]
+fn libraries_and_user_list_edits_choose_primary_and_scope() {
+    let row = json!({"verdicts":["linux-x86_64"]});
+    let rows = json!({
+        "builder": row, "recipe": row, "capcall": row, "engine": row,
+        "kit": row, "contracts": row,
+        "repository": {"verdicts":["linux-x86_64"], "paths":["docs/"]}
+    });
+    // Plain library changes.
+    for names in [
+        &["libs/recipe/src/lib.rs"][..],
+        &["libs/recipe/lib.toml"],
+        &["libs/recipe/lib.toml", "libs/recipe/src/lib.rs"],
+    ] {
+        let chosen = choose("demo", &rows, &paths(names)).unwrap();
+        assert_eq!(chosen.primary, "recipe", "{names:?}");
+        assert!(chosen.is_library, "{names:?}");
+        assert!(chosen.lib_users.is_empty(), "{names:?}");
+        assert_eq!(scope_of(&chosen, &rows), ["libs/recipe/"]);
+    }
+    // Unit adding or removing itself in one or more provider `lib.toml` files.
+    let chosen = choose(
+        "demo",
+        &rows,
+        &paths(&["units/builder/Cargo.toml", "libs/recipe/lib.toml"]),
+    )
+    .unwrap();
+    assert_eq!(chosen.primary, "builder");
+    assert!(!chosen.is_library);
+    assert_eq!(chosen.lib_users, paths(&["recipe"]));
+    assert_eq!(
+        scope_of(&chosen, &rows),
+        ["libs/recipe/lib.toml", "units/builder/"]
+    );
+    // Library adding or removing itself in another library's `lib.toml`.
+    let chosen = choose(
+        "demo",
+        &rows,
+        &paths(&[
+            "libs/engine/Cargo.toml",
+            "libs/recipe/lib.toml",
+            "libs/capcall/lib.toml",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(chosen.primary, "engine");
+    assert!(chosen.is_library);
+    assert_eq!(chosen.lib_users, paths(&["capcall", "recipe"]));
+    assert_eq!(
+        scope_of(&chosen, &rows),
+        [
+            "libs/capcall/lib.toml",
+            "libs/engine/",
+            "libs/recipe/lib.toml"
+        ]
+    );
+    // Disallowed combinations.
+    for (names, why) in [
+        (
+            &["units/builder/Cargo.toml", "libs/recipe/src/lib.rs"][..],
+            "crosses units",
+        ),
+        (
+            &["libs/engine/Cargo.toml", "libs/recipe/src/lib.rs"],
+            "crosses units",
+        ),
+        (
+            &["libs/engine/lib.toml", "libs/recipe/lib.toml"],
+            "crosses units",
+        ),
+        (&["kit/src/lib.rs", "libs/recipe/lib.toml"], "crosses units"),
+        (
+            &["contracts/a/b.json", "libs/recipe/lib.toml"],
+            "crosses units",
+        ),
+        (&["docs/a.md", "libs/recipe/lib.toml"], "crosses units"),
+        (
+            &["units/recipe/Cargo.toml", "libs/recipe/lib.toml"],
+            "crosses units",
+        ),
+        (&["libs/kit/src/lib.rs"], "reserved name"),
+        (&["libs/contracts/lib.toml"], "reserved name"),
+        (&["libs/repository/src/lib.rs"], "reserved name"),
+        (&["libs/README.md"], "no gate covers libs/README.md"),
+    ] {
+        let e = choose("demo", &rows, &paths(names)).unwrap_err();
+        assert!(e.to_string().contains(why), "{names:?}: {e}");
+        assert!(ends_ask(&e), "{names:?}");
+    }
+    // `tests_file_in` and `recipe_dir_in` place libraries under `libs/<name>/`.
+    let main = "a".repeat(40);
+    let merge = "b".repeat(40);
+    assert_eq!(
+        tests_file_in("demo", "recipe", true, &main, &merge),
+        format!("{merge}:libs/recipe/tests.toml")
+    );
+    assert_eq!(
+        tests_file_in("demo", "builder", false, &main, &merge),
+        format!("{merge}:units/builder/tests.toml")
+    );
+    assert_eq!(recipe_dir_in("demo", "recipe", OwnDir::Lib), "libs/recipe/");
+    assert_eq!(
+        recipe_dir_in("demo", "builder", OwnDir::Unit),
+        "units/builder/"
+    );
+    assert_eq!(
+        recipe_dir_in("demo", "recipe", OwnDir::Reviewed),
+        "units/builder/plans/demo/recipe/"
+    );
+}

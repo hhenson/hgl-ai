@@ -169,15 +169,24 @@ impl Worker {
                 });
             }
         }
-        let mut paths = Vec::new();
-        if !crate::unit::is_area(unit) {
-            paths.push(crate::unit::path(unit, "tests.toml"));
-        }
-        if crate::unit::is_area(unit) || self.lane.cfg.is_judge(repo) {
-            paths.push(format!("{}/tests.toml", crate::unit::plan(repo, unit)));
-        }
-        let (lane, unit, head) = (self.lane.clone(), unit.to_owned(), head.to_owned());
+        let (lane, repo, unit, head) = (
+            self.lane.clone(),
+            repo.to_owned(),
+            unit.to_owned(),
+            head.to_owned(),
+        );
         Ok(tokio::task::spawn_blocking(move || {
+            let dir = source
+                .as_ref()
+                .and_then(|src| lane.dir_at(src, &head, &unit).ok().flatten())
+                .unwrap_or_else(|| crate::unit::dir(&unit));
+            let mut paths = Vec::new();
+            if !crate::unit::is_area(&unit) {
+                paths.push(crate::unit::path_in(&dir, "tests.toml"));
+            }
+            if crate::unit::is_area(&unit) || lane.cfg.is_judge(&repo) {
+                paths.push(format!("{}/tests.toml", crate::unit::plan(&repo, &unit)));
+            }
             let tests = source
                 .as_ref()
                 .filter(|_| named.has_tests())
@@ -187,7 +196,7 @@ impl Worker {
                 });
             let tracked = |path: &str| {
                 let src = source.as_ref();
-                src.is_some_and(|src| lane.tracked(src, &head, &unit, path))
+                src.is_some_and(|src| lane.tracked_in(src, &head, &dir, path))
             };
             for view in &mut views {
                 let Ok((recipe, plan)) = &mut view.chosen else {
@@ -321,10 +330,12 @@ impl Worker {
         } else if let Some(src) = self.lane.cfg.placement_sources.get(repo) {
             let lane = self.lane.clone();
             let (src, head) = (src.clone(), head.to_owned());
-            // A unit that is not on main yet has its reviewed plan there.
+            // A unit or library that is not on main yet has its reviewed plan there.
             let mut paths = Vec::new();
             if !crate::unit::is_area(unit) {
-                paths.push(crate::unit::path(unit, "recipe.toml"));
+                for dir in crate::unit::dirs(unit) {
+                    paths.push(crate::unit::path_in(&dir, "recipe.toml"));
+                }
             }
             if crate::unit::is_area(unit) || self.lane.cfg.is_judge(repo) {
                 paths.push(format!("{}/recipe.toml", crate::unit::plan(repo, unit)));

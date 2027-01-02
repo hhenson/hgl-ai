@@ -37,6 +37,8 @@ pub(super) struct Reviewed {
     pub review: Judgement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<GateUnit>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub library: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<crate::contract_read::Read>,
 }
@@ -964,12 +966,14 @@ impl Journal {
             reviewed.push(Reviewed {
                 unit: if work.passes.is_empty() {
                     let deployed = decision.changed()?;
-                    crate::plan::is_unit(&deployed.unit).then(|| deployed.clone())
+                    (!decision.library && crate::plan::is_unit(&deployed.unit))
+                        .then(|| deployed.clone())
                 } else if work.gate.unit_train() {
                     Some(decision.changed()?.clone())
                 } else {
                     None
                 },
+                library: decision.library,
                 ask: check.ask.clone(),
                 staged: staged.clone(),
                 review: decision.review.clone(),
@@ -1087,6 +1091,7 @@ impl Journal {
             train,
             scoped: None,
             unit: decisions.last().context("missing pass")?.changed()?.clone(),
+            library: final_review.library,
             proofs,
             over: None,
             state: State::Dispatched,

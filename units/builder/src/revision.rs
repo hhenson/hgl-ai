@@ -76,7 +76,18 @@ pub fn checkout_unit(tree: &Path, source: &OsStr, head: &OsStr, unit: &str) -> R
         query(&["rev-parse", "--is-shallow-repository"])? == "false",
         "incomplete unit history"
     );
-    crate::history::version_at(&crate::unit::dir(unit), "HEAD", query)
+    let dir = if matches!(
+        unit,
+        crate::unit::REPOSITORY | crate::unit::KIT | crate::unit::CONTRACTS
+    ) {
+        crate::unit::dir(unit)
+    } else {
+        let u = crate::unit::dir(unit);
+        let l = crate::unit::lib_dir(unit);
+        let list = query(&["--literal-pathspecs", "ls-tree", "HEAD", "--", &u, &l])?;
+        crate::unit::from_ls_tree(unit, &list)?.unwrap_or(u)
+    };
+    crate::history::version_at(&dir, "HEAD", query)
 }
 
 fn fetch(tree: &Path, source: &OsStr, head: &OsStr, history: bool) -> Result<()> {

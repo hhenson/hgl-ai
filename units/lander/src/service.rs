@@ -209,6 +209,8 @@ struct Lane {
     changes: BTreeMap<String, Changes>,
     /// The asks of this round that a later one can stand on.
     stack: Stack,
+    /// `main` commit for which `stack`'s library user graph was loaded.
+    stack_libs_main: Option<String>,
     /// Per-look train state. Rebuild from the journal on every look.
     train: Option<train::Train>,
     /// The members of the gate that is saved: a label that only delays a start is late.
@@ -269,6 +271,7 @@ impl Lane {
             gate_records: std::sync::Mutex::new(BTreeMap::new()),
             changes: BTreeMap::new(),
             stack: Stack::default(),
+            stack_libs_main: None,
             train: None,
             started: BTreeSet::new(),
             rereads: None,
@@ -366,6 +369,8 @@ struct Judged {
     blocking_member: Option<train::BlockingMember>,
     /// The paths that the change can have.
     scope: Vec<String>,
+    /// True when the primary target lives under `libs/`.
+    is_library: bool,
     /// The owner's rows that chose the unit.
     rows: Value,
     work: Works,

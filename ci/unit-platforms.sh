@@ -1,5 +1,5 @@
 # shellcheck shell=sh
-# Sourced by ci/release-package.sh and ci/v3-nightly.sh. `platforms FILE` prints the
+# Sourced by ci/release-package.sh, ci/v3-nightly.sh and ci/v3-gate.sh. `platforms FILE` prints the
 # `platforms` of a unit.toml, one on a line. No program that is there before the build
 # prints them. This reads a list of plain strings and refuses every other form.
 platforms() {

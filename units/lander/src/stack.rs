@@ -1,7 +1,10 @@
 //! Which asks a gate stands on, and the order in which they are to land (hgl-ai#4864). A
 //! change that depends on one ahead of it is gated on the `main` that it is to land on.
 //! Whether one depends on another is for `past.rs` alone to say ([voided_by]).
-use crate::past::{AskedOn, voided_by};
+use crate::{
+    libs::LibUsers,
+    past::{AskedOn, voided_by_with},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What an ask changes.
@@ -9,16 +12,21 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct Change {
     pub unit: String,
     pub paths: BTreeSet<String>,
+    /// Additional gated targets beyond `unit` (e.g. a library's transitive users, or a
+    /// provider library whose `lib.toml` changed and its transitive users).
+    pub extra_targets: BTreeSet<String>,
 }
 
 impl Change {
-    fn independent(&self, other: &Change) -> bool {
-        !self.depends_on(other) && !other.depends_on(self)
+    fn independent(&self, other: &Change, libs: &LibUsers) -> bool {
+        !self.depends_on(other, libs) && !other.depends_on(self, libs)
     }
 
     /// Whether the landing of the other would void a gate of this one.
-    fn depends_on(&self, other: &Change) -> bool {
-        voided_by(&self.unit, &other.paths)
+    fn depends_on(&self, other: &Change, libs: &LibUsers) -> bool {
+        std::iter::once(&self.unit)
+            .chain(&self.extra_targets)
+            .any(|target| voided_by_with(target, &other.paths, libs))
     }
 }
 
@@ -49,22 +57,36 @@ pub(crate) struct Stack {
     below: Vec<Below>,
     /// The asks before the one looked at that wait for a gate, or for one of these.
     waiters: Vec<Waiter>,
+    /// Transitive users of each shared library on `main`.
+    libs: LibUsers,
 }
 
 impl Stack {
     pub fn new(most: u32) -> Self {
+        Self::with_libs(most, LibUsers::new())
+    }
+
+    pub fn with_libs(most: u32, libs: LibUsers) -> Self {
         Self {
             most: most as usize,
             below: Vec::new(),
             waiters: Vec::new(),
+            libs,
         }
+    }
+
+    pub fn set_libs(&mut self, libs: LibUsers) {
+        self.libs = libs;
     }
 
     pub fn add(&mut self, request: &str, pr: u64, head: &str, change: &Change) {
         if self.most == 0 {
             return;
         }
-        let under = self.depends(&change.unit);
+        let mut under = BTreeSet::new();
+        for target in std::iter::once(&change.unit).chain(&change.extra_targets) {
+            under.extend(self.depends(target));
+        }
         self.below.push(Below {
             request: request.into(),
             pr,
@@ -92,7 +114,7 @@ impl Stack {
             let pr = waiter.pr;
             match (&waiter.change, change) {
                 (Some(first), Some(then)) => {
-                    let one = !first.independent(then);
+                    let one = !first.independent(then, &self.libs);
                     one.then(|| {
                         format!(
                             "#{pr} is ahead in the queue and still waits, and one of the two \
@@ -118,7 +140,7 @@ impl Stack {
                 || waiter.change.as_ref().is_some_and(|first| {
                     members.iter().all(|ask| {
                         let change = changes.get(&ask.request);
-                        change.is_some_and(|then| first.independent(then))
+                        change.is_some_and(|then| first.independent(then, &self.libs))
                     })
                 })
         })
@@ -128,7 +150,7 @@ impl Stack {
     fn depends(&self, unit: &str) -> BTreeSet<usize> {
         let mut all = BTreeSet::new();
         for (at, below) in self.below.iter().enumerate() {
-            if voided_by(unit, &below.paths) {
+            if voided_by_with(unit, &below.paths, &self.libs) {
                 all.insert(at);
                 all.extend(&below.under);
             }
@@ -141,7 +163,7 @@ impl Stack {
     /// of `units/checks`: the builder judges by the landed one.
     pub fn under(&self, unit: &str) -> Vec<&Below> {
         // Every path voids the gate of such a target.
-        if voided_by(unit, &BTreeSet::new()) {
+        if voided_by_with(unit, &BTreeSet::new(), &self.libs) {
             return Vec::new();
         }
         let under = self.depends(unit).into_iter();
@@ -159,18 +181,29 @@ impl Stack {
 /// the late one goes after that and voids nothing. `gates` has the saved gates in the order
 /// asked for, and `live` the requests whose gates still count. A change that is not known
 /// is taken to depend on each other.
+#[cfg(test)]
 pub(crate) fn order(
     asks: &[&str],
     gates: &[AskedOn],
     live: &BTreeSet<String>,
     changes: &BTreeMap<String, Change>,
 ) -> Vec<usize> {
+    order_with(asks, gates, live, changes, &LibUsers::new())
+}
+
+pub(crate) fn order_with(
+    asks: &[&str],
+    gates: &[AskedOn],
+    live: &BTreeSet<String>,
+    changes: &BTreeMap<String, Change>,
+    libs: &LibUsers,
+) -> Vec<usize> {
     let on = |a: usize, b: usize| {
         let mut rows = gates.iter().filter(|row| row.request == asks[a]);
         rows.any(|row| row.on.iter().any(|request| request == asks[b]))
     };
     let needs = |a: usize, b: usize| match (changes.get(asks[a]), changes.get(asks[b])) {
-        (Some(a), Some(b)) => a.depends_on(b),
+        (Some(a), Some(b)) => a.depends_on(b, libs),
         _ => true,
     };
     let asked = |a: usize| {
@@ -207,11 +240,33 @@ mod tests {
         Change {
             unit: unit.into(),
             paths: [path.to_owned()].into(),
+            extra_targets: BTreeSet::new(),
         }
     }
 
+    fn lib_change(unit: &str, path: &str, users: &[&str]) -> Change {
+        Change {
+            unit: unit.into(),
+            paths: [path.to_owned()].into(),
+            extra_targets: users.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn lib_users() -> LibUsers {
+        let set = |names: &[&str]| {
+            names
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        LibUsers::from([
+            ("recipe".into(), set(&["builder", "engine", "tester"])),
+            ("engine".into(), set(&["builder", "tester"])),
+        ])
+    }
+
     fn stack(most: u32, changes: &[(&str, &str)]) -> Stack {
-        let mut stack = Stack::new(most);
+        let mut stack = Stack::with_libs(most, lib_users());
         for (pr, (unit, path)) in (1..).zip(changes) {
             stack.add(&format!("land-{pr}"), pr, "head", &change(unit, path));
         }
@@ -221,10 +276,10 @@ mod tests {
     #[test]
     fn a_gate_stands_on_those_it_depends_on_and_on_theirs() {
         let ahead = [
-            ("rules", "units/rules/a"),
+            ("recipe", "libs/recipe/src/lib.rs"),
             ("tree", "units/tree/a"),
             ("repository", "docs/a"),
-            ("install", "units/install/a"),
+            ("builder", "units/builder/a"),
             ("tree", "units/tree/b"),
         ];
         let under = |most, ahead: &[_], unit: &str| -> Vec<u64> {
@@ -232,15 +287,16 @@ mod tests {
             stack.under(unit).iter().map(|below| below.pr).collect()
         };
         assert_eq!(under(3, &ahead, "tree"), [2, 5]);
-        assert_eq!(under(3, &ahead, "rules"), [1]);
-        // It reads `rules`.
-        assert_eq!(under(3, &ahead, "install"), [1, 4]);
+        assert_eq!(under(3, &ahead, "recipe"), [1]);
+        // `builder` is a transitive user of `recipe`.
+        assert_eq!(under(3, &ahead, "builder"), [1, 4]);
+        // `cap` does not use `recipe`.
         assert!(under(3, &ahead, "cap").is_empty());
         // Its gate reads the whole tree.
         assert_eq!(under(3, &ahead, "checks"), [1, 2, 3, 4, 5]);
-        // It reads `builder`, which does not read it.
-        let builder = [("builder", "units/builder/tests.toml")];
-        assert_eq!(under(3, &builder, "tester"), [1]);
+        // `tester` uses `engine`, which does not read `tester` in `under`.
+        let engine = [("engine", "libs/engine/src/lib.rs")];
+        assert_eq!(under(3, &engine, "tester"), [1]);
         let tester = [("tester", "units/tester/a")];
         assert!(under(3, &tester, "builder").is_empty());
         for exact in ["repository", "kit", "contracts", "release"] {
@@ -253,52 +309,84 @@ mod tests {
         assert!(under(3, &checks, "tree").is_empty());
         assert!(under(3, &checks, "checks").is_empty());
         assert!(under(0, &ahead, "tree").is_empty());
+
+        // A library change with extra targets pulls in earlier changes to its users, so a
+        // later user stands on both in landing order.
+        let mut s = Stack::with_libs(3, lib_users());
+        s.add("land-1", 1, "head", &change("builder", "units/builder/a"));
+        s.add(
+            "land-2",
+            2,
+            "head",
+            &lib_change("engine", "libs/engine/src/lib.rs", &["builder", "tester"]),
+        );
+        let prs: Vec<u64> = s.under("tester").iter().map(|b| b.pr).collect();
+        assert_eq!(prs, [1, 2]);
     }
 
     #[test]
     fn a_change_passes_only_those_that_wait_and_are_independent_of_it() {
-        let held = |waiting: &[(&str, &str)], (unit, path): (&str, &str)| {
+        let held = |waiting: &[Change], then: &Change| {
             // No gate stands on another, and the order is the same.
-            let mut stack = Stack::new(0);
-            for (pr, (unit, path)) in (1..).zip(waiting) {
-                stack.wait(pr, Some(change(unit, path)));
+            let mut stack = Stack::with_libs(0, lib_users());
+            for (pr, c) in (1..).zip(waiting) {
+                stack.wait(pr, Some(c.clone()));
             }
-            let why = stack.held_up(Some(&change(unit, path)));
+            let why = stack.held_up(Some(then));
             let pr = |why: String| why[1..].split(' ').next().unwrap().parse::<u64>().unwrap();
             why.map(pr)
         };
-        let install = ("install", "units/install/a");
-        let (rules, tree) = (("rules", "units/rules/a"), ("tree", "units/tree/a"));
-        let checks = ("checks", "units/checks/a");
-        let builder = ("builder", "units/builder/tests.toml");
-        let tester = ("tester", "units/tester/a");
-        type Row<'a> = (&'a [(&'a str, &'a str)], (&'a str, &'a str), Option<u64>);
-        let rows: [Row; 13] = [
-            (&[], tree, None),
-            // The measured case.
-            (&[install], ("usage", "units/usage/a"), None),
-            (&[install], ("state", "units/state/a"), None),
-            (&[install], ("cap", "units/cap/a"), None),
-            (&[install], checks, Some(1)),
-            (&[tree], ("tree", "units/tree/b"), Some(1)),
-            // One reads the other, in either order.
-            (&[install], rules, Some(1)),
-            (&[rules], install, Some(1)),
-            (&[tester], builder, Some(1)),
-            (&[builder], tester, Some(1)),
-            (&[checks], tree, Some(1)),
+        let install = change("install", "units/install/a");
+        let rules = change("rules", "units/rules/a");
+        let tree = change("tree", "units/tree/a");
+        let tree_b = change("tree", "units/tree/b");
+        let cap = change("cap", "units/cap/a");
+        let checks = change("checks", "units/checks/a");
+        let builder = change("builder", "units/builder/a");
+        let tester = change("tester", "units/tester/a");
+        let recipe = lib_change(
+            "recipe",
+            "libs/recipe/src/lib.rs",
+            &["builder", "engine", "tester"],
+        );
+        let engine = lib_change("engine", "libs/engine/src/lib.rs", &["builder", "tester"]);
+        type Row<'a> = (&'a [Change], &'a Change, Option<u64>);
+        let rows: [Row; 14] = [
+            (&[], &tree, None),
+            // Unrelated units pass each other.
+            (std::slice::from_ref(&install), &rules, None),
+            (std::slice::from_ref(&install), &cap, None),
+            (std::slice::from_ref(&install), &checks, Some(1)),
+            (std::slice::from_ref(&tree), &tree_b, Some(1)),
+            // A library and its direct/transitive users depend on each other in either order.
+            (std::slice::from_ref(&recipe), &builder, Some(1)),
+            (std::slice::from_ref(&builder), &recipe, Some(1)),
+            (std::slice::from_ref(&engine), &tester, Some(1)),
+            (std::slice::from_ref(&tester), &engine, Some(1)),
+            (std::slice::from_ref(&recipe), &engine, Some(1)),
+            // A unit that does not use the library passes it freely.
+            (std::slice::from_ref(&recipe), &tree, None),
+            (std::slice::from_ref(&checks), &tree, Some(1)),
             // Each one that waits counts, not the first alone.
-            (&[rules, tree], ("tree", "units/tree/b"), Some(2)),
-            (&[rules, tree], ("cap", "units/cap/a"), None),
+            (&[rules.clone(), tree.clone()], &tree_b, Some(2)),
+            (&[rules.clone(), tree.clone()], &cap, None),
         ];
         for (waiting, then, by) in rows {
             assert_eq!(held(waiting, then), by, "{waiting:?} {then:?}");
         }
         // Their gates need the exact `main`.
         for exact in ["repository", "kit", "contracts", "release"] {
-            let exact = (exact, "docs/a");
-            assert_eq!(held(&[exact], tree), Some(1), "{exact:?}");
-            assert_eq!(held(&[tree], exact), Some(1), "{exact:?}");
+            let exact = change(exact, "docs/a");
+            assert_eq!(
+                held(std::slice::from_ref(&exact), &cap),
+                Some(1),
+                "{exact:?}"
+            );
+            assert_eq!(
+                held(std::slice::from_ref(&cap), &exact),
+                Some(1),
+                "{exact:?}"
+            );
         }
     }
 
@@ -325,9 +413,9 @@ mod tests {
         }
     }
 
-    /// The unit of each ask, the saved gates, those that count, and the order.
+    /// The change of each ask, the saved gates, those that count, and the order.
     type Case<'a> = (
-        &'a [(&'a str, &'a str)],
+        &'a [(&'a str, &'a str, &'a str)],
         &'a [AskedOn],
         &'a [&'a str],
         [usize; 3],
@@ -336,14 +424,35 @@ mod tests {
     #[test]
     fn a_late_ask_lands_after_the_gates_that_it_would_void() {
         let asks = ["a", "b", "c"];
-        let same = [("a", "tree"), ("b", "tree"), ("c", "tree")];
-        let other = [("a", "tree"), ("b", "cap"), ("c", "tree")];
-        // `a` is read by `c`, and does not read it.
-        let read = [("a", "rules"), ("b", "cap"), ("c", "install")];
-        // `a` reads `b`, which does not read it.
-        let reads = [("a", "install"), ("b", "rules"), ("c", "cap")];
+        let same = [
+            ("a", "tree", "units/tree/a"),
+            ("b", "tree", "units/tree/b"),
+            ("c", "tree", "units/tree/c"),
+        ];
+        let other = [
+            ("a", "tree", "units/tree/a"),
+            ("b", "cap", "units/cap/b"),
+            ("c", "tree", "units/tree/c"),
+        ];
+        // `a` (`recipe`) is used by `c` (`builder`).
+        let read = [
+            ("a", "recipe", "libs/recipe/a"),
+            ("b", "cap", "units/cap/b"),
+            ("c", "builder", "units/builder/c"),
+        ];
+        // `a` (`builder`) uses `b` (`recipe`), which does not depend on `builder` here.
+        let reads = [
+            ("a", "builder", "units/builder/a"),
+            ("b", "recipe", "libs/recipe/b"),
+            ("c", "cap", "units/cap/c"),
+        ];
         // `b` reads the whole tree.
-        let whole = [("a", "tree"), ("b", "checks"), ("c", "cap")];
+        let whole = [
+            ("a", "tree", "units/tree/a"),
+            ("b", "checks", "units/checks/b"),
+            ("c", "cap", "units/cap/c"),
+        ];
+        let libs = lib_users();
         let cases: [Case; 13] = [
             (&whole, &[gate("b", &[])], &["b"], [1, 0, 2]),
             (&reads, &[gate("b", &[])], &["b"], [0, 1, 2]),
@@ -380,13 +489,12 @@ mod tests {
             (&[], &[gate("b", &[])], &["b"], [1, 0, 2]),
         ];
         for (n, (units, gates, live, wanted)) in cases.into_iter().enumerate() {
-            let changes = units.iter().map(|(ask, unit): &(&str, &str)| {
-                let path = format!("units/{unit}/{ask}");
-                (ask.to_string(), change(unit, &path))
+            let changes = units.iter().map(|(ask, unit, path): &(&str, &str, &str)| {
+                (ask.to_string(), change(unit, path))
             });
             let live = live.iter().map(|s| s.to_string()).collect();
             assert_eq!(
-                order(&asks, gates, &live, &changes.collect()),
+                order_with(&asks, gates, &live, &changes.collect(), &libs),
                 wanted,
                 "{n}"
             );

@@ -864,6 +864,7 @@ impl Lander {
         self.flush_pending_gates(lane, r, s).await?;
         let asks = self.in_order(lane, r, s, asks).await?;
         lane.stack = Stack::new(s.figures.stack_ahead);
+        lane.stack_libs_main = None;
         let prs = asks
             .iter()
             .map(|(ask, _)| (ask.request.clone(), ask.pr))
@@ -1151,7 +1152,8 @@ impl Lander {
                 live.insert((*request).to_owned());
             }
         }
-        let order = stack::order(&requests, &lane.gates, &live, &lane.changes);
+        let lib_users = crate::libs::read_users_for_past(ws, &[&main]).await;
+        let order = stack::order_with(&requests, &lane.gates, &live, &lane.changes, &lib_users);
         Ok(order.into_iter().map(|at| asks[at].clone()).collect())
     }
 

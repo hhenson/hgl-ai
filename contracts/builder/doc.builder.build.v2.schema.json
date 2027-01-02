@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.builder.build.<id>: the record of one build, written only by the builder. From v2's `RunRecord` (`HGL_BUILD/run.<id>`): `Summary` (`summary.v1`) flattened, filled by the builder, with `completion` and `handoff`. Added beside it: `replaced`, `replaces`, `compared`, `test_plan`, and the builder's fields of `evt.builder.built`. The lander, deploy and the release unit read `replaced` in the step in which they act.",
+  "description": "doc.builder.build.<id>: the record of one build, written only by the builder. Carries every build but a compile-only one (v3, and v4 where reserved) and one of main (v5, then v7). From v2's `RunRecord` (`HGL_BUILD/run.<id>`): `Summary` (`summary.v1`) flattened, filled by the builder, with `completion` and `handoff`. Added beside it: `replaced`, `replaces`, `compared`, `test_plan`, and the builder's fields of `evt.builder.built`. The lander, deploy and the release unit read `replaced` in the step in which they act.",
   "$ref": "summary.v1.schema.json",
   "type": "object",
   "properties": {
