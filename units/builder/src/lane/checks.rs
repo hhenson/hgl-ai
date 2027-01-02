@@ -1,5 +1,7 @@
-//! Which `checks` program judges a build of hgl-ai (hgl-ai#4453): that of the main which
-//! the build is on. Not the installed one, which knows the rules of its last update only.
+//! Which `checks` program judges a build of hgl-ai (hgl-ai#4453): the newest one here of the
+//! main which the build is on. That is a landed artifact, or the installed program where its
+//! health names a newer commit of that main (hgl-ai#8350) or no artifact is here. Either way
+//! the build runs a copy of its own, so that an update meanwhile changes no verdict.
 use super::Lane;
 use crate::{
     driver::known::Main,
@@ -10,7 +12,11 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 const UNIT: &str = "checks";
 const PROGRAM: &str = "hgl-ai-checks";
@@ -25,8 +31,8 @@ pub struct Landed {
 }
 
 /// The program of one build.
-pub(super) struct Judge {
-    /// Where the executor has it.
+pub(crate) struct Judge {
+    /// Where the executor has the copy of this build.
     pub path: String,
     /// What a result depends on.
     pub identity: Value,
@@ -45,23 +51,52 @@ fn stamp(version: &str) -> Option<&str> {
     (commit.len() == 12 && commit.bytes().all(hex)).then_some(commit)
 }
 
-/// The installed program as it was seen once for a build. The choice, the work and the key of
-/// a Ready result are of this one look: its health can answer otherwise at the next.
+/// The installed program as it was seen once from a private copy. Its digest, health and
+/// execution come from that same copy, so an update or rollback meanwhile mixes no two
+/// executables.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct Installed {
     path: String,
-    sha256: Option<String>,
+    sha256: String,
     /// What its health says its version is. None: it did not say.
     version: Option<String>,
 }
 
+/// Failure while snapshotting the installed checks program.
+enum SnapshotError {
+    /// The installed file could not be copied and no copy writer remains running.
+    Absent(anyhow::Error),
+    /// A host, transport, cancellation, or unproven-writer failure.
+    Host(anyhow::Error),
+}
+
+impl SnapshotError {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Absent(err) | Self::Host(err) => err,
+        }
+    }
+}
+
+/// A private copy of the installed checks program for one build, together with the digest
+/// and health read from that copy.
+pub(super) struct Snapshot {
+    pub installed: Installed,
+    path: String,
+}
+
 impl Installed {
+    /// What a result depends on. A pass from before hgl-ai#8601 can be of a program that had
+    /// taken the place of this one, so its identity had another form.
+    fn identity(&self) -> Value {
+        json!({"copied":self})
+    }
+
     /// With its content too: a version can name no commit.
     fn name(&self) -> String {
         let version = self.version.as_deref().unwrap_or("of unknown version");
         let version = crate::redact::single_line(version, 60);
-        let sha256 = self.sha256.as_deref().unwrap_or("unknown");
-        format!("the installed checks {version}, sha256 {sha256:.12}")
+        format!("the installed checks {version}, sha256 {:.12}", self.sha256)
     }
 }
 
@@ -117,25 +152,118 @@ impl Lane {
         self.packed_checks(&landed.build).is_file()
     }
 
-    /// The installed program, by its content too: an update keeps its path. None for a
-    /// repository that no such program judges.
+    /// Copy the installed program `from` into `dir` as [`PROGRAM`], returning the copy path
+    /// and its SHA-256. No link, as an update can write in place.
+    fn snapshot_local(
+        &self,
+        from: &str,
+        dir: &str,
+    ) -> std::result::Result<(String, String), SnapshotError> {
+        let copy = format!("{dir}/{PROGRAM}");
+        fs::create_dir_all(dir).map_err(|e| SnapshotError::Host(e.into()))?;
+        // One that is there can be a link to the packed program, which a copy would empty.
+        match fs::remove_file(&copy) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(SnapshotError::Host(e.into()));
+            }
+            _ => {}
+        }
+        if let Some(launcher) = self.exec.unit_launcher() {
+            // By a child: a copy that a fork of another thread still has open cannot be
+            // started.
+            let mut command = Command::new("cp");
+            command.args(["--", from, &copy]);
+            let out = launcher
+                .unit_output("checks", &[Path::new(dir)], &mut command)
+                .map_err(|e| SnapshotError::Host(e.into()))?;
+            if !out.status.success() {
+                return Err(SnapshotError::Absent(anyhow::anyhow!("cannot copy {from}")));
+            }
+        } else if let Err(e) = fs::copy(from, &copy) {
+            let err = anyhow::Error::new(e).context(format!("cannot copy {from}"));
+            return Err(
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                {
+                    SnapshotError::Absent(err)
+                } else {
+                    SnapshotError::Host(err)
+                },
+            );
+        }
+        let sha256 = hex::encode(Sha256::digest(
+            fs::read(&copy)
+                .with_context(|| format!("cannot read {copy}"))
+                .map_err(SnapshotError::Host)?,
+        ));
+        Ok((copy, sha256))
+    }
+
+    /// The installed program, from a temporary copy whose digest and health are read together.
+    /// None for a repository that no such program judges.
     pub(crate) fn installed_checks(&self, repo: &str) -> Result<Option<Installed>> {
         if repo != HOME {
             return Ok(None);
         }
         let path = self.checks()?;
-        let sha256 = match &self.ssh {
-            Some(ssh) => Some(ssh.sha256(path).map_err(|e| anyhow::anyhow!("{e:?}"))?),
-            // Its steps say that it is not there.
-            None => fs::read(path)
-                .ok()
-                .map(|bytes| hex::encode(Sha256::digest(bytes))),
+        let (sha256, version) = if let Some(ssh) = &self.ssh {
+            ssh.inspect_program(path)
+                .map_err(|e| anyhow::anyhow!("checks: {e:?}"))?
+        } else {
+            fs::create_dir_all(&self.cfg.root)?;
+            let temp = tempfile::Builder::new()
+                .prefix(".checks-")
+                .tempdir_in(&self.cfg.root)?;
+            let dir = temp.path().to_str().context("checks snapshot path")?;
+            let (copy, sha256) = self
+                .snapshot_local(path, dir)
+                .map_err(SnapshotError::into_error)?;
+            let version = self.installed_version(&copy);
+            (sha256, version)
         };
         Ok(Some(Installed {
             path: path.to_owned(),
             sha256,
-            version: self.installed_version(),
+            version,
         }))
+    }
+
+    /// Snapshot the installed program into `ws`'s judge directory and read its digest and
+    /// health from that copy.
+    fn snapshot_checks(&self, ws: &Workspace) -> std::result::Result<Snapshot, SnapshotError> {
+        let path = self.checks().map_err(SnapshotError::Host)?;
+        // Beside the scratch of the steps, which can read it there and not write it.
+        let dir = format!("{}/{JUDGE_DIR}", ws.tmp);
+        let (copy, sha256, version) = if let Some(ssh) = &self.ssh {
+            let sha256 = ssh
+                .copy_program_checked(path, &dir, PROGRAM)
+                .map_err(|e| match e {
+                    crate::exec::ssh::CopyError::Absent(why) => {
+                        SnapshotError::Absent(anyhow::anyhow!("checks: {why}"))
+                    }
+                    crate::exec::ssh::CopyError::Host(err) => {
+                        SnapshotError::Host(anyhow::anyhow!("checks: {err:?}"))
+                    }
+                })?;
+            let copy = format!("{dir}/{PROGRAM}");
+            let version = ssh
+                .version_at(&copy, &dir)
+                .map_err(|e| SnapshotError::Host(anyhow::anyhow!("checks: {e:?}")))?;
+            (copy, sha256, version)
+        } else {
+            let (copy, sha256) = self.snapshot_local(path, &dir)?;
+            let version = self.installed_version(&copy);
+            (copy, sha256, version)
+        };
+        Ok(Snapshot {
+            installed: Installed {
+                path: path.to_owned(),
+                sha256,
+                version,
+            },
+            path: copy,
+        })
     }
 
     /// All that the choice of a program is made from, besides main itself. A gate has no
@@ -145,61 +273,84 @@ impl Lane {
             return Value::Null;
         };
         let landed: Vec<_> = landed.iter().map(|l| (&l.version, &l.build)).collect();
-        json!({"installed":installed,"landed":landed,"skip":self.cfg.checks_skip})
+        json!({"installed":installed.identity(),"landed":landed,"skip":self.cfg.checks_skip})
     }
 
     /// The newest program that `main` holds: one of `landed`, or the installed one where it
     /// says that it is newer. Without either, the installed one. A version that the operator
-    /// set aside counts as none, so the one before it is not outdated.
-    pub(super) fn judge(
+    /// set aside counts as none, so the one before it is not outdated. When the installed
+    /// program is proven absent with no live writer, a usable landed program still judges;
+    /// otherwise preparation fails with the host error from snapshotting it.
+    pub(crate) fn judge(
         &self,
+        repo: &str,
         ws: &Workspace,
         main: &str,
         landed: &[Landed],
-        installed: &Installed,
-    ) -> Result<Judge> {
+    ) -> Result<Option<(Judge, Option<Installed>)>> {
+        if repo != HOME {
+            return Ok(None);
+        }
         let git = |args: &[&str]| self.git(&ws.src, args);
         let mut versions = crate::history::versions(&crate::unit::dir(UNIT), main, git)?;
         versions.retain(|version| !self.skips_checks(version));
-        let commit = installed.version.as_deref().and_then(stamp);
+        let snapshot = match self.snapshot_checks(ws) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(SnapshotError::Absent(err)) => Err(err),
+            Err(SnapshotError::Host(err)) => return Err(err),
+        };
+        let commit = snapshot
+            .as_ref()
+            .ok()
+            .and_then(|s| s.installed.version.as_deref())
+            .and_then(stamp);
         let (program, newest) = choose(&versions, landed, commit);
         let outdated = newest.map(String::from);
-        let Some(program @ Landed { version, build }) = program else {
-            return Ok(Judge {
-                path: installed.path.clone(),
-                identity: json!(installed),
-                name: installed.name(),
-                program: None,
-                outdated,
-            });
-        };
-        // Beside the scratch of the steps, which can read it there and not write it.
-        let file = self.packed_checks(build);
         let dir = format!("{}/{JUDGE_DIR}", ws.tmp);
         let path = format!("{dir}/{PROGRAM}");
+        let Some(program @ Landed { version, build }) = program else {
+            let snapshot = snapshot?;
+            let judge = Judge {
+                path: snapshot.path,
+                identity: snapshot.installed.identity(),
+                name: snapshot.installed.name(),
+                program: None,
+                outdated,
+            };
+            return Ok(Some((judge, Some(snapshot.installed))));
+        };
+        // Settle any writer still touching `dir` (such as a timed-out health probe) before
+        // placing the landed executable there.
+        self.exec
+            .settle(Some(&dir))
+            .map_err(|e| anyhow::anyhow!("checks: {e:?}"))?;
+        let file = self.packed_checks(build);
         if let Some(ssh) = &self.ssh {
             let packed = file.parent().context("no program directory")?;
             ssh.upload_tree(packed, &dir)
                 .map_err(|e| anyhow::anyhow!("checks: {e:?}"))?;
         } else {
             fs::create_dir_all(&dir)?;
-            // A copy that a fork of another thread still has open cannot be started.
-            // One that is there can be a link to the packed program, which a copy would empty.
+            // Replace any installed snapshot; a former entry can be a link to a packed program.
             match fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
             if fs::hard_link(&file, &path).is_err() {
+                // The link goes first, as a copy that a fork of another thread still has open
+                // cannot be started.
                 fs::copy(&file, &path)?;
             }
         }
-        Ok(Judge {
+        let installed = snapshot.ok().map(|s| s.installed);
+        let judge = Judge {
             path,
             identity: json!(program),
             name: format!("checks {version:.12} of build {build}"),
             program: Some(program.clone()),
             outdated,
-        })
+        };
+        Ok(Some((judge, installed)))
     }
 
     /// The commit of `main` that the change starts from, or `None` when `HEAD` has no
@@ -310,22 +461,20 @@ mod tests {
 
     #[test]
     fn an_installed_program_is_named_by_what_it_says_and_by_its_content() {
-        let named = |version: Option<&str>, sha256: Option<&str>| {
-            let [version, sha256] = [version, sha256].map(|v| v.map(String::from));
-            let path = "checks".into();
+        let named = |version: Option<&str>, sha256: &str| {
             Installed {
-                path,
-                sha256,
-                version,
+                path: "checks".into(),
+                sha256: sha256.into(),
+                version: version.map(String::from),
             }
             .name()
         };
-        let known = named(Some("0.1.0"), Some(MAIN[0]));
+        let known = named(Some("0.1.0"), MAIN[0]);
         assert_eq!(known, "the installed checks 0.1.0, sha256 cccccccccccc");
-        let none = named(None, None);
+        let none = named(None, MAIN[1]);
         assert_eq!(
             none,
-            "the installed checks of unknown version, sha256 unknown"
+            "the installed checks of unknown version, sha256 bbbbbbbbbbbb"
         );
     }
 
