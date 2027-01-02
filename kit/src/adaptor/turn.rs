@@ -13,6 +13,7 @@ pub const MAX_PROMPT: usize = 16 << 20;
 /// Read a turn's prompt from `stdin`, bounded to [`MAX_PROMPT`] bytes, and refuse prompts
 /// over `limit` bytes without echoing prompt bytes in the error. Does not require UTF-8;
 /// callers that need UTF-8 or a character limit check the returned bytes themselves.
+// new-copy: exception: hgl-ai#8745 removes seat-codex's copy in a separate change.
 pub fn read_prompt(
     stdin: &mut dyn std::io::BufRead,
     vendor: &str,
