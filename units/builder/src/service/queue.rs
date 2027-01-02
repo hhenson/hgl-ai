@@ -1491,7 +1491,7 @@ impl Worker {
         self.claim_as(h, d, cancel, self.slots.number()).await
     }
     /// End the build of an author that has waited for a place too long. `false`: it has not.
-    async fn end_without_place(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<bool> {
+    pub(super) async fn end_without_place(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<bool> {
         let Some(waited) = self.waited_out(h, &row.doc.value) else {
             return Ok(false);
         };
@@ -1587,7 +1587,13 @@ impl Worker {
             }
             // A producer needs the checkout and a slot too, so wait without them.
             if row.doc.value["unit"] == "release"
-                && let Some(input) = self.replaced_input(h, &row.doc.value).await?
+                && let Some(input) = listed!(
+                    self,
+                    h,
+                    row.doc,
+                    cancel,
+                    self.replaced_input(h, &row.doc.value)
+                )
             {
                 drop(peer_turn.take());
                 let ended = async {
@@ -1636,7 +1642,14 @@ impl Worker {
             // An input can have been replaced while this waited, and its new build needs
             // both of these.
             if row.doc.value["unit"] == "release"
-                && self.replaced_input(h, &row.doc.value).await?.is_some()
+                && listed!(
+                    self,
+                    h,
+                    row.doc,
+                    cancel,
+                    self.replaced_input(h, &row.doc.value)
+                )
+                .is_some()
             {
                 drop((tree, slot));
                 deadline::queued();
@@ -1648,8 +1661,11 @@ impl Worker {
                 row.doc.value["starting_unit"] = true.into();
                 self.save(h, row.doc).await?;
             }
+            // Whether the record says more than a queued build's may.
+            let mut stated = fleet;
             if fleet || row.doc.value["landing"].is_u64() {
-                let decision = self.unit_turn(h, row.doc).await?;
+                let (decision, waited) = self.listed_unit_turn(h, row.doc, cancel).await?;
+                stated |= waited;
                 row.doc
                     .value
                     .as_object_mut()
@@ -1697,7 +1713,7 @@ impl Worker {
                 }
             }
             if self.starts_none() {
-                if fleet {
+                if stated {
                     self.save(h, row.doc).await?;
                 }
                 return Ok(None);
@@ -1707,7 +1723,7 @@ impl Worker {
             let id = field(&row.doc.value, "id")?;
             if !self.live.take(id).context("cannot hold the build")? {
                 tracing::error!(%id, "another process of this host runs this queued build");
-                if fleet {
+                if stated {
                     self.save(h, row.doc).await?;
                 }
                 return Ok(None);

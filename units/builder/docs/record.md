@@ -14,6 +14,11 @@ and the next one makes it good.
   the order asked, while those waiting for the same checkout are ranked by their
   `rank` in the configured order of builds. A build that starts at once states
   neither.
+- **Without the list of builds:** a start that cannot read it whole waits and reads it again
+  after `waits.result_retry`, queued or running. `reason` says whether the hub answered, and
+  a running build has the phase `read: list of builds`. A release that chooses
+  its packages keeps the phase of that part. A stop ends the wait. So does
+  `waits.author_wait` while an author's build has no place, and the build's limit after.
 - **Running:** `steps` has a row for each step that started, ended or was left
   out, with its `selection`, `trigger_skip` or `reason`. `total_steps` counts
   only the steps that this build runs, with the packing. `usual_ms` is the
