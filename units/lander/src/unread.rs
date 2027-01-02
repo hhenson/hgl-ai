@@ -2,7 +2,7 @@
 //! them itself. The value as it was is kept in a private document before that.
 use crate::redact::redact;
 use anyhow::{Context, Result, bail};
-use hgl_ai_kit::{Doc, Hub, HubError};
+use hgl_ai_kit::{Doc, Hub, HubError, Revision};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -73,6 +73,22 @@ pub(crate) async fn keep_value(hub: &dyn Hub, name: &str, value: &Value) -> Resu
     bail!("no name is left to keep the old value as {first}")
 }
 
+/// Put `new` in the place of an own document that does not read, returning its new revision.
+/// The old value is kept before that, and the health check names both.
+pub(crate) async fn mend_replace(
+    hub: &dyn Hub,
+    mended: &Mended,
+    doc: &Doc,
+    new: Value,
+    how: &str,
+) -> Result<Revision> {
+    let kept = keep(hub, doc).await?;
+    let rev = hub.doc_update(&doc.name, new, doc.revision).await?;
+    let how = format!("it could not be read: {how}. The old value is in {kept}");
+    mended.add(&doc.name, &how);
+    Ok(rev)
+}
+
 /// Put `new` in the place of an own document that does not read, or nothing. The old value is
 /// kept before that, and the health check names both.
 pub(crate) async fn mend(
@@ -82,14 +98,19 @@ pub(crate) async fn mend(
     new: Option<Value>,
     how: &str,
 ) -> Result<()> {
-    let kept = keep(hub, doc).await?;
     match new {
-        Some(new) => _ = hub.doc_update(&doc.name, new, doc.revision).await?,
-        None => hub.doc_delete(&doc.name, doc.revision).await?,
+        Some(new) => {
+            mend_replace(hub, mended, doc, new, how).await?;
+            Ok(())
+        }
+        None => {
+            let kept = keep(hub, doc).await?;
+            hub.doc_delete(&doc.name, doc.revision).await?;
+            let how = format!("it could not be read: {how}. The old value is in {kept}");
+            mended.add(&doc.name, &how);
+            Ok(())
+        }
     }
-    let how = format!("it could not be read: {how}. The old value is in {kept}");
-    mended.add(&doc.name, &how);
-    Ok(())
 }
 
 /// What this run rebuilt, for the health check: the last of each document.
