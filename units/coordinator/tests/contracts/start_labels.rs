@@ -145,6 +145,45 @@ async fn a_task_in_hand_keeps_its_worker_when_its_labels_no_longer_fit() {
 }
 
 #[tokio::test]
+async fn a_start_labels_key_starts_only_its_repository_and_another_unit_routes_nothing() {
+    let (mut p, unit, ctx, m) = setup().await;
+    let answering = p.answer_requests(&unit).await;
+    held_by(&p, json!({"hgl-ai":["unit:rules"]})).await;
+    let m = with(&m, &["unit:state"]);
+    let d = dispatch();
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    d.kept.take_judged();
+
+    // Another unit's section routes and picks nothing.
+    let mut other_unit = rules_changed(5);
+    other_unit.env.id = "rules-builder".into();
+    other_unit.body["keys"] = json!(["builder.test_slots"]);
+    assert_eq!(d.handle(&ctx, &other_unit).await, Handled::Done);
+    assert_eq!(d.kept.take_judged(), hgl_ai_coordinator::Judged::default());
+    assert_eq!(kinds(&p), Vec::<String>::new());
+
+    // Another repository's start_labels key touches nothing in hgl-ai.
+    held_by(&p, json!({"hgl-ai":["unit:rules","unit:state"]})).await;
+    let mut other_repo = rules_changed(6);
+    other_repo.env.id = "rules-other-repo".into();
+    other_repo.body["keys"] = json!(["start_labels.other"]);
+    assert_eq!(d.handle(&ctx, &other_repo).await, Handled::Done);
+    assert_eq!(d.kept.take_judged(), hgl_ai_coordinator::Judged::default());
+    assert_eq!(kinds(&p), Vec::<String>::new());
+
+    // The task's own repository key starts it without routing any review.
+    let mut own_repo = rules_changed(7);
+    own_repo.env.id = "rules-hgl-ai".into();
+    own_repo.body["keys"] = json!(["start_labels.hgl-ai"]);
+    assert_eq!(d.handle(&ctx, &own_repo).await, Handled::Done);
+    let judged = d.kept.take_judged();
+    assert_eq!((judged.planned, judged.routed), (0, 0));
+    assert_eq!(kinds(&p), STARTED);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
 async fn health_shows_the_labels_in_force() {
     let (p, _, ctx, _) = setup().await;
     for (rules, shown) in [

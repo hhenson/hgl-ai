@@ -1013,6 +1013,100 @@ impl Handling<'_> {
         )
     }
 
+    /// Route the reviews and pin corrections waiting on `keys`, in priority order,
+    /// without walking every open row. Returns the tasks selected by `keys`.
+    async fn route_waiters(
+        &self,
+        hub: &dyn Hub,
+        trigger: u64,
+        keys: &BTreeSet<touch::Key>,
+        past: Option<&Task>,
+    ) -> Result<BTreeSet<Task>> {
+        if keys.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let Some((selected, revision)) = self.reading.waiters(hub, keys).await? else {
+            return Ok(BTreeSet::new());
+        };
+        if selected.is_empty() {
+            return Ok(selected);
+        }
+        let (still, mut inputs) = if keys.contains(&touch::Key::any_rule()) {
+            self.still(hub, None).await?
+        } else {
+            Default::default()
+        };
+        let reads = self.tuning.get().history_reads;
+        let mut open = Vec::new();
+        let mut pins = Vec::new();
+        for task in &selected {
+            if past == Some(task) || still.contains(task) {
+                continue;
+            }
+            let row = self.reading.row(hub, task).await?;
+            if row.work.ended {
+                continue;
+            }
+            if row.review.step.is_some() {
+                let mut review = row.review.clone();
+                review.writers.recover(hub, task, None, reads).await?;
+                open.push((task, review));
+            } else if row.has_pin_correction() {
+                pins.push(task.clone());
+            }
+        }
+        let mut tasks = Vec::new();
+        if !open.is_empty() {
+            unmoved(hub, revision).await?;
+            let rules = self.reading.rules(hub).await?;
+            let rules = &rules.rules;
+            let mut due = Vec::new();
+            for (task, review) in open {
+                self.kept.judges(|j| j.planned += 1);
+                if let Some(step) = review.current(task, rules, &self.landing) {
+                    due.push(step);
+                }
+            }
+            due.sort_by(|a, b| a.order(rules).cmp(&b.order(rules)));
+            tasks.extend(due.into_iter().map(|input| input.task));
+        }
+        tasks.extend(pins);
+        for task in &tasks {
+            if past == Some(task) {
+                continue;
+            }
+            // Read for each: a route before this one can take a while.
+            if again::held(&BIND, hub).await?.contains(task) {
+                continue;
+            }
+            let whole = Box::pin(self.route_whole(hub, task, trigger)).await?;
+            if let Some(inputs) = inputs.remove(task).filter(|_| whole) {
+                self.rests(hub, task, inputs).await?;
+            }
+        }
+        Ok(selected)
+    }
+
+    /// Whether any selected task waits for room, a stopped retry, a followed
+    /// repository or an untold refusal.
+    async fn room_needed(&self, hub: &dyn Hub, tasks: &BTreeSet<Task>) -> Result<bool> {
+        for task in tasks {
+            let row = self.reading.row(hub, task).await?;
+            if row.work.ended {
+                continue;
+            }
+            if row.wants_room
+                || row.stopped()
+                || (row.followed && !self.landing.followed(&row.task.repo))
+                || row.pending.is_some()
+                || row.unassigned.as_ref().is_some_and(|u| !u.told)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Route the reviews that `look` covers, but not `past`. One whose bind had no
     /// answer waits for its next try, unless this event is its `own`. A look at each
     /// passes over those whose request is out and that nothing has changed for.
@@ -1363,7 +1457,6 @@ mod touch_tests {
             BTreeSet::from([
                 Key::Hand,
                 Key::Rules("tasks_in_hand".into()),
-                Key::Rules("fleet.open_prs".into()),
                 Key::Cap("demo".into()),
             ])
         );
@@ -1375,13 +1468,54 @@ mod touch_tests {
             rule_keys(&["fleet.open_prs".into()]),
             BTreeSet::from([Key::Rules("fleet.open_prs".into()), Key::any_rule()])
         );
+        assert_eq!(
+            rule_keys(&["start_labels.demo".into()]),
+            BTreeSet::from([Key::Rules("start_labels.demo".into())])
+        );
+        assert_eq!(
+            rule_keys(&["start_labels".into()]),
+            BTreeSet::from([Key::Rules("start_labels".into())])
+        );
+        assert_eq!(
+            rule_keys(&["lander.hold_labels.demo".into()]),
+            BTreeSet::from([Key::Main("demo".into())])
+        );
+        for ignored in [
+            "builder.test_slots",
+            "builder",
+            "tester.run_slots",
+            "state.history",
+            "triage.repos",
+            "refill.enabled",
+            "expected_work",
+            "standing",
+            "lander.batch.demo",
+            "lander.write_scoped",
+            "fleet.builder_drains.linux",
+            "coordinator.follow.demo",
+        ] {
+            assert!(
+                rule_keys(&[ignored.into()]).is_empty(),
+                "{ignored} should touch no task"
+            );
+        }
+        assert_eq!(
+            rule_keys(&["builder.test_slots".into(), "tasks_in_hand".into()]),
+            BTreeSet::from([Key::Hand, Key::Rules("tasks_in_hand".into())])
+        );
+        assert_eq!(rule_keys(&[]), BTreeSet::from([Key::any_rule()]));
+        assert_eq!(
+            rule_keys(&["unknown_future_section.key".into()]),
+            BTreeSet::from([Key::any_rule()])
+        );
         let message = Message::decode(
             include_str!("../../../contracts/rules/evt.rules.changed.v1.examples/ok/set.json")
                 .as_bytes(),
             Place::new("EVT", 1),
         )
         .unwrap();
-        assert!(touched(&message, &Fact::Rules).contains(&Key::any_rule()));
+        let fact = crate::events::fact(&message).unwrap();
+        assert!(touched(&message, &fact).contains(&Key::any_rule()));
     }
 
     #[test]
