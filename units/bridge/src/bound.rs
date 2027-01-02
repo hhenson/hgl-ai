@@ -28,6 +28,8 @@ pub(super) struct Documents {
     pub retiring_reader: Arc<tokio::sync::Mutex<()>>,
     /// What the builder's and the tester's records are of, for the replies to asks.
     pub kin: replies::Kin,
+    /// Why the replies that wait here are not proven.
+    pub refusals: refusals::Refusals,
     /// Refresh under the turn's tree reservation, including after restart.
     pub conflicts: tokio::sync::OnceCell<kit::Held>,
 }
@@ -142,13 +144,26 @@ impl Judgment {
         // Whether the work is over is the same for each of them, however many wait. The
         // admission asks for its own.
         let assign = messages.iter().find(|msg| dispatch::assigns(value, msg));
+        let refusals = &bus.bound.refusals;
+        for msg in messages {
+            refusals.forget_over(&msg.env.id, value);
+        }
         for ask in list(value, "asks").iter().filter(|a| dispatch::waiting(a)) {
             for msg in messages {
-                let proven = match replies::prove(bus, value, ask, msg).await {
-                    Ok(found) => found.is_some(),
+                let note = &msg.env.id;
+                let proven = match replies::weigh(bus, value, ask, msg).await {
+                    Ok(replies::Weighed::Proven(_)) => {
+                        refusals.clear(note);
+                        true
+                    }
+                    Ok(replies::Weighed::Unrelated) => false,
+                    Ok(replies::Weighed::Refused(why)) => {
+                        refusals.refuse(note, name, ask, &why);
+                        false
+                    }
                     Err(error) if error.is::<replies::Pending>() => false,
                     Err(error) => {
-                        tracing::warn!("a reply to {} is not proven: {error:#}", name);
+                        refusals.refuse(note, name, ask, &refusals::unread(&error));
                         false
                     }
                 };
@@ -1659,13 +1674,19 @@ impl Bound {
     }
 
     /// What health lists of this seat.
-    pub(super) fn list_waiting(&self, state: &RunState, now: Time) -> Vec<String> {
+    pub(super) fn list_waiting(
+        &self,
+        state: &RunState,
+        refusals: &refusals::Refusals,
+        now: Time,
+    ) -> Vec<String> {
         let task = seat::task(&self.seat);
         let cfg = work::config(&self.name, &self.seen, &state.rules, None);
         let held = cfg
             .ok()
             .and_then(|cfg| passed::held_back(state, &cfg, &task, now));
-        let mut rows = self.known.list(&self.name, &self.pending, |_| held.clone());
+        let (known, pending) = (&self.known, &self.pending);
+        let mut rows = known.list(&self.name, pending, refusals, |_| held.clone());
         if self.worker() && !self.over() {
             // The check of the seats' documents names one that cannot be read.
             let wrong = self.wrong.as_ref().filter(|_| self.unread.is_none());
@@ -3478,6 +3499,50 @@ mod tests {
         assert!(!worker.judge_until(&bus, Some(now)).await);
         assert!(worker.ended.is_empty() && worker.given_up.is_empty());
         assert!(worker.judge_until(&bus, Some(now + tuning::beat())).await);
+    }
+
+    /// Health names the kept reply and its reason until the records prove it, or its wait is
+    /// over.
+    #[tokio::test(start_paused = true)]
+    async fn health_says_why_a_reply_is_kept_until_it_is_proven() {
+        const BUILD: &str = "20261217-000000-aaaaaa";
+        let (bus, _, memory) = Bus::test_hub();
+        let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        let (row, summary, record) = scripted::build(&seat, "ask-a", BUILD);
+        let env = json!({"id":"reply-1","kind":"note.build","v":1,"time":"20261218T000000Z",
+            "sender":"builder","to_parts":seat,
+            "about":{"repo":"demo","issue":12,"ask":"ask-a"}});
+        let bytes = serde_json::to_vec(&json!({"env":env,"body":summary})).unwrap();
+        let reply = Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap();
+        let waits = json!({"seat":seat,"repo":"demo","issue":12,"asks":[row]});
+        let mut worker = Bound::open(&bus, "worker.impl.demo.12", waits.clone(), Revision(1));
+        worker.pending.push_back(Delivery::detached(reply));
+        let health = |worker: &Bound| {
+            let now = bus.hub.clock().now();
+            worker.list_waiting(&RunState::default(), &bus.bound.refusals, now)
+        };
+        let why = format!(
+            "worker.impl.demo.12: not proven to answer ask-a: the build has no valid record \
+             (build {BUILD}): reply-1 --at none"
+        );
+        assert!(worker.judge_until(&bus, None).await);
+        assert!(health(&worker).contains(&why), "{:?}", health(&worker));
+
+        // An operator ended the wait.
+        worker.seen["asks"] = json!([]);
+        assert!(worker.judge_until(&bus, None).await);
+        assert!(!health(&worker).contains(&why));
+
+        worker.seen = waits;
+        assert!(worker.judge_until(&bus, None).await);
+        assert!(health(&worker).contains(&why));
+
+        let builder = memory.connect("builder.build-a");
+        let name = format!("doc.builder.build.{BUILD}");
+        builder.doc_create(&name, record).await.unwrap();
+        assert!(worker.judge_until(&bus, None).await);
+        assert_eq!(worker.ended, [json!("ask-a")]);
+        assert!(!health(&worker).contains(&why));
     }
 
     #[tokio::test(start_paused = true)]

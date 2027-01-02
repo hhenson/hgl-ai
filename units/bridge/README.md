@@ -592,7 +592,8 @@ the command that gets past it.
   `doc.bridge.load.<host>`. A bridge is away after three missed signs (`alive.v1`).
 - A wait names the note here that ends it, where one waits at a seat that takes it, and what
   lets that note go: to end the wait would lose the reply. The reply is proven as at its
-  admission. Where the records do not prove it, the text says so and names `bridge end wait`.
+  admission. Where the records do not prove it, the text says why, with the ids that were compared, and
+  names `bridge end wait`. One view lists the builder's and the tester's records once.
   A control seat's or a topic's wait keeps its task's tree until the reply is taken.
 - A note for which the hub shows no cause is `busy`, and its text says so.
 - `--host HOST` keeps only that host and the seats and notes served by it; `--seat SEAT`
@@ -619,6 +620,7 @@ without its group is one of these.
 | A worker with no binding that can run | `notes` | The coordinator binds it again, or `move` |
 | The task's text or the handoff is missing or wrong | `notes` | `hgl-ai state override rebuild` |
 | A wait for a build or a test run | `evt.bridge.seat` `waiting` | Its reply; an `assign` once no try can give a result and no note is owed; else `bridge end wait` |
+| A reply that is not proven | `notes` and `bridge status`, with the reason; the log, once for each note and reason | A later look at the records that proves it; else `bridge end wait` for a build or a test, and `helper_report_s` for a helper's report |
 | A wait for a helper's report | `waiting` | It ends by itself after `helper_report_s` |
 | A turn that does not end | `busy` | Its limits in roles, or `bridge end turn` |
 | The tree is busy, or a round end is owed | `waiting`, the turn's `forge_has` | None is needed: it is tried again, the debt each `debt_retry_s` |
@@ -1399,7 +1401,8 @@ A reply is from the builder's or the tester's identity in the contracts' hub
 files (singleton or per host; a host must own the work that it states), is
 addressed to the exact seat, and agrees with the request and with the builder's
 or the tester's record of the work. A reply that the bridge cannot prove stays
-queued and the wait stays. So does a report that cites an open ask for a helper: it
+queued and the wait stays, and `src/refusals.rs` keeps the reason: fixed words and ids, no
+text of a note or a record. So does a report that cites an open ask for a helper: it
 starts no turn before it is proven or the wait is over, at the latest by `helper_report_s`.
 A report cites the ask in `about.ask` or in its body, and only one that does in both is
 proven. A release pass of a Ready build needs `about.head` too, as roles does.
