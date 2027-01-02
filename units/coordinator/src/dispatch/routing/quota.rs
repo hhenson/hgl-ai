@@ -344,6 +344,9 @@ impl Handling<'_> {
         if author {
             self.finish_repeat(hub, row).await?;
         }
+        if failed::is_mend(m) {
+            return Ok(());
+        }
         if b["phase"] == "started" {
             // Its session goes on by itself, but not by a round end alone. An
             // operator's `ready` takes up no send-back either.
