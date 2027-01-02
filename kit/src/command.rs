@@ -5,7 +5,7 @@
 //! reader ends the pipeline quietly. A raw writer preserves a command's failure.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -219,56 +219,150 @@ pub(crate) enum Arg<'a> {
     Word(&'a str),
 }
 
+#[derive(Default)]
+enum OptionSlot {
+    #[default]
+    None,
+    /// An override option whose next word is always a literal value, even `--json` or `--`.
+    Override,
+    /// Another word in an override command; its value may be spelled like an override option.
+    Other,
+}
+
+#[derive(Default)]
+struct ArgScanner {
+    words: usize,
+    after_override: bool,
+    message_way: bool,
+    needs_message: bool,
+    value_of: OptionSlot,
+    after_separator: bool,
+}
+
+enum Step {
+    Json,
+    File { flag: &'static str, inline: bool },
+    Word,
+}
+
+fn split_flag(arg: &OsStr) -> (Option<&str>, bool) {
+    let bytes = arg.as_encoded_bytes();
+    match bytes.iter().position(|&b| b == b'=') {
+        Some(eq) => (std::str::from_utf8(&bytes[..eq]).ok(), true),
+        None => (arg.to_str(), false),
+    }
+}
+
+impl ArgScanner {
+    fn classify(&mut self, arg: &OsStr, binding: bool) -> Step {
+        if self.after_separator {
+            return Step::Word;
+        }
+        // Removing a global flag here could move the next word into the message slot.
+        // A reason, a thread or a request id can also be --json or --. Keep these words
+        // for the override parser.
+        let is_value = matches!(self.value_of, OptionSlot::Override);
+        if std::mem::take(&mut self.needs_message) || is_value {
+            self.value_of = OptionSlot::None;
+            return Step::Word;
+        }
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            Some("--") if !inline => {
+                self.after_separator = true;
+                Step::Word
+            }
+            Some("--json") if !inline => Step::Json,
+            Some(flag @ ("--host-file" | "--request" | "--binding"))
+                if binding || flag != "--binding" =>
+            {
+                let flag = match flag {
+                    "--host-file" => "--host-file",
+                    "--request" => "--request",
+                    _ => "--binding",
+                };
+                Step::File { flag, inline }
+            }
+            _ => {
+                if self.message_way {
+                    // Only an option word can introduce a value. The value of a unit's own
+                    // option can itself be spelled --thread.
+                    if matches!(self.value_of, OptionSlot::None) {
+                        self.value_of = match arg.to_str() {
+                            Some("--reason" | "--thread" | "--id") => OptionSlot::Override,
+                            _ => OptionSlot::Other,
+                        };
+                    } else {
+                        self.value_of = OptionSlot::None;
+                    }
+                } else {
+                    self.message_way = self.after_override
+                        && matches!(arg.to_str(), Some(way::SKIP | way::UNSKIP));
+                    self.needs_message = self.message_way;
+                    self.after_override = self.words < 2 && arg == "override";
+                    self.words += 1;
+                }
+                Step::Word
+            }
+        }
+    }
+}
+
 pub(crate) fn arguments(
     args: &[String],
     binding: bool,
 ) -> impl Iterator<Item = Result<Arg<'_>, Usage>> {
     let mut it = args.iter();
-    let mut words = 0;
-    let mut after_override = false;
-    let mut message_way = false;
-    let mut needs_message = false;
-    let mut value_of = None;
+    let mut scanner = ArgScanner::default();
     std::iter::from_fn(move || {
         let a = it.next()?;
-        // Removing a global flag here could move the next word into the message slot.
-        // A reason, a thread or a request id can also be --json. Keep these words for the
-        // override parser.
-        let is_value = matches!(value_of, Some("--reason" | "--thread" | "--id"));
-        if std::mem::take(&mut needs_message) || is_value {
-            value_of = None;
-            return Some(Ok(Arg::Word(a)));
-        }
-        let (flag, inline) = a
-            .split_once('=')
-            .map_or((a.as_str(), None), |(f, v)| (f, Some(v)));
-        Some(match flag {
-            "--json" if inline.is_none() => Ok(Arg::Json),
-            "--host-file" | "--request" | "--binding" if binding || flag != "--binding" => inline
-                .or_else(|| it.next().map(String::as_str))
-                .map(|path| Arg::File {
+        Some(match scanner.classify(OsStr::new(a), binding) {
+            Step::Json => Ok(Arg::Json),
+            Step::File { flag, inline: true } => {
+                let path = a.split_once('=').map_or("", |(_, v)| v);
+                Ok(Arg::File {
                     flag,
                     path,
-                    inline: inline.is_some(),
+                    inline: true,
+                })
+            }
+            Step::File {
+                flag,
+                inline: false,
+            } => it
+                .next()
+                .map(|path| Arg::File {
+                    flag,
+                    path: path.as_str(),
+                    inline: false,
                 })
                 .ok_or_else(|| Usage(format!("{flag} needs a file"))),
-            _ => {
-                if message_way {
-                    // Only an option word can introduce a value. The value of a unit's own
-                    // option can itself be spelled --thread.
-                    if value_of.take().is_none() {
-                        value_of = Some(a.as_str());
-                    }
-                } else {
-                    message_way = after_override && matches!(a.as_str(), way::SKIP | way::UNSKIP);
-                    needs_message = message_way;
-                    after_override = words < 2 && a == "override";
-                    words += 1;
-                }
-                Ok(Arg::Word(a))
-            }
+            Step::Word => Ok(Arg::Word(a)),
         })
     })
+}
+
+/// Whether the shared `--json` flag is given in `args`, by the same rules as [parse].
+/// Has no side effects: reads no file and touches no process state.
+/// The value of an option may be `--`, and what follows a real `--` belongs to the child
+/// program.
+pub fn has_json(args: impl IntoIterator<Item: AsRef<OsStr>>) -> bool {
+    let mut it = args.into_iter();
+    let mut scanner = ArgScanner::default();
+    while let Some(arg) = it.next() {
+        match scanner.classify(arg.as_ref(), false) {
+            Step::Json => return true,
+            Step::File { inline: false, .. } => {
+                it.next();
+            }
+            Step::File { inline: true, .. } | Step::Word => {
+                if scanner.after_separator {
+                    return false;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn read_json(file: &str, stdin: &mut dyn Read) -> anyhow::Result<Value> {
@@ -283,7 +377,8 @@ pub(crate) fn read_json(file: &str, stdin: &mut dyn Read) -> anyhow::Result<Valu
 }
 
 /// Parse the arguments after the program's name: `--json`, `--host-file FILE` and
-/// `--request FILE` taken out, the rest in order. Leaves [Ctx::env] empty.
+/// `--request FILE` taken out, the rest in order. What follows a real `--` belongs to the
+/// child program and stays in [Ctx::args]. Leaves [Ctx::env] empty.
 pub fn parse(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
     let mut ctx = Ctx::default();
     for arg in arguments(args, false) {
@@ -369,7 +464,7 @@ pub fn run_parsed(
     err: &mut dyn Write,
 ) -> i32 {
     let json = match &parsed {
-        Ok(ctx) => ctx.json || arguments(args, false).any(|arg| matches!(arg, Ok(Arg::Json))),
+        Ok(ctx) => ctx.json || has_json(args),
         // The caller may have mapped the error, so it cannot tell who wrote the flag.
         Err(_) => arguments(args, false).any(|arg| {
             matches!(
@@ -679,6 +774,113 @@ mod tests {
         let (code, out, _) = call(&["say", "--request", "-", "--json"], "bad");
         assert_eq!(code, EXIT_FAIL);
         assert!(serde_json::from_str::<Value>(&out).unwrap()["error"].is_string());
+        let (code, out, _) = call(&["say", "--request", "-", "--", "--json"], "bad");
+        assert_eq!((code, &*out), (EXIT_FAIL, ""));
+    }
+
+    #[test]
+    fn has_json_matches_the_command_argument_rules() {
+        for way in [way::SKIP, way::UNSKIP] {
+            for prefix in [&[][..], &["missing"][..]] {
+                let mut reason_dash = prefix.to_vec();
+                reason_dash.extend(["override", way, "m-1", "--reason", "--", "--json"]);
+                assert!(has_json(&reason_dash), "{reason_dash:?}");
+                let owned: Vec<String> = reason_dash.iter().map(|s| (*s).to_owned()).collect();
+                let ctx = parse(&owned, &mut io::empty()).unwrap();
+                assert!(ctx.json, "{reason_dash:?}");
+                assert_eq!(ctx.args, &owned[..owned.len() - 1]);
+
+                let mut reason_json = prefix.to_vec();
+                reason_json.extend(["override", way, "m-1", "--reason", "--json"]);
+                assert!(!has_json(&reason_json), "{reason_json:?}");
+                let owned: Vec<String> = reason_json.iter().map(|s| (*s).to_owned()).collect();
+                let ctx = parse(&owned, &mut io::empty()).unwrap();
+                assert!(!ctx.json, "{reason_json:?}");
+                assert_eq!(ctx.args, owned);
+
+                let mut separator_after_reason = reason_dash[..reason_dash.len() - 1].to_vec();
+                separator_after_reason.extend(["--", "--json"]);
+                assert!(
+                    !has_json(&separator_after_reason),
+                    "{separator_after_reason:?}"
+                );
+
+                for opt in ["--thread", "--id"] {
+                    let mut opt_dash = prefix.to_vec();
+                    opt_dash.extend(["override", way, "m-1", opt, "--", "--json"]);
+                    assert!(has_json(&opt_dash), "{opt_dash:?}");
+                }
+            }
+        }
+
+        // What follows a real `--` belongs to the child program.
+        let child = ["missing", "--", "--json"];
+        assert!(!has_json(child));
+        let owned: Vec<String> = child.iter().map(|s| (*s).to_owned()).collect();
+        let ctx = parse(&owned, &mut io::empty()).unwrap();
+        assert!(!ctx.json);
+        assert_eq!(ctx.args, owned);
+        let child_flag = ["missing", "--", "--host-file"].map(String::from);
+        let ctx = parse(&child_flag, &mut io::empty()).unwrap();
+        assert_eq!(ctx.host_file, None);
+        assert_eq!(ctx.args, child_flag);
+        assert!(!has_json(["--", "--json"]));
+        assert!(has_json(["missing", "--json", "--", "child"]));
+
+        // An option's file value may be `--` or `--json`, and has_json reads no files.
+        for flag in ["--host-file", "--request"] {
+            assert!(has_json(["say", flag, "--", "--json"]));
+            assert!(!has_json(["say", flag, "--json"]));
+            assert!(!has_json(["say", flag]));
+            assert!(has_json(["say", &format!("{flag}=--"), "--json"]));
+            assert!(!has_json(["say", &format!("{flag}=--json")]));
+        }
+        assert!(has_json(["say", "--request", "-", "--json"]));
+        assert!(!has_json(["say", "--json=true"]));
+        assert!(!has_json([
+            "missing",
+            "--host-file=h.toml",
+            "override",
+            "skip",
+            "m-1",
+            "--reason",
+            "--json",
+        ]));
+        assert!(has_json([
+            "missing",
+            "--host-file=h.toml",
+            "override",
+            "skip",
+            "m-1",
+            "--reason",
+            "--json",
+            "--json",
+        ]));
+
+        // Non-UTF-8 OsString arguments (as the front CLI sees) are handled without failing.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let raw = OsStr::from_bytes(b"a\xffb");
+            let inline_raw = OsStr::from_bytes(b"--host-file=a\xffb");
+            let words: Vec<OsString> = vec![
+                "cap".into(),
+                "--".into(),
+                raw.to_os_string(),
+                "--json".into(),
+            ];
+            assert!(!has_json(&words));
+            let words: Vec<OsString> = vec![
+                "missing".into(),
+                "--host-file".into(),
+                raw.to_os_string(),
+                "--json".into(),
+            ];
+            assert!(has_json(&words));
+            let words: Vec<OsString> =
+                vec!["missing".into(), inline_raw.to_os_string(), "--json".into()];
+            assert!(has_json(&words));
+        }
     }
 
     #[test]
