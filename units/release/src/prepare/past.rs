@@ -7,15 +7,17 @@
 //! too: the same request finishes that or says it again, and never acts on a later run or a
 //! later stop. No other unit reads it. It stays, as the kit's own claim of the request does.
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use hgl_ai_kit::{Hub, clock::utc_stamp, hub::Revision};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Preparer, Started};
+use super::{Preparer, Started, outcome::FORGE_TAG};
 use crate::{
+    list::Entry,
     redact::line,
     run::{self, Doc, Run, State},
+    waits,
 };
 
 /// What the operator asks for.
@@ -285,22 +287,26 @@ impl Preparer {
                 Came::Refused(why) => return Ok(Started::No(why)),
             }
         }
-        let doc = match self.released(repo) {
-            Ok(_) => run::of(hub, repo)
-                .await?
-                .ok_or_else(|| format!("{repo} has no run")),
+        let mut doc = match self.released(repo) {
+            Ok(r) => match run::of(hub, repo).await? {
+                Some(doc) => Ok((r, doc)),
+                None => Err(format!("{repo} has no run")),
+            },
             Err(why) => Err(why),
         };
+        if let Ok((_, ref mut doc)) = doc {
+            self.reconcile_doc(doc).await?;
+        }
         let at = utc_stamp(self.now());
         // The run as it is to be. `None`: that was done before the answer was lost.
         let next = match &doc {
             Err(why) => Err(why.clone()),
-            Ok(doc) => match &before {
+            Ok((r, doc)) => match &before {
                 Some(before) if !before.waits(doc) => before.missed(doc).map_or(Ok(None), Err),
-                _ => acted_on(asked, doc, &at).map(Some),
+                _ => self.acted_on(r, asked, doc, &at).await?.map(Some),
             },
         };
-        let doc = doc.ok();
+        let doc = doc.ok().map(|(_, doc)| doc);
         let mut acted = before
             .clone()
             .unwrap_or_else(|| Acted::new(asked, doc.as_ref()));
@@ -343,12 +349,104 @@ impl Preparer {
         }
         Ok(Started::Yes)
     }
+    /// The run once the request has acted on it. An inner error says why it may not; an outer
+    /// error is a transient hub or forge read failure, so the refusal is not recorded for good.
+    async fn acted_on(
+        &self,
+        r: &Entry,
+        asked: &Asked<'_>,
+        doc: &Doc,
+        at: &str,
+    ) -> Result<Result<Value, String>> {
+        if let Err(why) = may(asked, doc) {
+            return Ok(Err(why));
+        }
+        if let Act::Abandon(version) = asked.act
+            && let Some(why) = self.published_evidence(r, doc, version).await?
+        {
+            self.wake();
+            return Ok(Err(why));
+        }
+        Ok(Ok(apply_act(asked, doc, at)))
+    }
+
+    /// Whether the release is already out on the forge (final tag at the cut) or already has a
+    /// delivered `evt.release.published` on the hub (for an unreadable run document). A tag at
+    /// another commit is not evidence that this release is published and still allows `abandon`.
+    async fn published_evidence(
+        &self,
+        r: &Entry,
+        doc: &Doc,
+        version: &str,
+    ) -> Result<Option<String>> {
+        let (hub, repo) = (self.hub.as_ref(), r.repo.as_str());
+        // Readable runs were reconciled from `evt.release.published` before `acted_on`.
+        if doc.run.is_err()
+            && let Some(id) = run::id_of(&doc.value)
+            && let Some(event) = waits::published_event(hub, repo, id).await?
+            && self.published_at(repo, &event).await?.is_some()
+        {
+            return Ok(Some(format!(
+                "the release of {repo} is already published (event {event})"
+            )));
+        }
+        let tag = r.how.tag_of(version);
+        if let Some(state) = forge_tag_step(&doc.value) {
+            if state == "done" {
+                return Ok(Some(format!(
+                    "the release {version} of {repo} is already published: the forge has the tag \
+                     {tag}"
+                )));
+            }
+            // `forge-tag` has begun: a push may have landed before a stop.
+            self.forge
+                .look(repo)
+                .await
+                .context("the forge cannot be read")?;
+            let at = self
+                .forge
+                .own_tag(repo, &tag)
+                .await
+                .context("the tag on the forge cannot be read")?;
+            let cut = doc.value["commit"].as_str();
+            if let Some(at) = at
+                && cut.is_none_or(|cut| cut == at)
+            {
+                return Ok(Some(format!(
+                    "the release {version} of {repo} is already published: the forge has the tag \
+                     {tag} at {at}"
+                )));
+            }
+            return Ok(None);
+        }
+        // Before `forge-tag`, check only what the local copy already knows without a network fetch:
+        // a tag on the forge at the cut is evidence of publication, while one at another commit
+        // preserves `abandon`.
+        if let Ok(run) = &doc.run
+            && run.state == State::Publishing
+            && let Some(cut) = run.commit.as_deref()
+            && let Ok(Some(at)) = self.forge.own_tag(repo, &tag).await
+            && at == cut
+        {
+            return Ok(Some(format!(
+                "the release {version} of {repo} is already published: the forge has the tag \
+                 {tag} at {at}"
+            )));
+        }
+        Ok(None)
+    }
 }
 
-/// The run once the request has acted on it. An error says why it may not.
-fn acted_on(asked: &Asked<'_>, doc: &Doc, at: &str) -> Result<Value, String> {
+/// The state of the `forge-tag` step in a run document, if it has begun.
+fn forge_tag_step(value: &Value) -> Option<&str> {
+    let steps = value["steps"].as_array()?;
+    let step = steps.iter().find(|s| s["name"] == FORGE_TAG)?;
+    Some(step["state"].as_str().unwrap_or_default())
+}
+
+/// Apply an already-validated action to the run document.
+fn apply_act(asked: &Asked<'_>, doc: &Doc, at: &str) -> Value {
     let mut value = mended(asked.repo, doc, asked.id, at);
-    may(asked, doc)?;
     // Whoever reads the run sees it, in each place.
     let reason = asked.reason.map(line);
     match asked.act {
@@ -372,7 +470,7 @@ fn acted_on(asked: &Asked<'_>, doc: &Doc, at: &str) -> Result<Value, String> {
             ends(&mut value, "abandoned", reason, doc, at);
         }
     }
-    Ok(value)
+    value
 }
 
 /// Whether the run is the one that the sender read, in the state that the command is for. An
@@ -421,6 +519,9 @@ fn may(asked: &Asked<'_>, doc: &Doc) -> Result<(), String> {
         )),
         (Act::Again, Ok(run)) if run.stop.is_none() => Err(format!(
             "the run of {repo} has not stopped: `hgl-ai release status` says what it waits for"
+        )),
+        (Act::Withdraw, _) if forge_tag_step(&doc.value) == Some("done") => Err(format!(
+            "the release of {repo} is already published on the forge"
         )),
         (Act::Withdraw, _) if run::may_have_tag(&doc.value) => Err(format!(
             "the run of {repo} may have its tag: `{}` ends it",

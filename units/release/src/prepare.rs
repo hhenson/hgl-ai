@@ -297,7 +297,10 @@ impl Preparer {
                 "the unit does not release {repo} yet: `serves` of [release.prepare] does not name it"
             ));
         }
-        let earlier = run::of(self.hub.as_ref(), repo).await?;
+        let mut earlier = run::of(self.hub.as_ref(), repo).await?;
+        if let Some(doc) = &mut earlier {
+            self.reconcile_doc(doc).await?;
+        }
         let mut abandoned = Vec::new();
         if let Some(doc) = &earlier {
             match &doc.run {
@@ -672,7 +675,7 @@ impl Preparer {
         };
         let unnamed = status::unnamed(repo);
         let ends = run::way_past(repo, &doc.value);
-        match &doc.run {
+        match doc.run {
             Err(e) => {
                 let why = line(&format!("{e:#}"));
                 let what = format!(
@@ -680,9 +683,16 @@ impl Preparer {
                      the run"
                 );
                 self.set_idle(repo, Some((what, ends)));
-                self.tell_unread(repo, &doc.value, e).await?;
+                self.tell_unread(repo, &doc.value, &e).await?;
             }
             Ok(run) => {
+                let mut held = Held {
+                    value: doc.value,
+                    revision: doc.revision,
+                    run,
+                };
+                self.reconcile_published(&mut held).await?;
+                let run = held.run;
                 let what = format!(
                     "the run of {repo} waits: {unnamed}. Name it there, or the command ends the run"
                 );
@@ -714,7 +724,13 @@ impl Preparer {
         };
         // A withdrawal recorded on the run (also by `withdraw` or `abandon`) goes out once.
         self.flush_withdraw(&held.run).await?;
-        if held.run.state.over() || held.run.stop.is_some() {
+        if held.run.state.over() {
+            return Ok(None);
+        }
+        if self.reconcile_published(&mut held).await? {
+            return Ok(None);
+        }
+        if held.run.stop.is_some() {
             return Ok(None);
         }
         if !self.figures.taken() {
