@@ -1,2 +1,4 @@
 # Paths that may change together across areas, separated by tabs. The change must
 # touch the first entry and stay within the row. A trailing slash names a directory.
+# hgl-ai#8860: the builder's live-job files move into the kit.
+units/checks/one-area.tsv	units/checks/README.md	kit/src/standby.rs	kit/src/standby/	kit/src/windows.rs	units/builder/src/lib.rs	units/builder/src/live.rs	units/builder/src/lock.rs	units/builder/src/exec/launch.rs
