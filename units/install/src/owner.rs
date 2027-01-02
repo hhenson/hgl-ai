@@ -31,7 +31,6 @@ mod console;
 mod pairs;
 mod release;
 mod sudo;
-mod window;
 
 /// Set by a signal to stop. A run then ends at its next step, and still
 /// deletes its temporary administrator and starts what it stopped.
@@ -203,10 +202,6 @@ struct Receiver {
     #[serde(default = "forge_service")]
     service: String,
     repositories: Vec<String>,
-    /// Those of them where v2 can land too. This command never gives v3's lander the right to
-    /// push there: `install window` does.
-    #[serde(default)]
-    shared: Vec<String>,
     /// The v3 lander's own user on the forge.
     lander: String,
     /// Only where the forge's settings do not say it.
@@ -493,12 +488,6 @@ impl Plan {
             sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
             "receiver.sha256 is no SHA-256"
         );
-        for repo in &plan.receiver.shared {
-            ensure!(
-                plan.receiver.repositories.contains(repo),
-                "receiver.shared names {repo}, and receiver.repositories does not"
-            );
-        }
         wait(&plan.health_wait)?;
         wait(&plan.step_wait)?;
         plan.limits.validate()?;
@@ -1002,7 +991,6 @@ impl Owner<'_> {
                 credential: None,
                 undo: false,
                 limits: plan.limits,
-                git_home: Some(crate::forge::git_home(ini, &running.work)?),
             },
             user: running.user,
             pid: RefCell::new(running.pid),
@@ -1556,10 +1544,6 @@ impl Owner<'_> {
 
         let mut made = Made::default();
         let (_lock, work, this) = self.begin(&mut made)?;
-        let withheld = match undo {
-            true => Vec::new(),
-            false => self.withheld(&plan.receiver)?,
-        };
         let trial = self.program(&work, "hgl-ai-receiver", &receiver)?;
 
         let home = self.home(account)?;
@@ -1897,15 +1881,7 @@ impl Owner<'_> {
             request.program = installed.clone();
             report!("forge:");
             self.install(git(), &["receiver"], ask(&request)?, limit)?;
-            let mut given = forge.access.clone();
-            given.lander.repositories.retain(|r| !withheld.contains(r));
-            access(&given, Step::Allow)?;
-            for repo in &withheld {
-                report!(
-                    "  {repo} is shared with v2, so this command changes nothing of who may \
-                     push there. install window FILE --to v3 gives v3 the right"
-                );
-            }
+            access(&forge.access, Step::Allow)?;
             // Before the v3 lander starts, which may move main itself.
             still()?;
 
