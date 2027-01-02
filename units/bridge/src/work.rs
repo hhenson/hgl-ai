@@ -288,8 +288,27 @@ fn join(text: &mut Value, more: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The notes of the seat's earlier turns that the hub still holds, each whole.
-/// A task that was opened again starts from its own state: no turn of the life
+/// The first artifacts of each step of a build's note. A package can have thousands of files,
+/// and two such notes are more than a role reads of one request.
+fn few_artifacts(note: &mut Value) {
+    const MOST: usize = 10;
+    let steps = note
+        .pointer_mut("/body/steps")
+        .and_then(Value::as_array_mut);
+    for step in steps.into_iter().flatten() {
+        let Some(files) = step.get_mut("artifacts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let all = files.len();
+        if all > MOST {
+            files.truncate(MOST);
+            files.push(json!(format!("and {} more", all - MOST)));
+        }
+    }
+}
+
+/// The notes of the seat's earlier turns that the hub still holds, each whole but for a long
+/// list of a build's artifacts. A task that was opened again starts from its own state: no turn of the life
 /// before counts.
 async fn history(bus: &Bus, value: &Value) -> Result<Vec<Value>> {
     let mut notes = Vec::new();
@@ -301,7 +320,9 @@ async fn history(bus: &Bus, value: &Value) -> Result<Vec<Value>> {
             .filter_map(|n| n["id"].as_str())
         {
             if let Some(msg) = bus.hub.fetch(id).await? {
-                notes.push(msg.to_json());
+                let mut note = msg.to_json();
+                few_artifacts(&mut note);
+                notes.push(note);
             }
         }
     }
@@ -2003,6 +2024,26 @@ mod tests {
 
     fn now() -> Time {
         kit::clock::parse_stamp("20261218T000000Z").unwrap()
+    }
+
+    #[test]
+    fn a_build_of_many_files_is_short_in_the_history() {
+        let files: Vec<_> = (0..6746).map(|i| format!("pack/file-{i}")).collect();
+        let env = json!({"id":"note-1","kind":"note.build","v":2,"time":"20261218T000000Z",
+            "sender":"builder.one","to":"designer"});
+        let steps = json!([{"name":"fmt"},{"name":"pack","artifacts":files}]);
+        let bytes = serde_json::to_vec(&json!({"env":env,"body":{"steps":steps}})).unwrap();
+        let note = Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap();
+        let mut note = note.to_json();
+        few_artifacts(&mut note);
+        let shown = list(&note["body"]["steps"][1], "artifacts");
+        assert_eq!(shown.len(), 11);
+        assert_eq!(shown[9], "pack/file-9");
+        assert_eq!(shown[10], "and 6736 more");
+        note["body"]["steps"][1]["artifacts"] = json!(["a", "b"]);
+        let short = note.clone();
+        few_artifacts(&mut note);
+        assert_eq!(note, short);
     }
 
     /// The coordinator's request, to a topic by its parts or to its seat by name, is a
