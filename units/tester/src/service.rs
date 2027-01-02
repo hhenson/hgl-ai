@@ -342,6 +342,9 @@ impl Tester {
         };
         let errors = self.contracts.lock().unwrap().check(&id, &m.to_json());
         ensure!(errors.is_empty(), "{}", errors.join(", "));
+        if m.env.kind == "evt.builder.built" {
+            crate::lane::check_artifacts_total(&m.body)?;
+        }
         match m.env.kind.as_str() {
             "evt.builder.built" if m.env.v == plan::fixed::BUILT => {
                 let mut contracts = self.contracts.lock().unwrap();
@@ -1754,7 +1757,11 @@ impl Worker {
         }
         let r = &d.value;
         let repo = r["repo"].as_str().unwrap_or_default();
-        let check_ready = Lane::needs_ready_recipe(r, &b);
+        let check_ready = tokio::select! {
+            biased;
+            () = cancelled(cancel) => bail!("ended"),
+            result = self.lane.needs_ready_recipe(h.as_ref(), r, &b) => result?,
+        };
         let mut turn = self.enter_run_checking(
             id,
             repo,
@@ -3533,5 +3540,31 @@ mod tests {
         );
         let errors = p.check_published(&manifest);
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn built_event_refuses_artifacts_total_not_greater_than_artifacts() {
+        let examples = Examples::new();
+        let p = Player::new(&examples.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::from_value(json!({"host":"test-a","root":dir.path()})).unwrap();
+        let tester = Tester::new(
+            Contracts::open(&examples.roots()).unwrap(),
+            Worker::new(Lane::with_method(cfg, crate::cap::Method::Rlimit).unwrap()),
+        );
+        let bad_summary: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/summary.v1.examples/reader-bad/artifacts-total-not-greater.json"
+        ))
+        .unwrap();
+        let ok_summary: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/summary.v1.examples/ok/bounded-artifacts.json"
+        ))
+        .unwrap();
+        let mut built = example(&p, "evt.builder.built.v2", "ready-worker.json");
+        built["body"]["steps"] = ok_summary["steps"].clone();
+        tester.check(&message(&built)).unwrap();
+
+        built["body"]["steps"] = bad_summary["steps"].clone();
+        assert!(tester.check(&message(&built)).is_err());
     }
 }
