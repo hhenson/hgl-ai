@@ -159,7 +159,7 @@ Each slice that builds a part removes its row here.
 | --- | --- |
 | Offers | Signs of life, and peers named in each host file ([builder](../../units/builder/docs/placement.md), [tester](../../units/tester/README.md#a-tester-on-each-host)) |
 | Places | `builder.slots.HOST` and `tester.slots.HOST`. `builder.test_slots.HOST.REPO` is a count within the first. `tester.short_slots.HOST` gives extra places beside the second. No count of turns for a host |
-| Order of builds | The order above. By default `artifact` goes before `iterate` and the age is 60 minutes. The settings below can change both for a host |
+| Order of builds | The order above, except a build of a fixed `main` stays last behind foreground builds and never ages (even past `queue_wait_minutes`). By default `artifact` goes before `iterate` and the age is 60 minutes. The settings below can change both for a host |
 | Order of test runs | Gates first, then the repository with fewer gates running, then arrival. A test run of a fixed `main` comes last. No age, class or priority |
 | Which host | Builds: [placement](../../units/builder/docs/placement.md). A Ready, and an implementor's `iterate` build, where `ready_placement` is on: **coordinator**, asked by the builder. Not so one that names a host or a tree, one for Windows alone, or an `iterate` build that goes to [a warm host](../../units/builder/docs/placement.md#an-authors-own-build) without that question. A test run that is tied to no host: a live tester, then a free place, then the lowest load, then the fewest places in use. The run of a placed Ready stays on the host of its build |
 
@@ -174,7 +174,7 @@ builds and its age, by host:
 ```
 
 - Use `rules set builder` with the full section, keeping its other settings.
-- Name each class once. `[]` gives gates first and then arrival, with no priority or age.
+- Name each class once. `[]` gives gates first (preferring fewer running gates in that repository before arrival), then arrival for other foreground builds, with no priority or age; fixed `main` builds stay last.
 - Minutes are a nonnegative integer.
 - An invalid setting leaves the last good ones in force.
 - The builder reads `priority` from `doc.state.task.<repo>.<issue>` when a build joins the

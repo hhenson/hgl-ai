@@ -210,8 +210,8 @@ impl<'a> Tree<'a> {
                 }
                 ("$ref", Value::String(_)) | ("required", Value::Array(_)) => {}
                 (
-                    "$schema" | "description" | "type" | "pattern" | "minimum" | "maximum"
-                    | "minLength" | "maxLength",
+                    "$schema" | "description" | "default" | "type" | "pattern" | "minimum"
+                    | "maximum" | "minLength" | "maxLength",
                     _,
                 ) => {}
                 // No word of a contract, or not in its form: what it refers to is
