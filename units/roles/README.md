@@ -508,8 +508,8 @@ the kept pass, and of the work that they reuse, as the turn begins, before the r
 a Ready, and last before the Ready goes out (#8336). Where one is replaced the pass leaves
 the journal: a Ready then asks for a build, and one that waited with that pass goes to the
 model. Where a record cannot be read, the Ready waits as it does for the rules below. One
-that is gone says nothing. A turn without a bridge reads none. A build whose source was
-replaced for another ask alone counts at the coordinator and not here: that costs a build.
+that is gone says nothing. A turn without a bridge reads none.
+A build whose reused source was fenced for another ask alone still stands (`hgl_ai_kit::replaced`, #8786).
 
 The tester gives no row for a step that is not for the OS of its run. So the result of
 a Ready's tests ends with a line such as `Not run here: check-lists-pins, linux.`
