@@ -290,6 +290,7 @@ One subject, one page. A change edits the page of its subject.
 - [The state of each account and live figures](docs/accounts.md)
 - [The designer's read of a contract](docs/contract-read.md)
 - [Expected work, resuming and triage](docs/expected.md)
+- [Failures of a fixed main](docs/main-runs.md)
 - [Landing requests](docs/landing.md)
 - [Turns, commits and builds that failed or did not run](docs/not-run.md)
 - [An operator's step](docs/operator.md)
