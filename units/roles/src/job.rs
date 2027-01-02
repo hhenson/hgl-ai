@@ -241,7 +241,7 @@ impl Job {
             // The number under which the bridge has the session forgotten after each turn.
             j.binding.number = 1;
         } else if control {
-            if v["topic"].is_null() && (j.owners_words() || j.main_failed()) {
+            if v["topic"].is_null() && (j.owners_words() || j.reported()) {
                 j.take_seat(v)?;
             } else {
                 j.take_topic(&v["topic"])?;
@@ -396,6 +396,8 @@ impl Job {
                 crate::said::check(&j)?;
             } else if j.main_failed() {
                 crate::main_failure::check(&j)?;
+            } else if j.placed() {
+                crate::place::check(&j)?;
             } else if j.escalated() {
                 crate::escalate::check(&j)?;
             } else {
@@ -544,8 +546,8 @@ impl Job {
         self.seat["kind"] == "topic" || self.taskless()
     }
     /// Whether a control seat runs the turn without a topic, and so without a task: a triage
-    /// pass, lines for a layer, an event that woke the deputy, a failure of main, or the
-    /// owner's words that name no task.
+    /// pass, lines for a layer, an event that woke the deputy, a failure of main, a
+    /// seat's place, or the owner's words that name no task.
     pub fn taskless(&self) -> bool {
         self.seat["kind"] == "control"
     }
@@ -586,7 +588,7 @@ impl Job {
             && self.triage.is_none()
             && !self.owners_words()
             && !self.deputy()
-            && !self.main_failed()
+            && !self.reported()
     }
     /// Why the turn may send no note and no question, if it may send neither.
     pub fn silent(&self) -> Option<&'static str> {
@@ -597,13 +599,26 @@ impl Job {
     }
     /// Whether the controller runs the turn, for one `note.escalate`. It has no checkout.
     pub fn escalated(&self) -> bool {
-        self.role == "controller" && !self.owners_words() && !self.closes() && !self.main_failed()
+        self.role == "controller" && !self.owners_words() && !self.closes() && !self.reported()
     }
     /// Whether the controller itself runs the turn, for one `note.main-failure`, which names
     /// no task (hgl-ai#8300).
     pub fn main_failed(&self) -> bool {
-        let of_main = |i: &Item| i.note["env"]["kind"] == crate::main_failure::KIND;
-        self.role == "controller" && self.taskless() && self.items().iter().any(of_main)
+        self.told_of(crate::main_failure::KIND)
+    }
+    /// Whether the controller itself runs the turn, for one `note.place`, which names no
+    /// task (hgl-ai#8585).
+    pub fn placed(&self) -> bool {
+        self.told_of(crate::place::KIND)
+    }
+    /// Whether the controller itself runs the turn, for a note of the coordinator that names
+    /// no task.
+    pub fn reported(&self) -> bool {
+        self.main_failed() || self.placed()
+    }
+    fn told_of(&self, kind: &str) -> bool {
+        let of_kind = |i: &Item| i.note["env"]["kind"] == kind;
+        self.role == "controller" && self.taskless() && self.items().iter().any(of_kind)
     }
     /// Whether the note ends the task of a control seat's topic (hgl-ai#3424). The turn
     /// has no checkout.
@@ -651,6 +666,22 @@ impl Job {
     /// The task's place on the binding's host, as tree names it.
     pub fn key(&self) -> String {
         format!("{}={}={}", self.binding.host, self.repo(), self.issue())
+    }
+    /// The name of the turn's locks: a reader has its own, so the author can have a turn
+    /// meanwhile (hgl-ai#8157). The bridge knows the names too (units/bridge, `claims.rs`).
+    pub fn locks(&self) -> String {
+        let key = self.key();
+        if self.review.is_none() {
+            return key;
+        }
+        // Parsed: the seat is a reviewer's, or the topic of a control seat.
+        match self.seat["role"].as_str() {
+            Some(role) => format!("{key}=read-{role}"),
+            None => {
+                let name = self.seat["name"].as_str().unwrap_or_default();
+                format!("{key}=read-topic-{name}")
+            }
+        }
     }
     /// The tree that the worker's turns use there: a test writer and a debugger have copies.
     pub fn tree_key(&self) -> String {

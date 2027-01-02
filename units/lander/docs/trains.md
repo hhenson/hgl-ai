@@ -73,10 +73,29 @@ a later look can ask about the open pull request.
   is read again until nothing changed. If nobody is left, each is told why, and the next look
   follows once the lander has the news.
 - **A new head, or a close, while the group builds** ends the group: it cannot land any
-  more. Its builds and tests that still run are stopped, and the rest gets a new gate.
+  more. Its builds and tests that still run are stopped and not waited for (#8493), and the
+  rest gets a new gate.
 - **A hold while the group builds** stops no build, as the label can go again. If it goes
   before they end, the group goes on. Else the group ends with them, and the rest gets a new
   gate. Only [a search](trains-red.md#a-red-train) ends at once, with its builds.
+- **Which labels count until when** (#8492):
+
+  | Label of a member | Counts until | Then |
+  | --- | --- | --- |
+  | in `hold_labels`, such as `hold` | the push | the group does not land |
+  | of an open question to the owner, or an open thread | the push | the group does not land |
+  | in `wait_labels`, which only delays a start | its gate is saved | ignored: the gate goes on, and the change lands once it has passed |
+
+  A label in both lists is a hold. `wait_labels` count for a group's gate, for an
+  individual one and for a stack of them alike. They count again where a new gate is due:
+  the group or its platforms changed, its search is stale, or `main` moved. The member is
+  then left out, and line 7 names the label. An individual gate has begun while the builder
+  has work of it, or once one of its platforms has passed. A change that needs no tests starts no gate, so
+  it lands under such a label, but joins no group that needs a gate.
+- **A label the forge told of but has not read yet** leaves the risk document behind the
+  pull. A finished gate then stays whole for up to `figures.risk_seconds`, and line 5 of its
+  members says so. Nothing lands meanwhile. Once the labels are read, the table above decides; if they are not
+  read in time, the group is formed without the member.
 - **Before the push** there is no further read: the [landing](../README.md#service) has Forge
   read the labels of each member again, and the receiver compares the heads itself.
 - A compile ahead for the next train reads only the head again before it is sent.
@@ -150,14 +169,14 @@ release tests, including automatic retries. A build under one of its IDs
 whose record names another asker is not its work and holds up nothing,
 also where the builder's refusal was lost (#6588). A record that does
 not say whose it is does hold it up. A withdrawal can stop the train's own
-work. [A search](trains-red.md#a-red-train) that a member left is stopped and not waited for. A fenced miss keeps the same group for revalidation.
+work. Work with a saved stop holds up nothing, whether or not its host has answered (#8493). A fenced miss keeps the same group for revalidation.
 Line 9 counts failed pushes of the current gate, including those without a
 reason. Settlement saves the count in `train_refusals` across restarts.
 Replacing the gate resets it. An attempt stopped before pushing or lost
 on takeover adds nothing.
 
-A failed gate waits for the end of its other jobs, then looks for [the change at
-fault](trains-red.md#a-red-train). A conflict on main ends the ask. A conflict only with a predecessor
+A failed gate stops its other jobs and looks for [the change at
+fault](trains-red.md#a-red-train). With `gate.stop_on_failure = false` it waits for their end first. A conflict on main ends the ask. A conflict only with a predecessor
 waits. A changed base, visit, membership or piece of evidence discards the search.
 
 The integration-only preview can stop with the pass pinned.

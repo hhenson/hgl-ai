@@ -826,6 +826,55 @@ fn frees(
     (tree, asks)
 }
 
+/// A turn that no document names still has the reviewer's tree, and no listing tells it: it
+/// can wait for the place of any task of the host. Here it never comes, as the host file has
+/// no work root. The start asks for its own tree alone, and again where tree did not tell
+/// (hgl-ai#8586).
+#[tokio::test(start_paused = true)]
+async fn a_turn_starts_while_no_listing_says_who_has_its_tree() {
+    let mut w = W::new().await;
+    let file = w.h.opts.data_dir.join("host.toml");
+    std::fs::write(&file, "[tree]\nhost = 'one'\n").unwrap();
+    w.h.opts.file = Some(file);
+    let dead = json!({"kind":"turn","seat":worker("review"),
+        "turn":format!("20261216T220800Z-{PLAYED_HOST}-review-demo-12-1-1")});
+    let held = json!({"code":"in-use","error":"another turn has it","holder":dead});
+    let failed = json!({"code":"tree","error":"no space"});
+    let (tree, mut asks) = frees(vec![(1, failed), (1, held)]);
+    w.h.opts.played_tree = Some(tree);
+    let running = w.start().await;
+    w.bind("review", 1).await;
+    for (note, ends) in [("first", 1), ("second", 2)] {
+        w.note("review", note, "note.assign", json!({"text":"read"}))
+            .await;
+        if ends == 1 {
+            asks.wait_for(|asks| asks.len() == 1).await.unwrap();
+            assert!(w.roles.runs().is_empty(), "a turn beside an unknown holder");
+            w.beats(2).await;
+        }
+        w.until("doc.bridge.seat.worker.review.demo.12", |d| {
+            d.get("turn").is_none()
+                && d["turns"].as_array().is_some_and(|all| all.len() == ends)
+                && d["turns"][ends - 1]["published"] == true
+        })
+        .await;
+    }
+    running.stop().await.unwrap();
+    // Two questions, in the name of no turn that ever was, and one free.
+    let asks = asks.borrow().clone();
+    let [unknown, asked, freed] = asks.as_slice() else {
+        panic!("{asks:?}");
+    };
+    assert_eq!(unknown["key"], asked["key"]);
+    let key = json!(format!("{PLAYED_HOST}=demo=12"));
+    assert_eq!(
+        (&asked["key"], &asked["user"]["seat"]),
+        (&key, &dead["seat"])
+    );
+    assert!(asked["user"]["turn"].as_str().unwrap().contains("-nobody-"));
+    assert_eq!(*freed, json!({"key":key,"user":dead}));
+}
+
 /// The place in EVT at which the task's issue was opened again.
 const LIFE: u64 = 118204;
 

@@ -17,6 +17,18 @@ use std::{
 };
 
 mod archive;
+
+/// Write the tar `dest` of the directory `dir` below `root`. It has directories and regular
+/// files alone, and at most `limit` bytes.
+pub(crate) fn tar(root: &Path, dir: &str, dest: &Path, limit: u64) -> Result<()> {
+    archive::pack(root, dir, dest, limit)
+}
+
+/// The SHA-256 of the file `path`.
+pub(crate) fn sha256(path: &Path) -> Result<String> {
+    store::digest(path)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) mod offline;
 mod pinned;

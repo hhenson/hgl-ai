@@ -173,6 +173,15 @@ fn a_reviewer_of_another_task_is_no_second_turn_of_the_seat() {
     ask["user"]["seat"]["issue"] = 13.into();
     let other = dir(&f.ok(&["make"], ask.clone()));
     assert_ne!(first, other);
+    // Another turn of the first seat is told of that seat's reader, and both stay (hgl-ai#8485).
+    let mut next = turn("review");
+    next["turn"] = json!("20261219T104500Z-review");
+    let (_, said) = f.call(&["free"], json!({"key":KEY,"user":next}));
+    assert_eq!(
+        (&said["code"], &said["holder"]),
+        (&json!("in-use"), &turn("review"))
+    );
+    assert!(first.join("user.json").is_file() && other.join("user.json").is_file());
     assert_eq!(f.free(KEY, ask["user"].clone()), true);
     assert_eq!(f.free(KEY, turn("review")), true);
 }
@@ -191,13 +200,19 @@ fn a_reader_asks_again_while_another_tasks_reviewer_has_the_second_tree() {
         assert_eq!((&dir(&again), &again["reused"]), (held, &json!(true)));
     }
 
-    // Another turn of the first seat is refused, and learns which turn of its seat reads.
-    let mut second = review("review", &f.head);
-    second["user"]["turn"] = "20261219T104500Z-review".into();
-    let (code, said) = f.call(&["make"], second);
-    assert_eq!((code, &said["code"]), (1, &json!("in-use")));
-    let text = said["error"].as_str().unwrap().replace('\\', "");
-    assert!(text.starts_with(&turn("review").to_string()), "{text}");
+    // Another turn of either seat is refused, and both commands name the turn of its seat.
+    for holder in [turn("review"), ask["user"].clone()] {
+        let mut second = review("review", &f.head);
+        second["user"] = holder.clone();
+        second["user"]["turn"] = "20261219T104500Z-review".into();
+        let (code, said) = f.call(&["make"], second.clone());
+        assert_eq!((code, &said["code"]), (1, &json!("in-use")));
+        let text = said["error"].as_str().unwrap().replace('\\', "");
+        assert!(text.starts_with(&holder.to_string()), "{text}");
+        let (code, said) = f.call(&["free"], json!({"key":KEY,"user":second["user"]}));
+        assert_eq!((code, &said["code"]), (1, &json!("in-use")));
+        assert_eq!(said["holder"], holder);
+    }
     assert_eq!(f.free(KEY, turn("review")), true);
     assert_eq!(f.free(KEY, ask["user"].clone()), true);
     assert!(!first.join("user.json").exists() && !other.join("user.json").exists());

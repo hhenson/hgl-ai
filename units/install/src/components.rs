@@ -244,10 +244,14 @@ pub fn busy_apart(sys: &dyn System, apps: &[&str]) -> Result<Vec<String>> {
 }
 
 /// [`busy_apart`] of all that have a login of their own beside the hub in `home`.
-pub fn busy_beside(sys: &dyn System, home: &std::path::Path) -> Result<Vec<String>> {
+pub fn busy_beside(
+    sys: &dyn System,
+    root: &crate::refusal::Root,
+    home: &std::path::Path,
+) -> Result<Vec<String>> {
     let mut apart = vec![];
     for app in APART {
-        if crate::hub::apart(home, app)?.is_some() {
+        if crate::hub::apart(root, home, app)?.is_some() {
             apart.push(*app);
         }
     }

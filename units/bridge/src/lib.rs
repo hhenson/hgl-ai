@@ -35,12 +35,15 @@ mod place;
 mod prepared;
 mod program;
 mod recovery;
+mod refusals;
 mod replies;
 mod repositories;
 mod requests;
 mod resume;
 mod role_service;
 mod routing;
+#[cfg(test)]
+mod scripted;
 mod seat;
 mod service;
 mod standby;
@@ -160,8 +163,8 @@ pub struct Options {
 }
 
 /// What a command says, line by line, given its first word and its request, or why it did
-/// not start. That of `turn` may prepare, as a line to the turn's endpoint does. For the
-/// probe of the formatter they are the program and its words.
+/// not start. That of `turn` may prepare, as a line to the turn's endpoint does. For Git
+/// and the probe of the formatter they are the program and its words.
 pub type PlayedCommand = Arc<dyn Fn(&str, &Value) -> std::io::Result<Vec<Value>> + Send + Sync>;
 
 /// The exit code and the result of an adaptor's `describe` or `usage`, given

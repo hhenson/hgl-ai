@@ -868,9 +868,10 @@ A release that selects nothing settles without a slot after the tester verifies
 the packed recipe with the usual artifact retries. A Ready without an explicit
 plan checks for train-only steps after reuse lookup, while its queue entry leaves
 places available to other runs. Runnable work carries the verified recipe into
-pack preparation while the builder record still matches. Landing-group runs take eligible places before
-Ready, author and nightly runs. Within the gate queue,
-repositories with fewer active gate runs go first, then the oldest run.
+pack preparation while the builder record still matches.
+
+[Hosts, places and order](../../design/v3/hosts.md#order) has the order in which waiting
+runs take places, and [what holds until it is built](../../design/v3/hosts.md#until-it-is-built).
 
 `short_slots` (default 1) adds places beside `slots` for runs that usually
 take at most `short_minutes` (default 6). The ordinary place count is independent
@@ -917,11 +918,10 @@ The console and `hgl-ai test resources`
 show slots, slots in use, waiting, CPUs per step and load. JSON includes
 overrides. Waiting steps pick up the change. Running steps keep their count through completion. Without
 a pool, the tester resolves counts when it prepares the recipe.
-Gate runs take the next free place before ordinary runs. Their ready steps
-also go first within each pool. During handover ordinary steps in a new
-pool wait while an earlier live pool has a queued step. Gates can start
-as soon as memory is free. Both pools count running reservations under
-the pool lock. A custom selection from a gate build remains ordinary.
+Within each pool, steps of gate runs that are ready to start go before
+ordinary steps. During handover ordinary steps in a new pool wait while an
+earlier live pool has a queued step. Gates can start as soon as
+memory is free. Both pools count running reservations under the pool lock. A custom selection from a gate build remains ordinary.
 If a write of a pool's record fails, its tester tries again each second to the end
 of its last run. While the count of reserved bytes cannot be read, no other pool on
 the host starts a step, gates included.
@@ -1075,8 +1075,10 @@ The waits are those of all testers on the host, so a run that goes on in the out
 handover still counts. Each writes its longest waits beside its ledger as they change.
 Where another tester's waits cannot be read, the look fails.
 
-`holders` has the ten largest reservations. macOS gives no use for each step, so `IN USE` and
-`GROWTH` are `-` there while steps run.
+`holders` has the ten largest reservations. A step whose processes could not be read, such as one
+that has just started or one of a tester whose details are torn, has no use and no growth there, and
+`IN USE` and `GROWTH` are then `-`. Admission counts its whole reservation. macOS gives no use for any
+step.
 
 An alarm is raised when memory alone has held a step up for longer than
 `step_memory_wait_minutes` while steps hold memory and the host is not under memory pressure. Time
@@ -1095,6 +1097,8 @@ The alarm names the steps that hold the reservations and the settings that can h
   pool, both have to change.
 - `step_count_percent` for measured steps that hold the memory. Running steps keep their grants, so
   the alarm says that it is for steps that start later.
+- Where none of these helps, fewer `slots`. With one slot the alarm says that the step can start once
+  running steps end and enough memory is free.
 
 It stands in `STATUS`, as `memory.alarm` and `memory.fix` in the JSON, as the warning `step memory`
 of `health`, and once in the log. No notification is sent for it yet. If a look fails, the last

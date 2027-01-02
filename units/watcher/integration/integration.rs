@@ -238,9 +238,9 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
         delivery.ack().await.unwrap();
         let msg = delivery.message.unwrap();
         assert_eq!(msg.env.kind, "evt.watcher.stall");
-        assert_eq!(msg.env.v, 2);
+        assert_eq!(msg.env.v, 6);
         assert!(
-            schema::accepts("evt.watcher.stall.v2", &msg.body),
+            schema::accepts("evt.watcher.stall.v6", &msg.body),
             "invalid stall body: {}",
             msg.body
         );
