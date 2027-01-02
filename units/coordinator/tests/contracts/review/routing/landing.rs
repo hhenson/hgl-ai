@@ -1891,3 +1891,47 @@ async fn an_unpublished_ask_reselects_its_row_at_the_same_rules_revision() {
     assert_eq!(asked(&p)[0].body["rule"]["id"], "second");
     keeps_contracts(&mut p, &unit);
 }
+
+/// On a route that sends nothing, ids already seen on record are not fetched
+/// again, so total hub calls fall (#8563).
+#[tokio::test]
+async fn a_route_that_sends_nothing_reuses_ids_seen_on_record() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    queue(&p, None).await;
+    give(&ctx, &re(&p, dropped(46))).await;
+
+    let d = lands();
+    let route = async |seq: u64| {
+        let (counting, calls) = altered::counted(&ctx);
+        assert_eq!(d.handle(&counting, &changed(seq)).await, Handled::Done);
+        std::mem::take(&mut *calls.lock().unwrap())
+    };
+    let first = route(47).await;
+    let second = route(48).await;
+
+    let decision_fetches = |calls: &[String], event_id: &str| {
+        let own = format!("fetch {event_id}");
+        calls
+            .iter()
+            .filter(|call| call.starts_with("fetch ") && **call != own)
+            .count()
+    };
+    let rule_reads = |calls: &[String]| {
+        calls
+            .iter()
+            .filter(|call| *call == "doc_get doc.rules.rules")
+            .count()
+    };
+    assert!(decision_fetches(&first, "event-47") >= 2, "{first:?}");
+    assert_eq!(decision_fetches(&second, "event-48"), 0, "{second:?}");
+    assert!(
+        second.len() < first.len(),
+        "first={}, second={}",
+        first.len(),
+        second.len()
+    );
+    // One for live tuning, one for the reading, and one for the inputs check.
+    assert_eq!(rule_reads(&first), 3, "{first:?}");
+    assert_eq!(rule_reads(&second), 3, "{second:?}");
+    keeps_contracts(&mut p, &unit);
+}

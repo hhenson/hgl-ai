@@ -24,6 +24,13 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The rules at one revision, read once per reading and parsed once per revision.
+pub(crate) struct RulesAt {
+    pub revision: Revision,
+    pub doc: Arc<Doc>,
+    pub rules: Arc<Rules>,
+}
+
 /// What is kept from message to message.
 #[derive(Clone, Default)]
 pub struct Kept {
@@ -32,6 +39,10 @@ pub struct Kept {
     pub(super) ends: Arc<tokio::sync::Mutex<super::ends::Ends>>,
     judged: Arc<Mutex<Judged>>,
     rows: Arc<Mutex<Rows>>,
+    /// The last parsed rules document, kept across readings by revision.
+    rules: Arc<Mutex<Option<Arc<RulesAt>>>>,
+    /// Ids seen on record, grouped by task.
+    pub(super) records: Arc<Mutex<super::record::Records>>,
     /// What the reviews of the tasks in hand claim.
     claims: Arc<Mutex<Claims>>,
     /// The reviews that are out, with what each was last routed by.
@@ -140,8 +151,37 @@ impl Kept {
         Ok(())
     }
 
+    /// The rules document, parsed once per revision across readings.
+    async fn rules(&self, hub: &dyn Hub) -> Result<Option<Arc<RulesAt>>> {
+        let Some(doc) = hub.doc_get(RULES).await? else {
+            return Ok(None);
+        };
+        Ok(Some(self.parse_rules(doc)?))
+    }
+
+    fn parse_rules(&self, doc: Doc) -> Result<Arc<RulesAt>> {
+        if let Some(known) = lock(&self.rules).clone()
+            && known.revision == doc.revision
+            && known.doc.created == doc.created
+        {
+            return Ok(known);
+        }
+        let doc = Arc::new(doc);
+        let rules = Arc::new(rules_from(doc.clone())?);
+        let read = Arc::new(RulesAt {
+            revision: doc.revision,
+            doc,
+            rules,
+        });
+        *lock(&self.rules) = Some(read.clone());
+        Ok(read)
+    }
+
     /// The pool was saved over `before`, with this row as it now reads there.
     pub(super) fn saved(&self, before: Option<Revision>, at: Revision, row: Box<Row>) {
+        if row.work.ended {
+            self.drop_task(&row.task);
+        }
         let mut kept = lock(&self.rows);
         if before.is_none() || kept.at != before {
             drop(kept);
@@ -316,6 +356,7 @@ struct Once {
     tasks: OnceCell<Arc<Tasks>>,
     pulls: OnceCell<Arc<Pulls>>,
     questions: OnceCell<Arc<Questions>>,
+    rules: Mutex<Option<Option<Arc<RulesAt>>>>,
     texts: Mutex<BTreeMap<Task, Arc<Text>>>,
     usage: OnceCell<Vec<crate::UsageRecord>>,
     served: OnceCell<BTreeMap<String, allowance::Offered>>,
@@ -607,19 +648,51 @@ impl Reading {
         Ok((read, true))
     }
 
-    /// The newest rules for a pick, with the review policy of the same revision at hand
-    /// for the claims. A write while that is read can have changed a claim, so both are
-    /// read again.
-    pub(super) async fn rules(&self, hub: &dyn Hub) -> Result<Rules> {
+    /// The rules for this reading if published, read once per reading and parsed
+    /// once per revision. Does not advance `began`, which tracks when the seats
+    /// and questions snapshot was read relative to `Journal::load`.
+    pub(super) async fn rules_opt(&self, hub: &dyn Hub) -> Result<Option<Arc<RulesAt>>> {
+        let once = lock(&self.state).once.clone();
+        if let Some(read) = lock(&once.rules).clone() {
+            return Ok(read);
+        }
+        let read = self.kept.rules(hub).await?;
+        *lock(&once.rules) = Some(read.clone());
+        Ok(read)
+    }
+
+    /// A newer rules document was read directly (such as by `inputs::check`).
+    /// Keep it for the rest of this reading, or clear the cached copy if it
+    /// cannot be parsed so the next caller reads and reports it.
+    pub(super) fn seen_rules(&self, doc: Doc) {
+        let once = lock(&self.state).once.clone();
+        let next = self.kept.parse_rules(doc).ok().map(Some);
+        *lock(&once.rules) = next;
+    }
+
+    /// The rules for this reading, read once per reading and parsed once per revision.
+    pub(crate) async fn rules(&self, hub: &dyn Hub) -> Result<Arc<RulesAt>> {
+        self.rules_opt(hub).await?.context("no rules document")
+    }
+
+    /// The rules for a pick, with the review policy of the same revision at hand
+    /// for the claims. A write while that is read can have changed a claim, so
+    /// the reading ends and both are read again.
+    pub(super) async fn pick_rules(&self, hub: &dyn Hub) -> Result<Arc<RulesAt>> {
         loop {
-            let read = rules(hub).await?;
-            let Some(doc) = read.doc.as_ref().filter(|_| read.review.is_some()) else {
-                return Ok(read);
-            };
-            let (_, new) = self.policy(hub, doc).await?;
-            if !new || rules(hub).await?.at() == read.at() {
+            let read = self.rules(hub).await?;
+            if read.rules.review.is_none() {
                 return Ok(read);
             }
+            let (_, new) = self.policy(hub, &read.doc).await?;
+            if !new {
+                return Ok(read);
+            }
+            let now = self.kept.rules(hub).await?.context("no rules document")?;
+            if now.revision == read.revision && now.doc.created == read.doc.created {
+                return Ok(read);
+            }
+            self.end();
         }
     }
 
@@ -1119,5 +1192,120 @@ mod tests {
         let after = reading.text(&own, &task(7)).await.unwrap();
         assert_eq!(after.body, "none");
         assert_ne!(after.edit, before.edit);
+    }
+
+    struct CountingRules {
+        hub: MemoryClient,
+        reads: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Hub for CountingRules {
+        fn identity(&self) -> &str {
+            self.hub.identity()
+        }
+        fn host(&self) -> Option<&str> {
+            self.hub.host()
+        }
+        fn clock(&self) -> Arc<dyn hgl_ai_kit::Clock> {
+            self.hub.clock()
+        }
+        async fn doc_get(&self, name: &str) -> HubResult<Option<Doc>> {
+            if name == RULES {
+                *lock(&self.reads) += 1;
+            }
+            self.hub.doc_get(name).await
+        }
+        async fn publish(&self, _: Draft) -> HubResult<SendReceipt> {
+            unreachable!()
+        }
+        async fn send_note(&self, _: &str, _: Draft) -> HubResult<SendReceipt> {
+            unreachable!()
+        }
+        async fn send_note_to(&self, _: &hgl_ai_kit::Seat, _: Draft) -> HubResult<SendReceipt> {
+            unreachable!()
+        }
+        async fn request(&self, _: Draft, _: hgl_ai_kit::Time) -> HubResult<Answer> {
+            unreachable!()
+        }
+        async fn requests(&self, _: &str) -> HubResult<hgl_ai_kit::Deliveries> {
+            unreachable!()
+        }
+        async fn pass(&self, _: &Message, _: &str) -> HubResult<SendReceipt> {
+            unreachable!()
+        }
+        async fn answer(&self, _: &Message, _: Value) -> HubResult<()> {
+            unreachable!()
+        }
+        async fn consume(&self, _: &str, _: &[String]) -> HubResult<hgl_ai_kit::Deliveries> {
+            unreachable!()
+        }
+        async fn fetch(&self, _: &str) -> HubResult<Option<Message>> {
+            unreachable!()
+        }
+        async fn settled(&self, _: &str, _: &str, _: &hgl_ai_kit::Place) -> HubResult<bool> {
+            unreachable!()
+        }
+        async fn doc_get_at(&self, _: &str, _: Revision) -> HubResult<Option<Doc>> {
+            unreachable!()
+        }
+        async fn doc_create(&self, _: &str, _: Value) -> HubResult<Revision> {
+            unreachable!()
+        }
+        async fn doc_update(&self, _: &str, _: Value, _: Revision) -> HubResult<Revision> {
+            unreachable!()
+        }
+        async fn doc_watch(&self, _: &str) -> HubResult<hgl_ai_kit::Revisions> {
+            unreachable!()
+        }
+        async fn doc_keys(&self, _: &str) -> HubResult<Vec<String>> {
+            unreachable!()
+        }
+    }
+
+    /// Rules are read once per reading and parsed once per revision across readings.
+    #[tokio::test]
+    async fn rules_are_read_once_per_reading_and_parsed_once_per_revision() {
+        let (hub, _, [_, own], reading) = read().await;
+        hub.unit("rules", "rules", false);
+        let writer = hub.connect("rules");
+        let rev1 = writer
+            .doc_create(RULES, json!({"tasks_in_hand": 2}))
+            .await
+            .unwrap();
+        let counting = CountingRules {
+            hub: own,
+            reads: Mutex::new(0),
+        };
+
+        let first = reading.rules(&counting).await.unwrap();
+        let second = reading.rules(&counting).await.unwrap();
+        assert_eq!(*lock(&counting.reads), 1);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.revision, rev1);
+        assert_eq!(first.rules.tasks_in_hand, Some(2));
+
+        // Ending the reading reads the hub again, but reuses the parsed Rules at the same revision.
+        reading.end();
+        let same = reading.rules(&counting).await.unwrap();
+        assert_eq!(*lock(&counting.reads), 2);
+        assert!(Arc::ptr_eq(&first, &same));
+        assert!(Arc::ptr_eq(&first.rules, &same.rules));
+
+        // A write during a reading stays hidden until the reading ends, then parses anew.
+        let rev2 = writer
+            .doc_update(RULES, json!({"tasks_in_hand": 4}), rev1)
+            .await
+            .unwrap();
+        let still = reading.rules(&counting).await.unwrap();
+        assert_eq!(*lock(&counting.reads), 2);
+        assert_eq!(still.revision, rev1);
+
+        reading.end();
+        let next = reading.rules(&counting).await.unwrap();
+        assert_eq!(*lock(&counting.reads), 3);
+        assert_eq!(next.revision, rev2);
+        assert_eq!(next.rules.tasks_in_hand, Some(4));
+        assert!(!Arc::ptr_eq(&first.rules, &next.rules));
     }
 }
