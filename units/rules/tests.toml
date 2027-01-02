@@ -3,6 +3,7 @@ unit = "rules"
 
 [[step]]
 name = "unit"
+on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl_ai_rules"
 parser = "cargo"
 time = "10m"
