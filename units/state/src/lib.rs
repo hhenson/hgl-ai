@@ -233,6 +233,7 @@ impl<'a> Event<'a> {
                     &self.field("binding")["worker"],
                     self.field("target"),
                     &self.field("ready_authors")["task"],
+                    &self.field("item")["task"],
                 ]
                 .into_iter()
                 .filter_map(Task::read),
@@ -251,13 +252,15 @@ impl<'a> Event<'a> {
         self.about["repo"]
             .as_str()
             .or_else(|| self.field("repo").as_str())
+            .or_else(|| self.field("item")["pull"]["repo"].as_str())
     }
     fn pr(&self) -> Option<(String, u64)> {
         let repo = self.repo()?;
         let pr = self.about["pr"]
             .as_u64()
             .or_else(|| self.gate_pr())
-            .or_else(|| self.field("pr").as_u64())?;
+            .or_else(|| self.field("pr").as_u64())
+            .or_else(|| self.field("item")["pull"]["pr"].as_u64())?;
         Some((repo.into(), pr))
     }
     // The comment of a forge event, by the number that it is on.
@@ -327,6 +330,18 @@ impl<'a> Event<'a> {
                 return false;
             }
         }
+        if let Some(pull) = self.field("item")["pull"].as_object()
+            && ((!self.about["repo"].is_null() && self.about["repo"] != pull["repo"])
+                || (!self.about["pr"].is_null() && self.about["pr"] != pull["pr"]))
+        {
+            return false;
+        }
+        if let Some(pass) = self.field("item")["pass"].as_object()
+            && !self.about["repo"].is_null()
+            && self.about["repo"] != pass["repo"]
+        {
+            return false;
+        }
         if self.kind == "evt.coordinator.decision"
             && self.b["worker"].is_object()
             && self.b["binding"]["worker"].is_object()
@@ -385,7 +400,7 @@ impl<'a> Event<'a> {
             "evt.bridge.seat" => {
                 b["binding"]["host"].is_null() || b["binding"]["host"] == b["host"]
             }
-            "evt.watcher.stall" if self.msg.env.v >= 6 => valid_stall(b),
+            "evt.watcher.stall" if self.msg.env.v >= 9 => valid_stall(b),
             _ => true,
         }
     }
@@ -415,7 +430,7 @@ fn valid_tree(host: &str, tree: &Value) -> bool {
     }
     key == expected
 }
-// The reader checks of evt.watcher.stall from v6 on. The schema cannot make them.
+// The reader checks of evt.watcher.stall from v9 on. The schema cannot make them.
 // A kind has the same checks in each version that has it.
 fn valid_stall(b: &Value) -> bool {
     match text(&b["kind"]) {
@@ -465,6 +480,38 @@ fn valid_stall(b: &Value) -> bool {
             let largest = rows(&b["largest"]);
             largest.len() <= 3
                 && largest.is_sorted_by(|a, b| a["bytes"].as_u64() >= b["bytes"].as_u64())
+        }
+        "wait_overdue" => {
+            let Some(item) = b["item"].as_object().filter(|item| item.len() == 1) else {
+                return false;
+            };
+            if b.get("owed_by")
+                .is_some_and(|owed| !owed.as_object().is_some_and(|owed| owed.len() == 1))
+            {
+                return false;
+            }
+            let Some(rest) = text(&b["key"])
+                .strip_prefix("wait:")
+                .and_then(|s| s.strip_prefix(text(&b["unit"])))
+                .and_then(|s| s.strip_prefix(':'))
+                .filter(|s| !s.is_empty())
+            else {
+                return false;
+            };
+            let (kind, value) = item.iter().next().unwrap();
+            let key_of = |part: &str| hgl_ai_kit::key_token(part).ok();
+            let expected = match kind.as_str() {
+                "task" => key_of(text(&value["repo"]))
+                    .zip(value["issue"].as_u64())
+                    .map(|(repo, issue)| format!("task.{repo}.{issue}")),
+                "pull" => key_of(text(&value["repo"]))
+                    .zip(value["pr"].as_u64())
+                    .map(|(repo, pr)| format!("pull.{repo}.{pr}")),
+                "message" => key_of(text(&value["id"])).map(|id| format!("message.{id}")),
+                "pass" => key_of(text(&value["repo"])).map(|repo| format!("pass.{repo}")),
+                _ => return true,
+            };
+            expected.as_deref() == Some(rest)
         }
         _ => true,
     }
