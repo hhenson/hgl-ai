@@ -1786,7 +1786,7 @@ async fn a_slow_restore_of_a_saved_picture_keeps_the_handoff_alive_past_two_hour
         .cloned()
         .collect();
     slots.sort();
-    assert!(slots.len() >= 3, "{slots:?}");
+    assert!(slots.len() >= 4, "{slots:?}");
     let gates: Vec<_> = slots
         .iter()
         .map(|slot| bus.gate(&format!("get:doc.state.picture.{slot}")))
@@ -1912,7 +1912,9 @@ async fn equal_sized_rounds_do_not_extend_the_handoff_past_two_hours() {
     assert_eq!(r1["progress"]["size"], 3);
     assert_eq!(r1["progress"]["done"], 1);
 
-    // Queue 3 more events during round 1 so round 2 has the exact same size (3 > 1).
+    // Stay in round 1 for an hour (to minute 61) with no further progress, then queue
+    // 3 more events so round 2 has the exact same size (3 > 1) and reports at minute 62.
+    renewals(&c, &clock, 60).await;
     let mut next_seqs = Vec::new();
     for _ in 0..3 {
         next_seqs.push(deliver(&bus, &c, next_issue).await);
@@ -1923,7 +1925,6 @@ async fn equal_sized_rounds_do_not_extend_the_handoff_past_two_hours() {
     let r2_second = bus.gate(&format!("get:doc.state.event.{:020}", next_seqs[1]));
     let pause_r2 = bus.gate(&format!("get:doc.state.event.{:020}", next_seqs[2]));
     pause_r1.open();
-    clock.advance(Duration::seconds(1));
     r2_first.reached().await;
     r2_first.open();
     clock.advance(Duration::seconds(1));
@@ -1931,8 +1932,8 @@ async fn equal_sized_rounds_do_not_extend_the_handoff_past_two_hours() {
     r2_second.open();
     clock.advance(Duration::seconds(1));
     pause_r2.reached().await;
-    // Minute 61: round 2 reports 2 of 3 events with a new round ID.
-    renewals(&c, &clock, 60).await;
+    // Minute 62: round 2 reports 2 of 3 events with a new round ID.
+    renewals(&c, &clock, 1).await;
     let r2 = get(&c, "handoff.progress").await;
     assert_eq!(r2["request"], asked.value["request"]);
     assert_eq!(r2["progress"]["whole"], false);
@@ -1940,9 +1941,10 @@ async fn equal_sized_rounds_do_not_extend_the_handoff_past_two_hours() {
     assert_eq!(r2["progress"]["done"], 2);
     assert_ne!(r2["progress"]["round"], r1["progress"]["round"]);
 
-    // Advance past minute 121 (61 more minutes, still well under two hours from minute 61).
-    // If round 2 had reset the timer at minute 61, the first wait would still be open.
-    renewals(&c, &clock, 61).await;
+    // Advance past minute 121 (60 more minutes to minute 122, an hour before a reset at
+    // minute 62 would expire). If round 2 had reset the timer, the first wait would still
+    // be open past the 5-minute select below.
+    renewals(&c, &clock, 60).await;
     first.unbounded_send(()).unwrap();
     let again = tokio::select! {
         biased;
