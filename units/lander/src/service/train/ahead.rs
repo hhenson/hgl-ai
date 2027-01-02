@@ -69,7 +69,10 @@ impl Lander {
             });
         };
         let b = &doc.value;
-        if b["asked"]["request"]["env"]["id"] != j.id || !b["reservation_ended"].is_null() {
+        let pending = matches!(b["status"].as_str(), Some("queued" | "running"));
+        // Its pack can end before it does: that alone stops no compile (hgl-ai#8630).
+        let given_back = !b["reservation_ended"].is_null();
+        if b["asked"]["request"]["env"]["id"] != j.id || (given_back && !pending) {
             return Ok(Left::Nothing);
         }
         let stack = &j.body["compile_only"]["keep"]["stack"];
@@ -82,11 +85,14 @@ impl Lander {
             Some(_) => Left::Gate,
             None => Left::Pack,
         };
-        if matches!(b["status"].as_str(), Some("queued" | "running")) {
+        if pending {
             let base = j.body["base"].as_str().context("missing compile base")?;
             let reason = cancel::mark(h, j.build(), &format!("ended: replaced by {base}")).await?;
             self.cancellations
                 .ask(&self.hub, "builder", b, &reason, wait)?;
+        }
+        if given_back {
+            return Ok(Left::Nothing);
         }
         let Some(host) = b["host"].as_str() else {
             return Ok(left);

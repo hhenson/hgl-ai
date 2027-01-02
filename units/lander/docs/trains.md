@@ -86,7 +86,8 @@ a later look can ask about the open pull request.
   | of an open question to the owner, or an open thread | the push | the group does not land |
   | in `wait_labels`, which only delays a start | its gate is saved | ignored: the gate goes on, and the change lands once it has passed |
 
-  A label in both lists is a hold. `wait_labels` count for a group's gate, for an
+  A label in both lists is a hold. Before the gate is saved both lists are read again too: one
+  that changed since the look counts at once (#8630). `wait_labels` count for a group's gate, for an
   individual one and for a stack of them alike. They count again where a new gate is due:
   the group or its platforms changed, its search is stale, or `main` moved. The member is
   then left out, and line 7 names the label. An individual gate has begun while the builder
