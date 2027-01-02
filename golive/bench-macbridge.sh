@@ -75,7 +75,9 @@ case "$2" in
     system/org.hgl-ai.v3.bridge) [ ! -d "${HOME%/*}/units/bridge" ] || exit 113 ;;
     *) exit 1 ;;
 esac
-if [ -e "$HOME/queue-bridge/ready" ]; then echo 'state = running'; else echo 'state = not running'; fi
+if [ -e "$HOME/spawn-scheduled" ]; then echo 'state = spawn scheduled'
+elif [ -e "$HOME/queue-bridge/ready" ]; then echo 'state = running'
+else echo 'state = not running'; fi
 EOF
 cat >"$b/tools/ps" <<'EOF'
 #!/bin/sh
@@ -313,7 +315,14 @@ touch "$seat/turn"
 refuses mac stop
 [ -f "$seat/queue-bridge/ready" ]
 rm "$seat/turn"
-echo "PASS Mac build, pack, put, check, stage, Agy and two Codex sign-ins and roll"
+touch "$seat/spawn-scheduled"
+( STOP_SECONDS=0 mac stop ) >"$b/stopped"
+[ ! -e "$seat/queue-bridge/ready" ]
+grep -qx 'bridge stopped (launch job spawn scheduled)' "$b/stopped"
+rm "$seat/spawn-scheduled"
+mac start >"$b/started"
+grep -qx 'bridge running (123)' "$b/started"
+echo "PASS Mac build, pack, put, check, stage, Agy and two Codex sign-ins, roll and stop"
 
 # cap cannot apply a second Seatbelt profile inside an existing seat. Only
 # accept inherited confinement when explicitly requested and proven by cap.

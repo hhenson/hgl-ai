@@ -1,6 +1,7 @@
 //! Reads the simple commands of a shell text: quotes, comments, continued lines,
 //! redirections, blocks and substitutions. It expands nothing.
 
+use super::Shell;
 use std::{collections::HashSet, iter::Peekable, str::Chars};
 
 /// One simple command. A substitution in a word is `$()`, and its content is a command
@@ -28,10 +29,15 @@ pub(super) struct Call {
 pub(super) struct Unreadable;
 
 pub(super) fn read(text: &str) -> Result<Vec<Call>, Unreadable> {
+    read_as(text, Shell::Sh)
+}
+
+pub(super) fn read_as(text: &str, shell: Shell) -> Result<Vec<Call>, Unreadable> {
     let text = text.replace("\r\n", "\n");
     let mut reader = Reader {
         text: text.chars().peekable(),
         calls: Vec::new(),
+        shell,
         depth: 0,
     };
     reader.list(None)?;
@@ -41,6 +47,7 @@ pub(super) fn read(text: &str) -> Result<Vec<Call>, Unreadable> {
 struct Reader<'a> {
     text: Peekable<Chars<'a>>,
     calls: Vec<Call>,
+    shell: Shell,
     /// How many blocks and substitutions are open.
     depth: usize,
 }
@@ -211,7 +218,8 @@ impl Reader<'_> {
                 '$' if self.text.peek() != Some(&'\'') => self.dollar(open)?,
                 '\\' => match self.text.next().ok_or(Unreadable)? {
                     '`' => return Err(Unreadable),
-                    '\n' => {}
+                    '\n' if self.shell == Shell::Sh => {}
+                    '\n' => return Err(Unreadable),
                     c @ ('"' | '\\' | '$') => open.push(c),
                     c => {
                         open.push('\\');
@@ -225,7 +233,8 @@ impl Reader<'_> {
 
     fn escape(&mut self, open: &mut Open) -> Result<(), Unreadable> {
         match self.text.next() {
-            Some('\n') => {}
+            Some('\n') if self.shell == Shell::Sh => {}
+            Some('\n') => return Err(Unreadable),
             Some('`') => return Err(Unreadable),
             Some(c) if c.is_alphanumeric() || matches!(c, '.' | '_') => {
                 open.push('\\');
@@ -374,6 +383,14 @@ mod tests {
         assert!(read("a >b").unwrap()[0].redirected);
         assert!(!read("a '>b'").unwrap()[0].redirected);
         assert_eq!(read("a <b >c").unwrap()[0].inputs, ["b"]);
+    }
+
+    #[test]
+    fn powershell_has_no_backslash_continuation() {
+        for text in ["a \\\n b", "a \\\r\n b", "a \"\\\n\"", "a \"\\\r\n\""] {
+            assert!(read(text).is_ok(), "{text}");
+            assert_eq!(read_as(text, Shell::PowerShell), Err(Unreadable), "{text}");
+        }
     }
 
     #[test]
