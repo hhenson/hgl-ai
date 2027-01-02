@@ -1,0 +1,979 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "lines": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "One structured JSON line on stderr before the result (or before exit 125): a `waiting` line while waiting for host admission or a `soft` line when a soft memory or time limit passes.",
+        "oneOf": [
+          {
+            "properties": {
+              "cap": {
+                "const": "soft"
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The line as cap prints it on stderr, with the prefix `hgl-ai cap:`."
+              },
+              "limit": {
+                "enum": [
+                  "memory",
+                  "time"
+                ],
+                "description": "The soft limit passed."
+              },
+              "soft": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The soft limit as given (`6G`, `20m`)."
+              }
+            },
+            "required": [
+              "cap",
+              "limit",
+              "soft"
+            ],
+            "description": "One soft line on stderr, one JSON object, each time a soft limit passes; the run goes on.",
+            "oneOf": [
+              {
+                "properties": {
+                  "limit": {
+                    "const": "memory"
+                  },
+                  "soft": {
+                    "pattern": "^\\s*([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([Bb]|[KkMmGgTtPp]([Ii]?[Bb])?)\\s*$"
+                  }
+                },
+                "description": "soft is a SIZE."
+              },
+              {
+                "properties": {
+                  "limit": {
+                    "const": "time"
+                  },
+                  "soft": {
+                    "pattern": "^\\s*[0-9]+[smhd]?\\s*$"
+                  },
+                  "hard_at_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional hard time deadline in whole milliseconds, rounded down, in the launching host's monotonic clock domain: CLOCK_MONOTONIC on Linux and CLOCK_UPTIME_RAW on macOS. Cap adds the hard time limit to its supervision start at command launch, before polling for soft limits. Admission, warning delivery, and TERM grace do not contribute. Compare only with the same clock on the same host and boot (and clock namespace, where applicable). A reader must require a proposed follow-up deadline to be strictly earlier. Older producers or runs without an available hard deadline can omit the field; absence supplies no authoritative deadline."
+                  }
+                },
+                "description": "soft is a DUR."
+              }
+            ]
+          },
+          {
+            "properties": {
+              "cap": {
+                "const": "waiting"
+              },
+              "why": {
+                "enum": [
+                  "total",
+                  "available",
+                  "line",
+                  "check"
+                ],
+                "description": "Why the cap waits: `total` (running shares plus this run's expectation exceed the host ceiling), `available` (available memory less reserve and held-back growth is below the expectation), `line` (an earlier waiting run of lower or equal rank holds the line within `block_for`), or `check` (another cap holds the admission gate)."
+              },
+              "ask": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "This run's expected memory in bytes (`--expect`, else `count_percent` of `SIZE`)."
+              },
+              "counted": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Bytes currently counted by running shares on the host (held memory plus held-back growth); 0 when none are running or not read."
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Effective host ceiling in bytes: min(`total_gib`, RAM less `reserve_gib`)."
+              },
+              "available": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Host available memory in bytes when checked; 0 when not read."
+              },
+              "ahead": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4294967295,
+                "description": "Number of waiting runs ahead in line when `why` is `line`; 0 otherwise."
+              },
+              "waited_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Whole milliseconds waited for admission so far."
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional human-readable waiting line on stderr, with the prefix `hgl-ai cap:`."
+              }
+            },
+            "required": [
+              "cap",
+              "why",
+              "ask",
+              "counted",
+              "total",
+              "available",
+              "ahead",
+              "waited_ms"
+            ],
+            "description": "One waiting line on stderr, emitted when an admission wait starts and again on `report_every` while the run waits for host memory."
+          }
+        ]
+      },
+      "description": "The waiting and soft lines, one JSON object each, in order, before the result (or before exit 125)."
+    },
+    "result": {
+      "type": "object",
+      "properties": {
+        "cap": {
+          "const": "result"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The line as cap prints it on stderr, with the prefix `hgl-ai cap:`."
+        },
+        "status": {
+          "type": "integer",
+          "description": "The status cap exits with."
+        },
+        "command_status": {
+          "type": "integer",
+          "description": "The command's own status, 128 + signal. Required when `admitted` is true; optional (normally absent) when `admitted` is false and nothing ran."
+        },
+        "admitted": {
+          "type": "boolean",
+          "description": "Added (v3): true when the host admitted the cap (or it joined an outer share) and attempted to run the command; false when the host did not admit the cap (nothing ran, status 125)."
+        },
+        "waited_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Added (v3): whole milliseconds spent waiting for admission before launch (or before giving up with `admitted: false`); 0 when admitted at once or when no wait occurred."
+        },
+        "method": {
+          "enum": [
+            "scope",
+            "rlimit"
+          ]
+        },
+        "memory_limit": {
+          "type": "boolean"
+        },
+        "time_limit": {
+          "type": "boolean"
+        },
+        "stopped": {
+          "type": "boolean",
+          "description": "Ended by a stop from outside. Always written, so the cases do not overlap."
+        },
+        "killed": {
+          "type": "boolean",
+          "description": "KILL was needed after TERM and the grace."
+        },
+        "oom_kills": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "local_oom": {
+          "type": "boolean"
+        },
+        "scope_kills_reported": {
+          "type": "boolean"
+        },
+        "peak_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Peak total memory of the tree in bytes, when measured (cgroup `memory.peak` or watchdog peak)."
+        },
+        "held_peak_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Added (v3): peak held memory of the tree in bytes, excluding reclaimable page cache, used as the measured peak for future `--expect` sizing (`kit/src/peaks.rs`). Absent when not measured or when nothing ran."
+        },
+        "mem_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The memory limit (`SIZE`)."
+        },
+        "started": {
+          "type": "boolean",
+          "description": "false: systemd-run did not start it."
+        },
+        "forwarded": {
+          "type": "boolean",
+          "description": "A TERM, INT or HUP was forwarded."
+        }
+      },
+      "required": [
+        "cap",
+        "status",
+        "admitted",
+        "waited_ms",
+        "memory_limit",
+        "time_limit",
+        "stopped"
+      ],
+      "description": "The result line on stderr, last and once, where the command ran or admission produced a structured refusal: every field of v2's result plus `admitted`, `waited_ms` and optional `held_peak_bytes`. When `admitted` is true it tells the command's own exit from a hard limit: memory_limit, else time_limit, else stopped, with status 137 or 143; otherwise none of them, and status is command_status (reader check). When `admitted` is false nothing ran, status is 125 and memory_limit, time_limit and stopped are false. Reader check (beyond the schema): stderr holds at most one result line; two are a failed run.",
+      "oneOf": [
+        {
+          "properties": {
+            "admitted": {
+              "const": true
+            },
+            "memory_limit": {
+              "const": true
+            },
+            "status": {
+              "enum": [
+                137,
+                143
+              ]
+            }
+          },
+          "required": [
+            "command_status"
+          ],
+          "description": "The memory limit ended it."
+        },
+        {
+          "properties": {
+            "admitted": {
+              "const": true
+            },
+            "memory_limit": {
+              "const": false
+            },
+            "time_limit": {
+              "const": true
+            },
+            "status": {
+              "enum": [
+                137,
+                143
+              ]
+            }
+          },
+          "required": [
+            "command_status"
+          ],
+          "description": "The time limit ended it."
+        },
+        {
+          "properties": {
+            "admitted": {
+              "const": true
+            },
+            "memory_limit": {
+              "const": false
+            },
+            "time_limit": {
+              "const": false
+            },
+            "stopped": {
+              "const": true
+            },
+            "status": {
+              "enum": [
+                137,
+                143
+              ]
+            }
+          },
+          "required": [
+            "command_status"
+          ],
+          "description": "A stop from outside ended it."
+        },
+        {
+          "properties": {
+            "admitted": {
+              "const": true
+            },
+            "memory_limit": {
+              "const": false
+            },
+            "time_limit": {
+              "const": false
+            },
+            "stopped": {
+              "const": false
+            }
+          },
+          "required": [
+            "command_status"
+          ],
+          "description": "The command ran and ended by itself: its own status."
+        },
+        {
+          "properties": {
+            "admitted": {
+              "const": false
+            },
+            "memory_limit": {
+              "const": false
+            },
+            "time_limit": {
+              "const": false
+            },
+            "stopped": {
+              "const": false
+            },
+            "status": {
+              "const": 125
+            }
+          },
+          "description": "The host did not admit the cap, so nothing ran: status 125 with `waited_ms`."
+        }
+      ]
+    },
+    "error": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Cap's own error line on stderr where no result is written: `hgl-ai cap: PROGRAM: command not found` (127) or `permission denied` (126), a cap that the host did not admit without a result line (125), cap's own failure (1), a usage error (2). It must be one nonblank line (reader check)."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit",
+    "lines"
+  ],
+  "description": "cmd.cap.run, v3 (hgl-ai#8966): stands alone and replaces v2. `hgl-ai cap SIZE [--expect SIZE] [--rank N] [--time DUR] [--kill-after DUR] [--no-address-limit] [--profile NAME] [--soft SIZE] [--soft-time DUR] [--writable DIR]... [--readable DIR]... [--grant-read FILE]... [--sockets DIR] [--terminal] [--slice-record PATH] -- CMD...`. New in v3: `--expect SIZE` (expected memory to hold, same `SIZE` form as the limit; defaults to `count_percent` of `SIZE`; growing past it does not stop the run, only `SIZE` does); `--rank N` (admission priority `0`..`255`, lower rank first, then oldest; a waiting run holds later ones back for `block_for` except runs expecting at most `small_mib`); admission runs on both Linux and macOS with the same rule and no exemption flag (a cap inside a share still joins it; alone on the host a run starts with `alone_percent` of its expectation available and ends `125` after `alone_wait`); `lines` gains `{\"cap\":\"waiting\", ...}` records with `why` (`total`, `available`, `line`, `check`), `ask`, `counted`, `total`, `available`, `ahead` and `waited_ms` emitted while waiting for admission alongside `soft` lines; `result` gains required `admitted` and `waited_ms` and optional `held_peak_bytes` (peak held memory excluding reclaimable page cache, for `kit/src/peaks.rs`). Kept from v2: `--time`, `--kill-after`, `--no-address-limit`, `--profile` (`seat`, `reviewer`, `build`, `test`, `fetch`, `source`), `--soft`, `--soft-time` (with optional `hard_at_ms`), repeatable `--writable DIR`, `--readable DIR` and `--grant-read FILE`, `--sockets DIR` (Linux only, inside a writable dir, refused with `--profile source`), `--terminal` (Linux pseudo-terminals, refused with `source`/`fetch`), `--slice-record PATH` (Linux only, incompatible with `--dry-run`). SIZE: `^\\s*([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([Bb]|[KkMmGgTtPp]([Ii]?[Bb])?)\\s*$` (powers of 1024; reader check: not zero, not over u64). DUR: `^\\s*[0-9]+[smhd]?\\s*$`. Exit equals `result.status` (reader check): memory limit gives command's 137 or 143 else 137; time limit or stop gives 137 if KILL was needed else 143; not admitted gives 125 (`result` with `admitted: false`, or `error` without `result`); otherwise the command's own status. No result, an `error` instead: 125 not admitted, 127 command not found, 126 cannot start, 1 cap failure, 2 usage error. Every exit has a result or an error, never both. So a 125 with `admitted: true` is the command's own status.",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "result": {
+          "properties": {
+            "status": {
+              "const": 0
+            },
+            "command_status": {
+              "const": 0
+            },
+            "admitted": {
+              "const": true
+            }
+          }
+        },
+        "error": {
+          "maxLength": 0,
+          "description": "No error line where a result is written: a present error is never empty."
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "description": "The command ran and passed."
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            137,
+            143
+          ]
+        },
+        "result": {
+          "properties": {
+            "status": {
+              "enum": [
+                137,
+                143
+              ]
+            },
+            "admitted": {
+              "const": true
+            }
+          }
+        },
+        "error": {
+          "maxLength": 0,
+          "description": "No error line where a result is written: a present error is never empty."
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "description": "A limit or a stop ended it, or the command's own 137 or 143: the result tells which."
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32,
+            33,
+            34,
+            35,
+            36,
+            37,
+            38,
+            39,
+            40,
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47,
+            48,
+            49,
+            50,
+            51,
+            52,
+            53,
+            54,
+            55,
+            56,
+            57,
+            58,
+            59,
+            60,
+            61,
+            62,
+            63,
+            64,
+            65,
+            66,
+            67,
+            68,
+            69,
+            70,
+            71,
+            72,
+            73,
+            74,
+            75,
+            76,
+            77,
+            78,
+            79,
+            80,
+            81,
+            82,
+            83,
+            84,
+            85,
+            86,
+            87,
+            88,
+            89,
+            90,
+            91,
+            92,
+            93,
+            94,
+            95,
+            96,
+            97,
+            98,
+            99,
+            100,
+            101,
+            102,
+            103,
+            104,
+            105,
+            106,
+            107,
+            108,
+            109,
+            110,
+            111,
+            112,
+            113,
+            114,
+            115,
+            116,
+            117,
+            118,
+            119,
+            120,
+            121,
+            122,
+            123,
+            124,
+            125,
+            126,
+            127,
+            128,
+            129,
+            130,
+            131,
+            132,
+            133,
+            134,
+            135,
+            136,
+            138,
+            139,
+            140,
+            141,
+            142,
+            144,
+            145,
+            146,
+            147,
+            148,
+            149,
+            150,
+            151,
+            152,
+            153,
+            154,
+            155,
+            156,
+            157,
+            158,
+            159,
+            160,
+            161,
+            162,
+            163,
+            164,
+            165,
+            166,
+            167,
+            168,
+            169,
+            170,
+            171,
+            172,
+            173,
+            174,
+            175,
+            176,
+            177,
+            178,
+            179,
+            180,
+            181,
+            182,
+            183,
+            184,
+            185,
+            186,
+            187,
+            188,
+            189,
+            190,
+            191,
+            192,
+            193,
+            194,
+            195,
+            196,
+            197,
+            198,
+            199,
+            200,
+            201,
+            202,
+            203,
+            204,
+            205,
+            206,
+            207,
+            208,
+            209,
+            210,
+            211,
+            212,
+            213,
+            214,
+            215,
+            216,
+            217,
+            218,
+            219,
+            220,
+            221,
+            222,
+            223,
+            224,
+            225,
+            226,
+            227,
+            228,
+            229,
+            230,
+            231,
+            232,
+            233,
+            234,
+            235,
+            236,
+            237,
+            238,
+            239,
+            240,
+            241,
+            242,
+            243,
+            244,
+            245,
+            246,
+            247,
+            248,
+            249,
+            250,
+            251,
+            252,
+            253,
+            254,
+            255
+          ]
+        },
+        "result": {
+          "properties": {
+            "status": {
+              "enum": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                59,
+                60,
+                61,
+                62,
+                63,
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71,
+                72,
+                73,
+                74,
+                75,
+                76,
+                77,
+                78,
+                79,
+                80,
+                81,
+                82,
+                83,
+                84,
+                85,
+                86,
+                87,
+                88,
+                89,
+                90,
+                91,
+                92,
+                93,
+                94,
+                95,
+                96,
+                97,
+                98,
+                99,
+                100,
+                101,
+                102,
+                103,
+                104,
+                105,
+                106,
+                107,
+                108,
+                109,
+                110,
+                111,
+                112,
+                113,
+                114,
+                115,
+                116,
+                117,
+                118,
+                119,
+                120,
+                121,
+                122,
+                123,
+                124,
+                125,
+                126,
+                127,
+                128,
+                129,
+                130,
+                131,
+                132,
+                133,
+                134,
+                135,
+                136,
+                138,
+                139,
+                140,
+                141,
+                142,
+                144,
+                145,
+                146,
+                147,
+                148,
+                149,
+                150,
+                151,
+                152,
+                153,
+                154,
+                155,
+                156,
+                157,
+                158,
+                159,
+                160,
+                161,
+                162,
+                163,
+                164,
+                165,
+                166,
+                167,
+                168,
+                169,
+                170,
+                171,
+                172,
+                173,
+                174,
+                175,
+                176,
+                177,
+                178,
+                179,
+                180,
+                181,
+                182,
+                183,
+                184,
+                185,
+                186,
+                187,
+                188,
+                189,
+                190,
+                191,
+                192,
+                193,
+                194,
+                195,
+                196,
+                197,
+                198,
+                199,
+                200,
+                201,
+                202,
+                203,
+                204,
+                205,
+                206,
+                207,
+                208,
+                209,
+                210,
+                211,
+                212,
+                213,
+                214,
+                215,
+                216,
+                217,
+                218,
+                219,
+                220,
+                221,
+                222,
+                223,
+                224,
+                225,
+                226,
+                227,
+                228,
+                229,
+                230,
+                231,
+                232,
+                233,
+                234,
+                235,
+                236,
+                237,
+                238,
+                239,
+                240,
+                241,
+                242,
+                243,
+                244,
+                245,
+                246,
+                247,
+                248,
+                249,
+                250,
+                251,
+                252,
+                253,
+                254,
+                255
+              ]
+            }
+          }
+        },
+        "error": {
+          "maxLength": 0,
+          "description": "No error line where a result is written: a present error is never empty."
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "description": "The command ran and failed by itself, or the host did not admit the cap (status 125 with `admitted: false`)."
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            2,
+            125,
+            126,
+            127
+          ]
+        },
+        "result": {
+          "type": "null",
+          "description": "No result where an error line is written."
+        }
+      },
+      "required": [
+        "error"
+      ],
+      "description": "No result, an error line instead: the command did not run, or cap failed. With 125 nothing ran. On pre-admission errors (2, 126 or 127), `lines` must be empty (reader check); on 125, `lines` may hold `waiting` lines emitted before admission failed (and no `soft` lines)."
+    }
+  ]
+}

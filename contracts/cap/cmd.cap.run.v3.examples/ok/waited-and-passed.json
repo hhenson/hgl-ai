@@ -1,0 +1,75 @@
+{
+  "args": [
+    "16G",
+    "--expect",
+    "6G",
+    "--rank",
+    "20",
+    "--time",
+    "30m",
+    "--",
+    "cargo",
+    "build"
+  ],
+  "exit": 0,
+  "lines": [
+    {
+      "cap": "waiting",
+      "why": "check",
+      "ask": 6442450944,
+      "counted": 0,
+      "total": 429496729600,
+      "available": 0,
+      "ahead": 0,
+      "waited_ms": 0
+    },
+    {
+      "cap": "waiting",
+      "why": "total",
+      "ask": 6442450944,
+      "counted": 425201762304,
+      "total": 429496729600,
+      "available": 0,
+      "ahead": 0,
+      "waited_ms": 2000,
+      "text": "hgl-ai cap: waiting for memory (total)"
+    },
+    {
+      "cap": "waiting",
+      "why": "available",
+      "ask": 6442450944,
+      "counted": 214748364800,
+      "total": 429496729600,
+      "available": 25769803776,
+      "ahead": 0,
+      "waited_ms": 8000,
+      "text": "hgl-ai cap: waiting for memory (available)"
+    },
+    {
+      "cap": "waiting",
+      "why": "line",
+      "ask": 6442450944,
+      "counted": 214748364800,
+      "total": 429496729600,
+      "available": 68719476736,
+      "ahead": 2,
+      "waited_ms": 12000,
+      "text": "hgl-ai cap: waiting in line behind 2 run(s)"
+    }
+  ],
+  "result": {
+    "cap": "result",
+    "status": 0,
+    "command_status": 0,
+    "admitted": true,
+    "waited_ms": 14200,
+    "method": "scope",
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false,
+    "peak_bytes": 8053063680,
+    "held_peak_bytes": 5368709120,
+    "mem_bytes": 17179869184,
+    "started": true
+  }
+}
