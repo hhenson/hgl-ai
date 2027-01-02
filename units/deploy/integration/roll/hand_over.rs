@@ -922,9 +922,9 @@ async fn a_takeover_counts_only_within_its_limit() {
     let (p, local) = verifying(&f).await;
     apply(&f, &p, &local, &[stands_by("new")]).await;
     let p = later(&f, 10_790).await;
-    let start = tokio::time::Instant::now();
-    apply(&f, &p, &local, &[says("old", true)]).await;
-    assert!(start.elapsed() <= std::time::Duration::from_secs(11));
+    // One each 2 s in the 10 s that are left, and not for `health_restored_seconds`.
+    let asked = apply(&f, &p, &local, &[says("old", true)]).await;
+    assert!((1..=6).contains(&asked), "{asked}");
     running.stop().await.unwrap();
 }
 
