@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "stall-hub-store-memory-high-no-stream-known",
+    "kind": "evt.watcher.stall",
+    "v": 9,
+    "time": "20270101T163900Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "hub_store",
+    "store": "memory",
+    "level": "high",
+    "used_bytes": 3221225472,
+    "limit_bytes": 4294967296,
+    "since": "20270101T163900Z",
+    "growth_bytes_per_hour": 0,
+    "largest": [],
+    "limit": {
+      "name": "hub_store_percent"
+    }
+  }
+}

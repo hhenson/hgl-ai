@@ -79,10 +79,14 @@ pub(super) async fn as_first_asked(
     }
 }
 
-/// Give `r` the time at which the hub took `m`, its request or landing. A copy that the kit
-/// passed on has the time of the copy, until the kit keeps the original's (hgl-ai#8584).
+/// Give `r` the time at which the hub took `m`, its request or landing: of a copy that the
+/// kit passed here, the original's where the kit kept it, else the copy's.
 pub(super) fn date(h: &dyn Hub, m: &Message, r: &mut Value) {
-    rank::ask_at(r, m.accepted_at().unwrap_or_else(|| h.clock().now()));
+    let at = m
+        .original_accepted_at()
+        .or_else(|| m.accepted_at())
+        .unwrap_or_else(|| h.clock().now());
+    rank::ask_at(r, at);
 }
 
 /// The replacement of the work of `old` that the `fresh` `m` itself has made.

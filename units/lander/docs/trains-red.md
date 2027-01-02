@@ -19,8 +19,7 @@ the same `main`, passed. For the first member that is its own build.
   too. A line that is only missing can be back at the next look, so that waits for the
   probe. The probe is kept where it is also the next step of the rest: all members up to the
   red tip are still there and the search goes on, or the probe's own stack is all that is
-  left and its build counts for the whole gate. A member that joins changes no search, and a
-  gate that is no search is still waited for.
+  left and its build counts for the whole gate. A member that joins changes no search.
 - **Nothing lands from a probe alone.** What is left needs the proof of each unit and platform
   of its whole gate, at its own tip. A kept probe of that same tip is the proof for the unit
   and platform that it built, and the others are asked for. The same tree at another commit

@@ -33,7 +33,15 @@ The role pairs each successful `tree make` with `tree free` for the same user.
 The turn request's `life`, which a task has once its issue was opened again,
 goes to `tree make` as it came, for a reviewer and a control seat too.
 An account-local task lock covers both commands so a concurrent retry
-cannot release the active turn's claim. Beside it is a second lock that
+cannot release the active turn's claim.
+A turn that only reads has locks of its own in place of the task's (#8157), also where tree gives it the task's tree:
+`HOST=REPO=ISSUE=read-ROLE` for a reviewer, `HOST=REPO=ISSUE=read-topic-NAME` for a control seat's topic.
+So it and the author's turn run at once on one host, and two turns of one seat do not.
+Before `tree make` it puts its turn's ID alone into its claim lock, for the bridge (units/bridge/README.md, `claims.rs`).
+It ends what is left of its own run before it checks that the checkout is as it was, and keeps the tree if it cannot.
+A writer that needs the tree which a reader has waits by tree's claim.
+A reviewer's close takes the task's locks and its own.
+Beside the claim lock is a second lock that
 only the capped run holds, by inheritance. It outlives a killed role, so
 the next turn ends what is left of that run before it asks for the tree.
 A turn commits only once its own run is gone. Where a process survives,
@@ -381,7 +389,7 @@ the settled `.gitignore` bares any of that, and a checkpoint leaves it out.
 
 ## Builds that an author asks for
 
-`hgl-ai roles run-build [--unit U] [--platform P] [--steps A,B] [--tests A,B [--times N]]` in an implementor's turn asks for a build of its change before the work is done (#7356).
+`hgl-ai roles run-build [--unit U] [--platform P] [--steps A,B] [--tests A,B [--times N] [--at COMMIT]]` in an implementor's turn asks for a build of its change before the work is done (#7356).
 The turn ends with it, as with a Ready, and has one of the two.
 After the push the role sends one `req.builder.run` with purpose `iterate` for the pushed head.
 It is no Ready: no Ready follows from its result, and `note.build` or `note.test` starts the next turn of the model.
@@ -400,6 +408,18 @@ It is no Ready: no Ready follows from its result, and `note.build` or `note.test
 - A task has one such build at a time. While the seat waits for one, no other is asked for, also not at a new head. To end the older one for the newer is the builder's (#7372).
 - The same ask at the same head is refused once it passed or failed. After a build or tests that did not run it goes again. Where the seat waits for nothing and no answer came, the builder refused the ask or the wait was ended, so it goes again.
 - Where the rules give no builder a place for the repository (`builder.test_slots.HOST.REPO`), the command is refused, since the build would stay in the queue. The prompt says so. Rules that could not be read refuse nothing.
+
+### Tests at an earlier commit
+
+`--at COMMIT --tests A,B` builds and tests an earlier commit of the task's branch in place of its head, such as one that has the tests and not yet the repair (#8521).
+
+- COMMIT is an ID of 7 to 40 characters. It is an ancestor of the branch's head, and is or descends from the commit where the branch left main. Of main's own commits only that one is taken, also where the branch has merged later ones. Anything else is refused with the reason. The command looks at the head as it is then, and the round end again at the pushed one.
+- The unit, the platform and the steps are those of COMMIT. A step whose `on` lacks `main` is refused here too.
+- The request is the same `iterate` build, with COMMIT as its `head`. It names the task's tree `HOST=REPO=ISSUE=test` (#8524), since the task's own stands at the branch's head, so it runs on the author's host, and waits there while its places are taken. Where `builder.test_slots` gives that host no place for the repository, or for another platform, it names no tree, and the builders choose the host. That one takes the task's own tree, which works where no writer's tree stands. Without a place here and without a platform the request names this host's, as the builders would prefer the author's host else.
+- Where COMMIT is the pushed head, as nothing was committed in the turn, it is the usual build, and its result goes into no Ready.
+- The answer to the command names COMMIT. Once the head is pushed, where COMMIT precedes it, the journal (`at` in `build`) and the prompt say that the result is of that commit and not of the head. No Ready follows from it.
+- Each later Ready says the result in its text: the commit, the named tests, the steps and the start of the failure. Where the commit did not build, or nothing ran, it says that the tests did not run, and why. The journal keeps the last four in `shown`, one for each ask.
+- The same ask goes out once more where the commit was the head when it was tested, as only a result of `--at` goes into a Ready.
 
 The prompt shows each failed test of a `note.build` with its step, its message and the file and bytes where that stands, and then the excerpts of the failed steps.
 
@@ -1158,6 +1178,25 @@ rules and the note. The turn has the relay's row of the controller but for
 `req.coordinator.again`, which is refused: there is no escalation. `note send` is refused
 too. The run's last words are the finding, the `summary` of the turn's record. A run that
 ends well without one fails the turn.
+
+## A seat's place
+
+A controller's turn without a topic takes one `note.place.v1` from the coordinator
+(#8585, `src/place.rs`): another standing seat moved to another account, waits for room, or
+has room again. `to` names the controller's seat, and the note's ID is `note-` and that of
+its `event`. Anything else is refused, as is a text over the contract's 1024 characters.
+
+It runs as the turn for a failure of main does, with the same commands. The prompt has
+`skills/place.md`: most such notes need no act, and the turn then ends with one line. A run
+without last words does not fail the turn.
+
+## A note of an unknown kind
+
+A request with a note of a kind that is not in `consumes` of `unit.toml` starts no model and
+takes no tree (#8585, `src/unknown.rs`). The result is `blocked`, and its `why` names the
+kind. The turn has ended, so the bridge settles the note and does not give it again. The
+deputy's is `clean` with the same `why`: after a first turn that is `blocked` and published
+nothing, the bridge would run its note once more.
 
 ## The owner's words to a control seat
 

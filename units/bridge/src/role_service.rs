@@ -70,12 +70,15 @@ impl TurnOut {
         }
     }
 
-    /// The end of a turn that gave no result. Of the errors only that of a command that
-    /// did not start is stated: another can quote what the command said.
+    /// The end of a turn that gave no result. Of the errors only these are stated: that of a
+    /// command that did not start, and what roles itself gave as the error of one that failed.
+    /// Another can quote what the command said.
     pub fn crashed(error: &anyhow::Error) -> Self {
         let mut out = Self::failed("crashed");
         if let Some(why) = error.downcast_ref::<NotStarted>() {
             out.diagnostics.insert("error".into(), why.stated());
+        } else if let Some(Failed { why: Some(why) }) = error.downcast_ref() {
+            out.diagnostics.insert("error".into(), json!(why));
         }
         out
     }
@@ -166,6 +169,56 @@ impl std::fmt::Display for NotStarted {
 }
 
 impl std::error::Error for NotStarted {}
+
+/// The command of a turn exited with a failure.
+#[derive(Debug)]
+struct Failed {
+    /// The complete rendered reason, fit for the log and for the end of the turn. None where
+    /// the command gave no `error`.
+    why: Option<String>,
+}
+
+impl Failed {
+    const TEXT: &str = "roles turn failed";
+    const MAX_CHARS: usize = 512;
+
+    /// `said` is the last line of the command, where it printed one.
+    fn new(said: Option<&Value>) -> Self {
+        let why = said
+            .and_then(|said| said["error"].as_str())
+            .map(str::trim)
+            .filter(|why| !why.is_empty())
+            .map(|why| {
+                let escaped = kit::redact::escape(&kit::redact::redact(why));
+                cut_chars(format!("{}: {escaped}", Self::TEXT), Self::MAX_CHARS)
+            });
+        Self { why }
+    }
+}
+
+/// At most `max_chars` characters of a rendered line, with `…` where cut.
+fn cut_chars(mut s: String, max_chars: usize) -> String {
+    if max_chars == 0 {
+        s.clear();
+        return s;
+    }
+    let mut indices = s.char_indices();
+    if let Some((end, _)) = indices.nth(max_chars - 1)
+        && indices.next().is_some()
+    {
+        s.truncate(end);
+        s.push('…');
+    }
+    s
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.why.as_deref().unwrap_or(Self::TEXT))
+    }
+}
+
+impl std::error::Error for Failed {}
 
 /// Why a turn that waited for its command to start runs none.
 #[derive(Debug, PartialEq)]
@@ -425,16 +478,10 @@ pub(super) async fn finish_result(job: &Job, handler: &Handler, result: Value) -
             if closing.is_some() {
                 failed.result["unsent"] = json!(true);
             }
-            if let Some(unknown) = error.downcast_ref::<requests::Unknown>() {
-                failed
-                    .diagnostics
-                    .insert("error".into(), json!(unknown.to_string()));
-            }
-            if let Some(unfit) = error.downcast_ref::<ways::Unfit>() {
-                failed
-                    .diagnostics
-                    .insert("error".into(), json!(unfit.to_string()));
-            }
+            let detail = note_send::unsent_detail(&message["kind"], &error);
+            tracing::warn!("{}: {detail}", job.id);
+            let why = note_send::unsent(&error);
+            failed.diagnostics.insert("error".into(), json!(why));
             out = failed;
             break;
         }
@@ -635,7 +682,9 @@ async fn run_command(
         }
     }
     drop(input);
-    ensure!(child.wait().await?.success(), "roles turn failed");
+    if !child.wait().await?.success() {
+        return Err(Failed::new(result.as_ref().map(|(said, _)| said)).into());
+    }
     let (result, last_message) = result.context("no result")?;
     check_result(job, handler, &result)?;
     Ok((result, last_message))
@@ -649,10 +698,12 @@ fn check_result(job: &Job, handler: &Handler, result: &Value) -> Result<()> {
     )
 }
 
-/// The result of a played command, whose other lines go where the endpoint takes them.
-async fn take_played(said: Vec<Value>, job: &Job, handler: &Handler) -> Result<Value> {
+/// The result of a played command, whose other lines go where the endpoint takes them. As
+/// with a real one, nothing may follow the result.
+pub(super) async fn take_played(said: Vec<Value>, job: &Job, handler: &Handler) -> Result<Value> {
     let mut result = None;
     for line in said {
+        ensure!(result.is_none(), "output after result");
         if line.get("prepared").is_some() {
             let reply = handler.prepared(&line).await;
             ensure!(reply.get("accepted").is_some(), "not prepared: {reply}");
@@ -856,6 +907,64 @@ mod tests {
         assert!(text.contains("request file"), "{text}");
         assert!(text.contains("permission denied"), "{text}");
         assert!(!text.contains(&secret), "{text}");
+    }
+
+    /// hgl-ai#8587: the reason that roles gives is in the end of the turn, in the words of the
+    /// log. Without one the end states none, and no reader counts it as the same one again.
+    #[test]
+    fn a_failed_command_states_the_error_that_it_printed() {
+        let bus = Bus::test_bus();
+        let now = bus.hub.clock().now();
+        let turn = json!({"started_at":"20261231T183000Z",
+            "start":{"phase":"started","id":"20261231T183000Z-host-a-review-1","host":"host-a",
+                "seat":{"kind":"worker","role":"review","repo":"demo","issue":12},
+                "task":{"repo":"demo","issue":12},"binding":1,"family":null,"can_write":false,
+                "started_at":"20261231T183000Z","notes":[{"id":"note-1","seq":1}]}});
+        let end = |said: Option<Value>| {
+            let error = anyhow::Error::from(Failed::new(said.as_ref()));
+            let end = TurnOut::crashed(&error).end_event(&turn, now).unwrap();
+            bus.check("evt.bridge.turn.v3", &end).unwrap();
+            assert_eq!(end["ending"], json!({"kind":"crashed"}));
+            (error.to_string(), end.get("error").cloned())
+        };
+        let (logged, stated) = end(Some(json!({"error":"no room\nfor the tree"})));
+        assert_eq!(logged, r"roles turn failed: no room\nfor the tree");
+        assert_eq!(stated, Some(json!(logged)));
+
+        // Multibyte text is bounded by characters, not UTF-8 bytes, to match the event schema.
+        let prefix = Failed::TEXT.chars().count() + ": ".chars().count();
+        for count in [300, Failed::MAX_CHARS - prefix] {
+            let accents = "é".repeat(count);
+            let (logged, stated) = end(Some(json!({"error":accents})));
+            assert_eq!(logged, format!("{}: {accents}", Failed::TEXT));
+            assert_eq!(stated, Some(json!(logged)));
+        }
+        let over = "é".repeat(Failed::MAX_CHARS - prefix + 1);
+        let (logged, stated) = end(Some(json!({"error":over})));
+        assert_eq!(logged.chars().count(), Failed::MAX_CHARS, "{logged}");
+        assert!(logged.ends_with('…'), "{logged}");
+        assert_eq!(stated, Some(json!(logged)));
+
+        // A secret is masked before the text is cut, also where the cut is within it.
+        let secret = format!("ghp_{}", "a1".repeat(18));
+        for before in [0, 470, 490] {
+            let text = format!("{} token={secret} {}", "x".repeat(before), "é".repeat(600));
+            let (logged, stated) = end(Some(json!({"error":text})));
+            assert!(!logged.contains("ghp_"), "{logged}");
+            assert!(!logged.contains("token="), "{logged}");
+            assert_eq!(logged.chars().count(), Failed::MAX_CHARS, "{logged}");
+            assert!(logged.ends_with('…'), "{logged}");
+            assert_eq!(stated, Some(json!(logged)));
+        }
+
+        for said in [
+            None,
+            Some(json!({"outcome":"clean"})),
+            Some(json!({"error":7})),
+            Some(json!({"error":" \n"})),
+        ] {
+            assert_eq!(end(said), ("roles turn failed".into(), None));
+        }
     }
 
     fn not_started(code: i32) -> NotStarted {

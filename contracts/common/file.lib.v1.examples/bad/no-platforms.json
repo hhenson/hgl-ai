@@ -1,0 +1,8 @@
+{
+  "name": "recipe",
+  "job": "Reads recipe.toml and tests.toml.",
+  "users": [
+    "builder",
+    "tester"
+  ]
+}

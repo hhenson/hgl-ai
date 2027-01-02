@@ -7,18 +7,6 @@ pub(in crate::service::train) struct RecipePlan {
     pub test_rev: u64,
 }
 
-fn applies(step: &Value, os: &str, cpu: &str) -> bool {
-    let run = &step["run"];
-    (run.is_string() || run[os].is_string() || run["default"].is_string())
-        && [("platforms", os), ("arch", cpu)]
-            .iter()
-            .all(|(key, here)| {
-                step[*key]
-                    .as_array()
-                    .is_none_or(|a| a.iter().any(|s| s == *here))
-            })
-}
-
 impl RecipePlan {
     pub(super) fn read(
         build: &str,
@@ -28,20 +16,14 @@ impl RecipePlan {
         night: bool,
         checks: bool,
     ) -> Result<Self> {
-        let (os, arch) = platform.split_once('-').context("invalid gate platform")?;
-        let cpu = if arch == "arm64" { "aarch64" } else { arch };
+        let (os, cpu) = plan::host(platform)?;
         let trigger = if night { "nightly" } else { "pull-request" };
         let test_rev = plan::recipe_rev(tests.as_bytes());
         let mut quick = Vec::new();
         let mut builds = Vec::new();
         let mut rows = Vec::new();
         if checks {
-            for name in [
-                "checks-change",
-                "checks-contracts",
-                "checks-units",
-                "checks-literals",
-            ] {
+            for name in plan::BUILT_IN_CHECKS {
                 quick.push(name.to_owned());
                 builds.push(json!({"name":name}));
             }
@@ -53,7 +35,7 @@ impl RecipePlan {
                 .as_array()
                 .context("no gate steps")?
                 .iter()
-                .filter(|s| applies(s, os, cpu))
+                .filter(|s| plan::command(s, os, cpu).is_some())
             {
                 let name = step["name"].as_str().context("missing gate step name")?;
                 let mut row = json!({"name":name});
@@ -107,19 +89,13 @@ impl RecipePlan {
         let tip = gate.tip();
         let base = &gate.members[0].staged.main;
         let whole = unit == plan::REPOSITORY;
-        let reviewed = plan::is_area(unit)
-            || (plan::is_unit(unit)
-                && !ws
-                    .unit_manifests(base, "units/ in compile base", &[])
-                    .await?
-                    .contains_key(unit));
-        let dir = if whole {
-            String::new()
-        } else if reviewed {
-            format!("units/builder/plans/{repo}/{unit}/")
-        } else {
-            format!("units/{unit}/")
-        };
+        let own = plan::is_unit(unit)
+            && ws
+                .unit_manifests(base, "units/ in compile base", &[])
+                .await?
+                .contains_key(unit);
+        let reviewed = !whole && !own;
+        let dir = plan::recipe_dir(repo, unit, own);
         let files = [
             format!("{base}:{dir}recipe.toml"),
             if reviewed {

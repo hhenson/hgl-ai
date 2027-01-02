@@ -218,3 +218,40 @@ async fn new_rules_are_checked_at_once_and_a_bad_setting_shows_no_text_of_the_fi
 }
 
 crate::integration_items!("src_repositories_tests.rs");
+
+/// Where a test plays the commands, the bridge asks that for Git and starts none.
+#[tokio::test(start_paused = true)]
+async fn a_played_bridge_asks_its_player_for_git() {
+    for there in [false, true] {
+        let t = T::new(&at("tree", TREE_AT));
+        t.named.set(&rules());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let played: PlayedCommand = Arc::new(move |program, words| {
+            log.lock()
+                .unwrap()
+                .push((program.to_owned(), words.clone()));
+            if there {
+                Ok(vec![json!("a head")])
+            } else {
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+        });
+        let file = Some(t.dir.path().join("host.toml"));
+        let clock = Arc::new(t.clock.clone());
+        let checked = Repositories::start(clock, "host-a", file, &t.named, &t.tuning, Some(played));
+        if there {
+            row(&checked, "ok", "reads main of all 2").await;
+        } else {
+            row(&checked, "warn", "cannot read main of").await;
+        }
+        let wanted = ["private", "wrapper"].map(|repo| {
+            let url = TREE_AT.replace("{repo}", repo);
+            (
+                "git".to_owned(),
+                json!(["ls-remote", "--", url, "refs/heads/main"]),
+            )
+        });
+        assert_eq!(*asked.lock().unwrap(), wanted);
+    }
+}

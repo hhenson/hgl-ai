@@ -49,16 +49,13 @@ pub(crate) fn is_main(rank: &Rank) -> bool {
     rank.class == MAIN
 }
 
-/// Lower goes first: after the gates of the repository the earliest ask. Equal places keep
-/// the order of arrival.
+/// Lower goes first: a build of main goes after all others, and never by its age.
+/// Equal places keep the order of arrival.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Place {
     /// A build of main goes after all others, and never by its age.
     pub main: bool,
     key: Key,
-    /// The earliest ask first, and one without a time last. The kit's key gets this with
-    /// hgl-ai#8554, and then it goes here. With gates first alone arrival counts.
-    asked: Option<(bool, Option<Time>)>,
 }
 
 /// `queue_order` and `queue_wait_minutes` of the live rules, for this host.
@@ -136,7 +133,6 @@ impl Order {
         Place {
             main,
             key: key(&rank, &self.0, now, gate.then_some(running)),
-            asked: (!self.gates_only()).then_some((rank.asked.is_none(), rank.asked)),
         }
     }
 }

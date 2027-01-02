@@ -12,7 +12,7 @@ about a host is typed on another host.
 | The offer of a host: its facts and its line | `offer.v1`, as `doc.builder.offer.<host>`, `doc.tester.offer.<host>` and `doc.bridge.offer.<host>` | The unit on that host, and no other |
 | The units on a host | `doc.deploy.host.<host>` | **deploy**'s agent |
 | Places, closures and order | The section `hosts` of `doc.rules` | The owner, with `rules set` |
-| Who is next | `kit/src/fleet/rank.rs` | Used by the lines of **builder** and **tester** |
+| Who is next | `kit/src/rank.rs` | Used by the lines of **builder** and **tester** |
 | Which host | `kit/src/fleet/place.rs` | Used by the unit that [chooses](#which-host) |
 
 ## The offer
@@ -83,8 +83,7 @@ Every line has one order, and the least rank starts first:
    `artifact`. Any other purpose comes last.
 3. **Priority.** A task with the label `priority` goes before one without.
 4. **Gates of the repository.** Among gates, the repository with fewer of them running on
-   the host. `GateOrder` in `kit/src/gate_order.rs` (hgl-ai#6952) has this rule, and
-   `rank` uses it.
+   the host. `key` in `kit/src/rank.rs` has this rule and the three before it.
 5. **Time asked**, the earliest first.
 
 - Only work that can start is ranked. What waits for a checkout or for memory holds up
@@ -94,10 +93,12 @@ Every line has one order, and the least rank starts first:
 - A line says for each ask its position, how many of each class are ahead, the rule that
   put it there, and when its age will put it first.
 
-**A replaced artifact build.** When a later landing queues a build of the same
-repository, unit, platform and processor, an older one that waits ends at once as not run
-and names the newer. One that runs ends too, unless a roll, a test run or a release asked
-for it.
+**A replaced artifact build.** This holds only between builds that a landing alone asked
+for. When a later landing queues one of the same repository, unit, platform and processor,
+an older one that waits ends at once as not run and names the newer. One that runs ends
+too, unless another build waits for the same work or a release that has still to choose its
+packages may need it. An artifact build that somebody asked for, such as a retry or one for
+a roll, is never replaced so, waiting or running.
 
 ## Which host
 
@@ -158,9 +159,8 @@ Each slice that builds a part removes its row here.
 | --- | --- |
 | Offers | Signs of life, and peers named in each host file ([builder](../../units/builder/docs/placement.md), [tester](../../units/tester/README.md#a-tester-on-each-host)) |
 | Places | `builder.slots.HOST` and `tester.slots.HOST`. `builder.test_slots.HOST.REPO` is a count within the first. `tester.short_slots.HOST` gives extra places beside the second. No count of turns for a host |
-| Order of builds | The order above. By default `artifact` goes before `iterate` and the age is 60 minutes. The settings below can change both for a host |
+| Order of builds | The order above, except a build of a fixed `main` stays last behind foreground builds and never ages (even past `queue_wait_minutes`). By default `artifact` goes before `iterate` and the age is 60 minutes. The settings below can change both for a host |
 | Order of test runs | Gates first, then the repository with fewer gates running, then arrival. A test run of a fixed `main` comes last. No age, class or priority |
-| Replaced artifact build | It ends when it reaches the front. One that runs goes on |
 | Which host | Builds: [placement](../../units/builder/docs/placement.md). A Ready, and an implementor's `iterate` build, where `ready_placement` is on: **coordinator**, asked by the builder. Not so one that names a host or a tree, one for Windows alone, or an `iterate` build that goes to [a warm host](../../units/builder/docs/placement.md#an-authors-own-build) without that question. A test run that is tied to no host: a live tester, then a free place, then the lowest load, then the fewest places in use. The run of a placed Ready stays on the host of its build |
 
 Until the section `hosts` is read, the section `builder` of the rules sets the order of
@@ -174,7 +174,7 @@ builds and its age, by host:
 ```
 
 - Use `rules set builder` with the full section, keeping its other settings.
-- Name each class once. `[]` gives gates first and then arrival, with no priority or age.
+- Name each class once. `[]` gives gates first (preferring fewer running gates in that repository before arrival), then arrival for other foreground builds, with no priority or age; fixed `main` builds stay last.
 - Minutes are a nonnegative integer.
 - An invalid setting leaves the last good ones in force.
 - The builder reads `priority` from `doc.state.task.<repo>.<issue>` when a build joins the

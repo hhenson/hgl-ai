@@ -46,6 +46,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Mutex, MutexGuard, Notify, mpsc, watch};
 
+mod check_rules;
 mod gates;
 mod intake;
 mod judge;
@@ -210,6 +211,10 @@ struct Lane {
     stack: Stack,
     /// Per-look train state. Rebuild from the journal on every look.
     train: Option<train::Train>,
+    /// The members of the gate that is saved: a label that only delays a start is late.
+    started: BTreeSet<String>,
+    /// The tip of a finished gate that stays while the forge reads labels again, and until when.
+    rereads: Option<(String, Time)>,
     batch: Batch,
     flow_destination: bool,
     merges: BTreeMap<String, train::Merges>,
@@ -262,6 +267,8 @@ impl Lane {
             changes: BTreeMap::new(),
             stack: Stack::default(),
             train: None,
+            started: BTreeSet::new(),
+            rereads: None,
             batch: Batch::Unavailable,
             flow_destination: false,
             merges: BTreeMap::new(),
@@ -367,6 +374,8 @@ struct Judged {
     gating: bool,
     /// The builder or the tester has work of it now.
     running: bool,
+    /// A platform has passed on top of asks ahead. That alone lets nothing land.
+    begun: bool,
     /// At least one platform failed, even if other platforms still need a result.
     gate_failed: bool,
     /// Its gate stands on asks ahead, or waits for one of them. A gate that cannot be
@@ -786,7 +795,7 @@ impl Lander {
             let prefix = record.stack_prefix();
             if !prefix.is_empty() {
                 let wait = seconds(self.settings.current().figures.ask_seconds);
-                let h = self.hub.as_ref();
+                let h = &self.hub;
                 let tip = &record.staged.merge;
                 let sent = journal.sent();
                 let stop = self.cancellations.covered(h, &prefix, tip, sent, wait);
@@ -847,6 +856,7 @@ impl Lander {
             .consume(&["evt.>"])
             .ways(&["merge", "drop", SET_ASIDE, SKIP_MERGE, QUEUE_RENEW])
             .override_versions(&[1, 2, 3])
+            .read_only(&["check-rules"])
             .start(Front(self.clone()))
             .await
     }
@@ -1348,10 +1358,11 @@ impl Unit for Front {
     }
 
     async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
-        if msg.env.kind != "req.lander.land" || msg.env.v != 1 {
-            return Reply::refused("not a request of the lander");
+        match (msg.env.kind.as_str(), msg.env.v) {
+            ("req.lander.land", 1) => self.0.answer_ask(msg).await,
+            ("req.lander.check-rules", 1) => self.0.check_rules(msg).await,
+            _ => Reply::refused("not a request of the lander"),
         }
-        self.0.answer_ask(msg).await
     }
 
     async fn way_or_later(&self, _: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {

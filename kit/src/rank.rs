@@ -13,7 +13,8 @@ pub struct Rank {
     #[serde(default)]
     pub priority: bool,
     /// When it was asked, in JSON as RFC 3339 with its fraction of a second, which `key`
-    /// compares too. Without it an entry never goes first by age.
+    /// compares too. Without it an entry never goes first by age, and goes last among its
+    /// equals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<Time>,
 }
@@ -40,6 +41,9 @@ enum Turn {
         class: usize,
         no_priority: bool,
         running: usize,
+        /// `None` sorts before a time, so this puts an entry without one last.
+        no_time: bool,
+        asked: Option<Time>,
     },
 }
 
@@ -53,6 +57,8 @@ pub fn key(rank: &Rank, setting: &Setting, now: Time, gate: Option<usize>) -> Ke
             class: usize::from(gate.is_none()),
             no_priority: false,
             running,
+            no_time: false,
+            asked: None,
         });
     }
     let wait = chrono::Duration::minutes(setting.wait_minutes.into());
@@ -69,6 +75,8 @@ pub fn key(rank: &Rank, setting: &Setting, now: Time, gate: Option<usize>) -> Ke
             .unwrap_or(setting.order.len()),
         no_priority: !rank.priority,
         running,
+        no_time: rank.asked.is_none(),
+        asked: rank.asked,
     })
 }
 
@@ -176,18 +184,50 @@ mod tests {
     }
 
     #[test]
-    fn fewer_running_gates_go_before_arrival_and_ties_keep_it() {
-        // Short of the limit the time asked orders nothing.
+    fn fewer_running_gates_go_before_the_time_asked_and_the_earliest_first() {
         let line = vec![
             ("busy", rank("gate", false, 50), Some(2)),
-            ("light, first", rank("gate", false, 10), Some(1)),
-            ("light, second", rank("gate", false, 40), Some(1)),
+            ("light, later", rank("gate", false, 10), Some(1)),
+            ("light, earlier", rank("gate", false, 40), Some(1)),
             ("idle", rank("gate", false, 0), Some(0)),
         ];
         assert_eq!(
             sorted(&setting(&["gate"]), line),
-            ["idle", "light, first", "light, second", "busy"]
+            ["idle", "light, earlier", "light, later", "busy"]
         );
+    }
+
+    #[test]
+    fn an_entry_without_a_time_goes_last_among_its_equals() {
+        let timeless = |priority| Rank {
+            asked: None,
+            ..rank("ready", priority, 0)
+        };
+        let line = vec![
+            ("no time, first", timeless(false), None),
+            ("no time, second", timeless(false), None),
+            ("no time, priority", timeless(true), None),
+            ("just asked", rank("ready", false, 0), None),
+        ];
+        assert_eq!(
+            sorted(&setting(&["ready"]), line),
+            [
+                "no time, priority",
+                "just asked",
+                "no time, first",
+                "no time, second"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_same_time_asked_keeps_arrival_order() {
+        let line = vec![
+            ("b", rank("ready", false, 10), None),
+            ("a", rank("ready", false, 10), None),
+            ("earlier", rank("ready", false, 11), None),
+        ];
+        assert_eq!(sorted(&setting(&["ready"]), line), ["earlier", "b", "a"]);
     }
 
     #[test]

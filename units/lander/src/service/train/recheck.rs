@@ -4,12 +4,47 @@
 //!
 //! The read is short: one question to the forge for all heads, what EVT has past the look,
 //! once for all, and the risk document of each. A member without news whose document has the
-//! revision of the look is as it was judged.
+//! revision of the look is as it was judged, unless the settings list other labels by now
+//! (hgl-ai#8630).
 use super::*;
 use crate::{
-    journal::{ReviewWait, require_unheld},
+    journal::{ReviewWait, require_no_wait, require_unheld},
+    standing::fails,
     tier,
 };
+
+/// The labels that hold a change and those that delay its gate, as the settings list them.
+#[derive(Clone, PartialEq)]
+pub(super) struct Listed {
+    hold: Vec<String>,
+    wait: Vec<String>,
+}
+
+impl Listed {
+    pub(super) fn of(s: &Settings) -> Self {
+        Self {
+            hold: s.hold_labels.clone(),
+            wait: s.wait_labels.clone(),
+        }
+    }
+
+    fn apply(&self, s: &Settings) -> Settings {
+        let mut s = s.clone();
+        s.hold_labels.clone_from(&self.hold);
+        s.wait_labels.clone_from(&self.wait);
+        s
+    }
+
+    fn held(&self, labels: &[String], untested: bool) -> Option<Why> {
+        let held = require_unheld(labels, &self.hold);
+        // The group is not saved, so its gate has not started either.
+        let held = held.and_then(|()| match untested {
+            true => Ok(()),
+            false => require_no_wait(labels, &self.wait),
+        });
+        held.err().map(|why| (7, why))
+    }
+}
 
 /// The group that the look chose. `ready` goes on with the admissions behind it.
 pub(super) struct Group<'g, 'a> {
@@ -21,13 +56,15 @@ pub(super) struct Group<'g, 'a> {
     pub(super) reviews: &'g mut ReviewWait,
     pub(super) order: &'g [Admission],
     pub(super) queued: &'g [&'a LandAsk],
+    /// Those of the look. Each read sets those that it judged by.
+    pub(super) listed: &'g mut Listed,
 }
 
 /// What EVT has past the look, each place read once.
 #[derive(Default)]
 struct Tail {
     through: Option<u64>,
-    events: Vec<Message>,
+    events: Vec<Arc<Message>>,
 }
 
 /// One member as the short read found it.
@@ -109,6 +146,7 @@ impl Lander {
             group.ready.truncate(first);
             group.plans.truncate(first);
             lane.train.as_mut().expect("preview").cut(first);
+            let current = group.listed.apply(s);
             let mut out = Vec::new();
             for (mut member, found) in members.into_iter().zip(found.into_iter().skip(first)) {
                 let ask = member.ask;
@@ -119,7 +157,9 @@ impl Lander {
                 let failure = failures.remove(&ask.request);
                 let stays = !found.left
                     && !self.carries(lane, &mut group, ask, &out).await?
-                    && self.readmit(lane, s, &mut group, member, failure).await?;
+                    && self
+                        .readmit(lane, &current, &mut group, member, failure)
+                        .await?;
                 if !stays {
                     out.push(ask);
                     // A conflict with the prefix says nothing about it on published main.
@@ -152,7 +192,7 @@ impl Lander {
         ensure!(place >= from, "train event history moved back");
         for seq in from + 1..=place {
             self.keep_lease(&lane.repo, r, s).await?;
-            tail.events.push(self.attempt_event(seq).await?);
+            tail.events.push(Arc::new(self.attempt_event(seq).await?));
         }
         tail.through = Some(place);
         Ok(())
@@ -178,11 +218,18 @@ impl Lander {
             found.into_iter().collect()
         };
         self.read_tail(lane, r, s, group, tail).await?;
+        // Without a gate no label keeps one from starting.
+        let untested = gate_free(group.candidates);
+        // One list for all members. The caller compares it once more before it saves the group.
+        let listed = Listed::of(&self.settings.for_repo(&lane.repo));
+        let relisted = listed != *group.listed;
+        group.listed.clone_from(&listed);
         let mut all = Vec::new();
         for i in 0..group.candidates.len() {
             let ask = group.candidates[i].ask;
             let standing = &group.judged(ask)?.standing;
             let (risk_at, heeds) = (standing.risk_at, standing.heeds(7));
+            let waits = standing.waits.clone().filter(|_| !untested && !relisted);
             let looked = &group.candidates[i].view;
             let mut found = Reread {
                 view: looked.with_news(&tail.events),
@@ -199,18 +246,31 @@ impl Lander {
                 why = at_head(ask, head).err().map(|e| (1, e));
                 found.unknown = why.is_some() && head.is_none();
             }
+            // It needs no tests, and now the group has one behind it that does.
+            if why.is_none() {
+                why = waits.map(|why| (7, fails(7, why)));
+            }
             if why.is_none() {
                 // No answer of the hub is no evidence: the look fails then.
                 let doc = risk::document(self.hub.as_ref(), &ask.repo, ask.pr).await?;
                 let same = doc.as_ref().is_some_and(|d| Some(d.revision) == risk_at);
-                if found.view.is_some() || !same {
+                if found.view.is_some() || !same || relisted {
                     let view = found.view.as_ref().unwrap_or(looked);
                     match current_labels(ask, &s.full(&ask.repo), view, doc.as_ref()) {
-                        Ok(labels) => why = self.held(ask, &labels).filter(|_| heeds),
+                        Ok(labels) => {
+                            why = listed.held(&labels, untested).filter(|_| heeds);
+                            if why.is_none() {
+                                let waits = require_no_wait(&labels, &listed.wait)
+                                    .err()
+                                    .filter(|_| heeds)
+                                    .map(|e| e.to_string());
+                                group.judged(ask)?.standing.waits = waits;
+                            }
+                        }
                         // Nothing shows that it is not held, as in the look.
                         Err(e) => {
                             let told = told_labels(&view.events, &ask.repo, ask.pr);
-                            let held = told.and_then(|labels| self.held(ask, &labels));
+                            let held = told.and_then(|labels| listed.held(&labels, untested));
                             why = held.filter(|_| heeds).or(Some((1, e)));
                             found.unknown = true;
                         }
@@ -230,11 +290,6 @@ impl Lander {
             all.push(found);
         }
         Ok(all)
-    }
-
-    fn held(&self, ask: &LandAsk, labels: &[String]) -> Option<Why> {
-        let holds = self.settings.for_repo(&ask.repo).hold_labels;
-        require_unheld(labels, &holds).err().map(|why| (7, why))
     }
 
     /// Under landing rules a change that lacks a proof and has no gate of its own keeps out all
@@ -426,7 +481,11 @@ fn current_labels(
 }
 
 /// The labels in the last event of the forge that gives all of this pull request.
-fn told_labels(events: &[Message], repo: &str, pr: u64) -> Option<Vec<String>> {
+fn told_labels<M: std::borrow::Borrow<Message>>(
+    events: &[M],
+    repo: &str,
+    pr: u64,
+) -> Option<Vec<String>> {
     let of = |m: &&Message| {
         let about = m.env.about.as_ref();
         m.env.sender == "forge"
@@ -434,7 +493,11 @@ fn told_labels(events: &[Message], repo: &str, pr: u64) -> Option<Vec<String>> {
             && m.body["kind"] == "pull-request-labelled"
             && about.is_some_and(|a| a.repo.as_deref() == Some(repo) && a.pr == Some(pr))
     };
-    let last = events.iter().filter(of).max_by_key(|m| m.place.seq)?;
+    let last = events
+        .iter()
+        .map(std::borrow::Borrow::borrow)
+        .filter(of)
+        .max_by_key(|m| m.place.seq)?;
     serde_json::from_value(last.body["names"].clone()).ok()
 }
 

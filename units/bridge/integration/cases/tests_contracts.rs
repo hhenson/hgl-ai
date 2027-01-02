@@ -360,18 +360,18 @@ async fn a_malformed_failure_ending_crashes_only_its_own_turn() {
     let mut h = H::new(json!([])).await;
     let root = h.opts.data_dir.join("roles-examples");
     copy_fixtures(&contracts().join("roles"), &root);
-    let path = root.join("cmd.roles.turn.v2.examples/ok/failed.json");
+    let path = root.join("cmd.roles.turn.v3.examples/ok/failed.json");
     let mut example: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     example["result"]["failure"]["ending"] = json!({"kind":"unexpected"});
     assert!(
         h.p.contracts
-            .check_value("cmd.roles.turn.v2", &example)
+            .check_value("cmd.roles.turn.v3", &example)
             .is_empty()
     );
     std::fs::write(path, example.to_string()).unwrap();
     let roles = CommandPlayer::new(
         &[root],
-        "cmd.roles.turn.v2",
+        "cmd.roles.turn.v3",
         &h.opts.data_dir.join("malformed"),
     )
     .unwrap();
@@ -466,6 +466,39 @@ async fn a_request_wait_fails_when_a_turns_command_does_not_start() {
     let _running = h.start().await;
     h.send("first").await;
     h.next_delivery(&mut requests).await;
+}
+
+/// hgl-ai#8587: a command that fails ends its turn with the error that it printed, in the event
+/// and in the log. One that printed none ends it with no reason.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_command_that_fails_ends_its_turn_with_the_error_that_it_printed() {
+    use std::os::unix::fs::PermissionsExt;
+    let (log, _logging) = workers::Log::start();
+    for (print, error) in [
+        (
+            r#"echo '{"error":"the tree is gone"}'"#,
+            Some("roles turn failed: the tree is gone"),
+        ),
+        ("", None),
+    ] {
+        let mut h = H::new(json!([])).await;
+        let fails = h._dir.path().join("fails");
+        std::fs::write(&fails, format!("#!/usr/bin/env bash\n{print}\nexit 1\n")).unwrap();
+        std::fs::set_permissions(&fails, std::fs::Permissions::from_mode(0o755)).unwrap();
+        h.opts.roles = fails;
+        let running = h.start().await;
+        let place = h.send("first").await;
+        h.ack(&place).await;
+        let end = h.events("evt.bridge.turn").pop().unwrap().body;
+        assert_eq!(end["ending"], json!({"kind":"crashed"}));
+        assert_eq!(end.get("error").and_then(Value::as_str), error);
+        running.stop().await.unwrap();
+        h.check();
+        let said = log.take();
+        let line = format!("gave no result: {}\n", error.unwrap_or("roles turn failed"));
+        assert!(said.contains(&line), "{said}");
+    }
 }
 
 #[cfg(feature = "integration")]

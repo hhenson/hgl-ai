@@ -160,7 +160,7 @@ impl Lander {
             let facts = self.evidence.read().of_pull(repo, about.0).await?;
             self.cancellations
                 .replaced(
-                    self.hub.as_ref(),
+                    &self.hub,
                     repo,
                     about.0,
                     (&source.head, own.train_tip, own.sent),
@@ -895,7 +895,7 @@ impl Lander {
         let scope: Vec<_> = j.scope.iter().map(String::as_str).collect();
         let full = s.full(&ask.repo);
         let holds = || s.hold_labels.clone();
-        let judge = Self::decision_gate(
+        let mut judge = Self::decision_gate(
             s,
             asked,
             view,
@@ -908,6 +908,10 @@ impl Lander {
             &|| false,
             &|| Box::pin(async { Ok(()) }),
         );
+        judge.started = match lane.train {
+            Some(_) => lane.started.contains(&ask.request),
+            None => j.running || j.begun || !j.work.is_empty(),
+        };
         j.standing = judge
             .standing(
                 self.hub.as_ref(),

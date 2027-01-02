@@ -16,14 +16,18 @@ use crate::{
     change::Change,
     hub::{self, Keys, Missing},
     managed::Managed,
+    refusal::{Found, look, parsed, seen},
     rights::{self, Left, Record},
+    sweep,
 };
 
 pub const HUB: &str = "nats";
 const SERVICE: &str = "hgl-v3-nats.service";
 
 pub fn services() -> impl Iterator<Item = &'static str> {
-    std::iter::once(HUB).chain(hub::APPLICATIONS.iter().copied())
+    [HUB, sweep::ROLE]
+        .into_iter()
+        .chain(hub::APPLICATIONS.iter().copied())
 }
 
 pub struct Paths {
@@ -61,35 +65,26 @@ impl Paths {
 pub fn owned_dir(path: &Path, uid: u32) -> Result<()> {
     let m = path
         .symlink_metadata()
-        .context("required directory missing")?;
-    ensure!(
-        m.is_dir() && m.uid() == uid && m.mode() & 0o022 == 0,
-        "unsafe directory"
-    );
-    Ok(())
+        .with_context(|| format!("required directory missing: {}", path.display()))?;
+    let found = Found::new(&m).folder().owner(uid).closed();
+    found.accept("unsafe directory", path)
 }
 
 fn present(path: &Path) -> Result<bool> {
-    match path.symlink_metadata() {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+    Ok(seen(path)?.is_some())
 }
 
 fn regular(path: &Path, uid: u32) -> Result<bool> {
     if !present(path)? {
         return Ok(false);
     }
-    let m = path.symlink_metadata()?;
-    ensure!(
-        m.is_file() && m.uid() == uid && m.mode() & 0o777 == 0o600 && m.nlink() == 1,
-        "unsafe managed file"
-    );
+    let m = look(path)?;
+    let found = Found::new(&m).file().owner(uid).mode(0o600).one_link();
+    found.accept("unsafe managed file", path)?;
     Ok(true)
 }
 
-// systemd --user owns startup. Only the hub is enabled by this installer.
+// systemd --user owns startup. Only the hub and its sweep are enabled by this installer.
 fn service(role: &str, server: &Path, monitor: std::net::SocketAddrV4) -> String {
     if role == HUB {
         unit_text(
@@ -101,9 +96,33 @@ fn service(role: &str, server: &Path, monitor: std::net::SocketAddrV4) -> String
                 server.display()
             ),
         )
+    } else if role == sweep::ROLE {
+        sweep_unit()
     } else {
         application(role)
     }
+}
+
+/// It starts and stops with the hub: a stop waits for the call under way ([`sweep::STOP`]),
+/// whose lock and purges would else stay. The program is staged later than the first apply, and the service
+/// ends by itself once another version has its place, so it is started again after any end.
+fn sweep_unit() -> String {
+    let text = unit_text(
+        sweep::ROLE,
+        format!("After={SERVICE}\nPartOf={SERVICE}\n"),
+        "ExecStart=%h/.local/share/hgl-v3/bin/install install sweep\n".into(),
+    );
+    text.replace(
+        "Restart=on-failure\nRestartSec=10\n",
+        &format!(
+            "Restart=always\nRestartSec=60\nTimeoutStopSec={}\n",
+            sweep::STOP.as_secs()
+        ),
+    )
+    .replace(
+        "WantedBy=default.target\n",
+        &format!("WantedBy=default.target {SERVICE}\n"),
+    )
 }
 
 /// Leave rules and deploy running until the last tick, whichever slot runs.
@@ -184,10 +203,9 @@ pub fn stub(base: &Path, host: &str) -> String {
         base = base.display()
     )
 }
-fn bootstrap_settings(text: &str, bridge: &str) -> Result<bool> {
+fn bootstrap_settings(text: &str, path: &Path, bridge: &str) -> Result<bool> {
     let expected: toml::Table = toml::from_str(bridge)?;
-    let actual: toml::Table =
-        toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid bridge settings"))?;
+    let actual: toml::Table = parsed(text, "invalid bridge settings", path)?;
     Ok(expected["bridge"]
         .as_table()
         .unwrap()
@@ -229,8 +247,7 @@ fn check_worker_layout(paths: &Paths, layout: &Layout, host: &str) -> Result<()>
             unit.to_owned()
         };
         let credential = paths.root.join(format!("credentials/{principal}.cred"));
-        let config: toml::Table =
-            toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid worker settings"))?;
+        let config: toml::Table = parsed(&text, "invalid worker settings", &file)?;
         ensure!(
             config
                 .get("hub")
@@ -257,11 +274,12 @@ impl Retirement {
         let Some(text) = paths.managed.read(&path)? else {
             return Ok(None);
         };
-        let key = Credential::parse(&text).map_err(|_| anyhow::anyhow!("invalid retiring key"))?;
+        let key = hub::credential(&text, "invalid retiring key", &path)?;
         ensure!(
             key.identity == id
                 && text == format!("# issued by {} for {id}\n{}", self.issuer, key.render()),
-            "foreign retiring key"
+            "foreign retiring key {}: it is not as this administrator issued it",
+            path.display()
         );
         Ok(Some(key.public_key()))
     }
@@ -343,12 +361,12 @@ impl Revocation {
         let Some(text) = paths.managed.read(&file)? else {
             return Ok(None);
         };
-        let key =
-            Credential::parse(&text).map_err(|_| anyhow::anyhow!("invalid deploy agent key"))?;
+        let key = hub::credential(&text, "invalid deploy agent key", &file)?;
         let origin = format!("# issued by {issuer} for {}\n", hub::agent_on(host));
         ensure!(
             key.identity == hub::DEPLOY && text == format!("{origin}{}", key.render()),
-            "foreign deploy agent key"
+            "foreign deploy agent key {}: it is not as this administrator issued it",
+            file.display()
         );
         Ok(Some(key))
     }
@@ -357,12 +375,13 @@ impl Revocation {
     /// if there is nothing left to end.
     fn begin(paths: &Paths, issuer: &str, host: &str) -> Result<Option<(Self, bool)>> {
         let issued = Self::issued(paths, issuer, host)?.map(|key| key.public_key());
-        if let Some(text) = paths.managed.read(&Self::record(&paths.root, host))? {
-            let found: Self =
-                toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid revocation record"))?;
+        let record = Self::record(&paths.root, host);
+        if let Some(text) = paths.managed.read(&record)? {
+            let found: Self = parsed(&text, "invalid revocation record", &record)?;
             ensure!(
                 found.host == host && found.issuer == issuer,
-                "foreign revocation record"
+                "foreign revocation record {}: it is for another host or of another administrator",
+                record.display()
             );
             ensure!(
                 issued.is_none_or(|key| key == found.key),
@@ -395,9 +414,10 @@ pub fn agents(managed: &Managed, root: &Path, conf: &str) -> Result<Vec<String>>
         }) else {
             continue;
         };
-        let text = managed.read(&creds.join(&name))?;
-        let key = Credential::parse(&text.context("a deploy agent key disappeared")?)
-            .map_err(|_| anyhow::anyhow!("invalid deploy agent key"))?;
+        let path = creds.join(&name);
+        let text = managed.read(&path)?;
+        let text = text.context("a deploy agent key disappeared")?;
+        let key = hub::credential(&text, "invalid deploy agent key", &path)?;
         if admitted.contains(&(key.identity.as_str(), key.public_key().as_str())) {
             out.push(host.to_owned());
         }
@@ -408,7 +428,7 @@ pub fn agents(managed: &Managed, root: &Path, conf: &str) -> Result<Vec<String>>
 
 type Names = std::collections::BTreeSet<String>;
 
-fn with_buckets(layout: &Layout) -> impl Iterator<Item = &String> {
+pub fn with_buckets(layout: &Layout) -> impl Iterator<Item = &String> {
     let units = layout.units.iter().filter(|u| u.identity.is_some());
     units.map(|u| &u.unit)
 }
@@ -419,15 +439,25 @@ fn bucket_record(admin: &str, names: &Names) -> String {
     lines.join("\n")
 }
 
+/// The configuration of the hub in the file `path`. The cause names a line by its number alone.
+fn nats_conf(text: &str, path: &Path) -> Result<crate::conf::Value> {
+    crate::conf::parse(text)
+        .map_err(|e| anyhow::anyhow!("invalid NATS configuration {}: {e}", path.display()))
+}
+
 fn given(managed: &Managed, root: &Path, admin: &str, conf: &str) -> Result<(Names, bool)> {
-    if let Some(text) = managed.read(&root.join(BUCKETS))? {
+    let record = root.join(BUCKETS);
+    if let Some(text) = managed.read(&record)? {
         let mut lines = text.lines();
-        ensure!(lines.next() == Some(admin), "foreign record of buckets");
+        ensure!(
+            lines.next() == Some(admin),
+            "foreign record of buckets {}: it is not of this administrator",
+            record.display()
+        );
         return Ok((lines.map(str::to_owned).collect(), true));
     }
     // A hub from before the record: its accounts name every bucket.
-    let conf =
-        crate::conf::parse(conf).map_err(|_| anyhow::anyhow!("invalid NATS configuration"))?;
+    let conf = nats_conf(conf, &root.join("nats.conf"))?;
     let accounts = conf.get("accounts").context("missing accounts")?;
     let names = accounts.entries().iter().map(|(name, _)| name.to_string());
     Ok((names.collect(), false))
@@ -454,6 +484,8 @@ struct Plan {
     journal: Option<String>,
     /// The record of rights here, and the one that goes with `conf`.
     rights: Option<(Option<String>, String)>,
+    /// The settings of the sweep here, and those that the profile puts in their place.
+    sweep: Option<(Option<String>, String)>,
 }
 
 /// What an instance is bound to for good, in the order of its record. Another address,
@@ -492,7 +524,7 @@ pub async fn running(p: &Profile) -> Result<(String, async_nats::jetstream::Cont
     let text = Managed::new(&p.home, p.uid)
         .read(&path)?
         .context("this user has no v3 hub")?;
-    let admin = Credential::parse(&text).map_err(|_| anyhow::anyhow!("invalid admin key"))?;
+    let admin = hub::credential(&text, "invalid admin key", &path)?;
     let keys = Keys {
         admin,
         users: vec![],
@@ -510,9 +542,8 @@ pub fn buckets(home: &Path) -> Result<String> {
             .read(&root.join(name))?
             .context("this user has no v3 hub")
     };
-    let admin = Credential::parse(&read("admin.cred")?)
-        .map_err(|_| anyhow::anyhow!("invalid admin key"))?
-        .public_key();
+    let at = root.join("admin.cred");
+    let admin = hub::credential(&read("admin.cred")?, "invalid admin key", &at)?.public_key();
     let (held, _) = given(&managed, &root, &admin, &read("nats.conf")?)?;
     let layout = hub::contracts()?;
     // The accounts of a hub from before the record name more than buckets.
@@ -566,8 +597,7 @@ fn profile_with(
         "another user's hub"
     );
     let text = read("nats.conf")?;
-    let conf =
-        crate::conf::parse(&text).map_err(|_| anyhow::anyhow!("invalid NATS configuration"))?;
+    let conf = nats_conf(&text, &root.join("nats.conf"))?;
     let mib = |key: &str| -> Result<u32> {
         let bytes: u64 = conf
             .get("jetstream")
@@ -611,23 +641,30 @@ fn profile_with(
         remove_hosts: vec![],
         deploy_agents: agents(&managed, &root, &text)?,
         remove_deploy_agents: vec![],
+        sweep: Some(sweep::Settings::of(
+            managed.read(&root.join(sweep::FILE))?.as_deref(),
+        )?),
     };
     Ok((hub::checked_name(&text)?, profile))
 }
 
 impl Plan {
     fn build(p: &Profile, paths: &Paths, server: &Path, layout: &Layout) -> Result<Self> {
-        Self::build_for(p, paths, server, layout, false)
+        Self::build_for(p, paths, server, layout, Mode::Apply)
     }
 
-    /// With `takes`, a right that goes is a reload too ([`hub::next`]).
+    /// With [`Mode::Rights`], a right that goes is a reload too ([`hub::next`]).
     fn build_for(
         p: &Profile,
         paths: &Paths,
         server: &Path,
         layout: &Layout,
-        takes: bool,
+        mode: Mode,
     ) -> Result<Self> {
+        let takes = mode == Mode::Rights;
+        // Only apply gives a hub the sweep. Its lack keeps no right back, nor the end of a
+        // removal that an installer from before it began.
+        let without_sweep = matches!(mode, Mode::Rights | Mode::RecoverRemoval);
         let root = &paths.root;
         let managed = &paths.managed;
         for dest in [
@@ -654,19 +691,19 @@ impl Plan {
         let mut files = Vec::new();
         let existing = managed.read(&marker)?;
         let admin = if let Some(text) = &existing {
-            ensure!(
-                root.symlink_metadata()?.mode() & 0o777 == 0o700,
-                "nonprivate hub root"
-            );
+            let m = look(root)?;
+            let found = Found::new(&m).mode(0o700);
+            found.accept("nonprivate hub root", root)?;
             ensure!(
                 text.starts_with(&binding),
                 "profile does not own this instance{}",
                 others(text, &binding)
             );
-            let key = Credential::parse(text).map_err(|_| anyhow::anyhow!("invalid admin key"))?;
+            let key = hub::credential(text, "invalid admin key", &marker)?;
             ensure!(
                 key.identity == "admin" && *text == format!("{binding}{}", key.render()),
-                "invalid admin credential"
+                "invalid admin credential {}: it is not as this installer wrote it",
+                marker.display()
             );
             key
         } else {
@@ -750,10 +787,11 @@ impl Plan {
         for dir in [&creds, &store] {
             if present(dir)? {
                 managed.destination(dir)?;
-                ensure!(
-                    dir.symlink_metadata()?.mode() & 0o077 == 0,
-                    "private directory required"
-                );
+                let m = look(dir)?;
+                let mode = m.mode() & 0o7777;
+                let open = format!("its mode {mode:04o} gives others access");
+                let found = Found::new(&m).also(mode & 0o077 == 0, open);
+                found.accept("private directory required:", dir)?;
             } else {
                 ensure!(old.is_none(), "missing credential directory or store");
             }
@@ -800,11 +838,11 @@ impl Plan {
                     .any(|l| l.ends_with(&format!("  # bridge.{h}")))
             });
             let intent = if let Some(found) = managed.read(&path)? {
-                let intent: Retirement = toml::from_str(&found)
-                    .map_err(|_| anyhow::anyhow!("invalid removal record"))?;
+                let intent: Retirement = parsed(&found, "invalid removal record", &path)?;
                 ensure!(
                     intent.host == *h && intent.issuer == admin.public_key(),
-                    "foreign removal intent"
+                    "foreign removal intent {}: it is for another host or of another administrator",
+                    path.display()
                 );
                 intent
             } else if active.is_some() {
@@ -862,7 +900,7 @@ impl Plan {
         }
         for (principal, id) in principals {
             if present(&creds)?
-                && let Some(key) = hub::apart(&p.home, &principal)?
+                && let Some(key) = hub::apart(&crate::root_of(&p.home), &p.home, &principal)?
             {
                 apart.push((id, key));
                 continue;
@@ -884,11 +922,11 @@ impl Plan {
                 None
             };
             let c = if let Some(text) = issued {
-                let key = Credential::parse(&text)
-                    .map_err(|_| anyhow::anyhow!("invalid identity file"))?;
+                let key = hub::credential(&text, "invalid identity file", &file)?;
                 ensure!(
                     key.identity == id && text == format!("{origin}{}", key.render()),
-                    "foreign identity file"
+                    "foreign identity file {}: it is not as this administrator issued it",
+                    file.display()
                 );
                 if !prior.is_empty() && !remote {
                     ensure!(
@@ -917,7 +955,7 @@ impl Plan {
             users.push(c);
         }
         if present(&creds)? {
-            apart.extend(hub::never_here(layout, &p.home)?);
+            apart.extend(hub::never_here(layout, &crate::root_of(&p.home), &p.home)?);
         }
         let keys = Keys {
             admin,
@@ -966,10 +1004,9 @@ impl Plan {
         {
             if present(&path)? {
                 managed.destination(&path)?;
-                ensure!(
-                    path.symlink_metadata()?.mode() & 0o777 == 0o700,
-                    "nonprivate application directory"
-                );
+                let m = look(&path)?;
+                let found = Found::new(&m).mode(0o700);
+                found.accept("nonprivate application directory", &path)?;
             } else {
                 dirs.push(path);
             }
@@ -980,7 +1017,7 @@ impl Plan {
             && let Some(text) = managed.read(&settings)?
         {
             ensure!(
-                existing.is_some() && bootstrap_settings(&text, &bridge)?,
+                existing.is_some() && bootstrap_settings(&text, &settings, &bridge)?,
                 "bridge settings collision"
             );
             crate::client::verify_host(managed, base, &p.home, Some(&text))?;
@@ -997,6 +1034,9 @@ impl Plan {
             managed.destination(&wants)?;
         }
         for role in services() {
+            if without_sweep && role == sweep::ROLE {
+                continue;
+            }
             let unit = paths.unit(role);
             let file = unit.file_name().unwrap();
             let link = wants.join(file);
@@ -1020,6 +1060,15 @@ impl Plan {
                 files.push((unit, wanted));
             }
         }
+        let old_sweep = managed.read(&root.join(sweep::FILE))?;
+        let sweep = match &p.sweep {
+            Some(wanted)
+                if !without_sweep && *wanted != sweep::Settings::of(old_sweep.as_deref())? =>
+            {
+                Some((old_sweep, toml::to_string(wanted)?))
+            }
+            _ => None,
+        };
         Ok(Self {
             initializing,
             occupied,
@@ -1037,6 +1086,7 @@ impl Plan {
             old,
             journal,
             rights: None,
+            sweep,
         })
     }
 
@@ -1184,6 +1234,9 @@ impl Plan {
         {
             managed.write(&root.join(rights::FILE), new, old.as_deref())?;
         }
+        if let Some((old, new)) = &self.sweep {
+            managed.write(&root.join(sweep::FILE), new, old.as_deref())?;
+        }
         if self.config_changed {
             let intent = self.intent(running)?;
             managed.write(&root.join("generation"), &intent, self.journal.as_deref())?;
@@ -1292,7 +1345,7 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
 
 fn lock(paths: &Paths) -> Result<crate::files::DirectoryLock> {
     let root = paths.managed.dir(&paths.root)?;
-    crate::files::DirectoryLock::acquire(root).context("another installer owns the hub")
+    crate::files::DirectoryLock::after_shared(root).context("another installer owns the hub")
 }
 
 /// `rights` is the record of rights that `layout` comes from, after the text of the one here.
@@ -1304,8 +1357,7 @@ async fn carry_out(
     (paths, lock): (&Paths, crate::files::DirectoryLock),
     rights: Option<(Option<String>, Record)>,
 ) -> Result<()> {
-    let takes = mode == Mode::Rights;
-    let mut plan = Plan::build_for(p, paths, host.server(), &layout, takes)?;
+    let mut plan = Plan::build_for(p, paths, host.server(), &layout, mode)?;
     if let Some((old, record)) = rights {
         record.check_issuer(&plan.keys.admin.public_key())?;
         plan.rights = Some((old, record.text()?));
@@ -1359,6 +1411,9 @@ async fn carry_out(
             "new identity {unit}: gets its own key and an empty bucket, existing keys and data stay"
         );
     }
+    if plan.sweep.is_some() {
+        report!("the sweep of deletion markers gets other settings, from its next bucket on");
+    }
     for intent in &plan.revoking {
         report!(
             "the deploy agent of {} loses its key, every other key stays",
@@ -1395,6 +1450,7 @@ async fn carry_out(
             && plan.dirs.is_empty()
             && !plan.config_changed
             && current
+            && plan.sweep.is_none()
             && plan.adding.is_empty();
         let why = plan.needs_a_stop(paths, before.as_deref(), &name);
         ensure!(
@@ -1424,6 +1480,7 @@ async fn carry_out(
                 && plan.dirs.is_empty()
                 && !plan.config_changed
                 && !plan.rights_changed()
+                && plan.sweep.is_none()
                 && current
                 && host
                     .control(&["is-enabled", SERVICE])
@@ -1475,6 +1532,7 @@ async fn carry_out(
                     && !plan.config_changed
                     && current
                     && !plan.initializing
+                    && plan.sweep.is_none()
                     && plan.adding.is_empty(),
                 "service drift"
             );
@@ -1609,6 +1667,11 @@ async fn carry_out(
             lock.sync_all()?;
         }
     }
+    if mode == Mode::Apply {
+        // Its program can still be missing, so nothing waits for it. It waits for our lock.
+        host.control(&["enable", sweep::SERVICE])?;
+        host.control(&["start", "--no-block", sweep::SERVICE])?;
+    }
     if mode == Mode::Switch {
         ensure!(
             per_host_workers(&layout),
@@ -1618,8 +1681,7 @@ async fn carry_out(
         for unit in crate::requests::WORKERS {
             let path = paths.root.join(format!("credentials/{unit}.cred"));
             if let Some(text) = paths.managed.read(&path)? {
-                let key = Credential::parse(&text)
-                    .map_err(|_| anyhow::anyhow!("invalid identity file"))?;
+                let key = hub::credential(&text, "invalid identity file", &path)?;
                 hub::refused(&host.url(), &key).await?;
                 report!("the hub refuses the key of the fleet's one {unit}");
             }
@@ -1632,6 +1694,305 @@ async fn carry_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sweep_ends_with_the_hub_and_starts_again_after_any_end() {
+        let text = service(
+            sweep::ROLE,
+            Path::new("/unused"),
+            "127.0.0.1:1".parse().unwrap(),
+        );
+        for line in [
+            "After=hgl-v3-nats.service",
+            "PartOf=hgl-v3-nats.service",
+            "TimeoutStopSec=600",
+            "ExecStart=%h/.local/share/hgl-v3/bin/install install sweep",
+            "Restart=always",
+            "RestartSec=60",
+            "WantedBy=default.target hgl-v3-nats.service",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}: {text}");
+        }
+        assert_eq!(text.matches("Restart=").count(), 1);
+    }
+
+    #[test]
+    fn a_refused_folder_or_file_is_named_with_what_is_wrong() {
+        use crate::refusal::tests::{chmod, file, place, why};
+        let (_dir, root, uid) = place();
+        owned_dir(&root, uid).unwrap();
+        chmod(&root, 0o770);
+        assert_eq!(
+            why(owned_dir(&root, uid + 1)),
+            format!(
+                "unsafe directory {}: UID {uid} owns it, not {}, and its mode 0770 lets others \
+                 write it",
+                root.display(),
+                uid + 1
+            )
+        );
+        let path = root.join("file");
+        let gone = why(owned_dir(&path, uid));
+        assert!(
+            gone.starts_with(&format!("required directory missing: {}: ", path.display()))
+                && gone.contains("os error 2"),
+            "{gone}"
+        );
+        // The command prints the cause too.
+        let e = owned_dir(&path, uid).unwrap_err();
+        assert_eq!(crate::failure(&e, false), format!("Error: {gone}"));
+        assert!(crate::failure(&e, true).contains("os error 2"));
+        assert!(!regular(&path, uid).unwrap());
+        file(&path, "", 0o644);
+        assert_eq!(
+            why(regular(&path, uid)),
+            format!(
+                "unsafe managed file {}: its mode is 0644, not 0600",
+                path.display()
+            )
+        );
+        let said = why(regular(&path.join("below"), uid));
+        assert!(
+            said.contains("below: ") && said.contains("os error 20"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_say_why_without_their_text() {
+        use crate::refusal::tests::{place, why};
+        let path = Path::new("/f/host.toml");
+        let text = "[bridge]\nkey = s3cret\n";
+        let said = why(bootstrap_settings(text, path, "[bridge]\n"));
+        let start = "invalid bridge settings /f/host.toml: ";
+        assert!(
+            said.starts_with(start) && said.len() > start.len(),
+            "{said}"
+        );
+        assert!(!said.contains("s3cret"), "{said}");
+        let (_dir, root, uid) = place();
+        let managed = Managed::new(&root, uid);
+        let said = why(given(&managed, &root, "admin", "accounts {\n"));
+        assert!(
+            said.starts_with(&format!(
+                "invalid NATS configuration {}: line ",
+                root.join("nats.conf").display()
+            )) && said.contains("not closed"),
+            "{said}"
+        );
+    }
+
+    fn profile_of(home: &Path, uid: u32) -> Profile {
+        Profile {
+            machine: "box".into(),
+            account: "svc".into(),
+            uid,
+            home: home.into(),
+            host: "one".into(),
+            listen: std::net::Ipv4Addr::new(10, 0, 0, 7),
+            loopback: std::net::Ipv4Addr::LOCALHOST,
+            client: 4322,
+            local: 4323,
+            monitor: 8323,
+            memory_mib: 128,
+            file_mib: 256,
+            stream_consumers: 25_000,
+            reload_seconds: crate::reload_seconds(),
+            reply_age_seconds: None,
+            reload_check_ms: crate::reload_check_ms(),
+            other_hosts: vec![],
+            remove_hosts: vec![],
+            deploy_agents: vec![],
+            remove_deploy_agents: vec![],
+            sweep: Some(Default::default()),
+        }
+    }
+
+    fn binding(p: &Profile) -> String {
+        format!(
+            "# hgl-v3 {} {} {} {} {} {} {} {}\n",
+            p.uid,
+            p.machine,
+            p.host,
+            p.home.display(),
+            p.listen,
+            p.client,
+            p.local,
+            p.monitor_addr()
+        )
+    }
+
+    /// Each file and folder that a plan reads is refused by its path, and what the file holds
+    /// stays out.
+    #[test]
+    fn a_plan_names_each_file_and_folder_that_it_refuses() {
+        use crate::refusal::tests::{chmod, file, place, why};
+        use std::os::unix::fs::DirBuilderExt;
+        let (_dir, home, uid) = place();
+        let folder = |path: &Path| {
+            let made = fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(path);
+            made.unwrap();
+        };
+        for dir in [
+            ".local/share/hgl-v3/nats",
+            ".config/systemd/user",
+            ".local/state/hgl-v3/logs",
+            "work",
+        ] {
+            folder(&home.join(dir));
+        }
+        let mut p = profile_of(&home, uid);
+        let paths = Paths::open(&p).unwrap();
+        let (root, base) = (paths.root.clone(), paths.root.parent().unwrap().to_owned());
+        let layout = hub::contracts().unwrap();
+        let build = |p: &Profile| why(Plan::build(p, &paths, Path::new("/server"), &layout));
+        // With the cause, and without a line of the file.
+        let malformed = |said: String, what: &str, path: &Path| {
+            let start = format!("{what} {}: ", path.display());
+            let cause = said
+                .strip_prefix(&start)
+                .unwrap_or_else(|| panic!("{said}"));
+            assert!(!cause.is_empty() && !said.contains("s3cret"), "{said}");
+        };
+        let foreign = |said: String, what: &str, path: &Path| {
+            assert_eq!(
+                said,
+                format!(
+                    "foreign {what} {}: {}",
+                    path.display(),
+                    match what {
+                        "record of buckets" => "it is not of this administrator",
+                        "removal intent" | "revocation record" => {
+                            "it is for another host or of another administrator"
+                        }
+                        _ => "it is not as this administrator issued it",
+                    }
+                )
+            );
+        };
+        let open = |what: &str, path: &Path, wrong: &str| {
+            chmod(path, 0o750);
+            assert_eq!(build(&p), format!("{what} {}: {wrong}", path.display()));
+            chmod(path, 0o700);
+        };
+        Plan::build(&p, &paths, Path::new("/server"), &layout).unwrap();
+
+        let marker = root.join("admin.cred");
+        file(&marker, &format!("{}seed = s3cret\n", binding(&p)), 0o600);
+        malformed(build(&p), "invalid admin key", &marker);
+        let admin = Credential::generate("admin").unwrap();
+        file(&marker, &(binding(&p) + &admin.render() + "\n"), 0o600);
+        assert!(build(&p).starts_with(&format!("invalid admin credential {}", marker.display())));
+        file(&marker, &(binding(&p) + &admin.render()), 0o600);
+        file(&root.join("initializing"), &admin.public_key(), 0o600);
+        open("nonprivate hub root", &root, "its mode is 0750, not 0700");
+        let (creds, store, bin) = (
+            root.join("credentials"),
+            root.join("store"),
+            base.join("bin"),
+        );
+        for dir in [&creds, &store, &bin] {
+            folder(dir);
+        }
+        for dir in [&creds, &store] {
+            open(
+                "private directory required:",
+                dir,
+                "its mode 0750 gives others access",
+            );
+        }
+        open(
+            "nonprivate application directory",
+            &bin,
+            "its mode is 0750, not 0700",
+        );
+
+        let key = creds.join("bridge.one.cred");
+        file(&key, "seed = s3cret\n", 0o600);
+        malformed(build(&p), "invalid identity file", &key);
+        let other = Credential::generate("tester").unwrap();
+        file(&key, &other.render(), 0o600);
+        foreign(build(&p), "identity file", &key);
+        fs::remove_file(&key).unwrap();
+
+        p.remove_hosts = vec!["two".into()];
+        let record = root.join("retiring-two");
+        file(&record, "issuer = s3cret\n", 0o600);
+        malformed(build(&p), "invalid removal record", &record);
+        let intent = |issuer: &str, host: &str| Retirement {
+            issuer: issuer.into(),
+            host: host.into(),
+            keys: Default::default(),
+        };
+        for intent in [
+            intent("another", "two"),
+            intent(&admin.public_key(), "three"),
+        ] {
+            file(&record, &toml::to_string(&intent).unwrap(), 0o600);
+            foreign(build(&p), "removal intent", &record);
+        }
+        fs::remove_file(&record).unwrap();
+        p.remove_hosts.clear();
+        p.remove_deploy_agents = vec!["two".into()];
+        let record = Revocation::record(&root, "two");
+        file(&record, "issuer = s3cret\n", 0o600);
+        malformed(build(&p), "invalid revocation record", &record);
+        for (issuer, host) in [("another", "two"), (&*admin.public_key(), "three")] {
+            let found = Revocation {
+                issuer: issuer.into(),
+                host: host.into(),
+                key: String::new(),
+            };
+            file(&record, &toml::to_string(&found).unwrap(), 0o600);
+            foreign(build(&p), "revocation record", &record);
+        }
+        fs::remove_file(&record).unwrap();
+        let agent = Revocation::file(&root, "two");
+        file(&agent, "seed = s3cret\n", 0o600);
+        malformed(build(&p), "invalid deploy agent key", &agent);
+        let listed = why(agents(&paths.managed, &root, ""));
+        malformed(listed, "invalid deploy agent key", &agent);
+        file(&agent, &other.render(), 0o600);
+        foreign(build(&p), "deploy agent key", &agent);
+        fs::remove_file(&agent).unwrap();
+        p.remove_deploy_agents.clear();
+
+        let retiring = intent(&admin.public_key(), "one");
+        file(&key, "seed = s3cret\n", 0o600);
+        let said = why(retiring.read_key(&paths, "bridge.one"));
+        malformed(said, "invalid retiring key", &key);
+        file(&key, &other.render(), 0o600);
+        let said = why(retiring.read_key(&paths, "bridge.one"));
+        foreign(said, "retiring key", &key);
+        fs::remove_file(&key).unwrap();
+
+        let services = base.join("services");
+        folder(&services);
+        for unit in crate::requests::WORKERS {
+            file(&services.join(format!("{unit}.toml")), "", 0o600);
+        }
+        let worker = services.join(format!("{}.toml", crate::requests::WORKERS[0]));
+        file(&worker, "credential = s3cret\n", 0o600);
+        malformed(build(&p), "invalid worker settings", &worker);
+
+        let record = root.join(BUCKETS);
+        file(&record, "another\nstate", 0o600);
+        let said = why(given(&paths.managed, &root, &admin.public_key(), ""));
+        foreign(said, "record of buckets", &record);
+        fs::remove_file(&record).unwrap();
+
+        // The reads of a hub that is there.
+        let conf = root.join("nats.conf");
+        file(&conf, "accounts {\n  s3cret\n", 0o600);
+        let account = || Ok("svc".into());
+        let said = why(profile_with(&home, uid, account));
+        malformed(said, "invalid NATS configuration", &conf);
+        file(&marker, &format!("{}seed = s3cret\n", binding(&p)), 0o600);
+        malformed(why(buckets(&home)), "invalid admin key", &marker);
+    }
 
     #[test]
     fn only_a_journal_that_ends_with_the_name_once_says_that_the_file_was_read() {
@@ -1669,39 +2030,8 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
             Ok(())
         };
-        let mut p = Profile {
-            machine: "box".into(),
-            account: "svc".into(),
-            uid,
-            home: home.clone(),
-            host: "one".into(),
-            listen: "10.0.0.7".parse()?,
-            loopback: std::net::Ipv4Addr::LOCALHOST,
-            client: 4322,
-            local: 4323,
-            monitor: 8323,
-            memory_mib: 128,
-            file_mib: 256,
-            stream_consumers: 25_000,
-            reload_seconds: crate::reload_seconds(),
-            reply_age_seconds: None,
-            reload_check_ms: crate::reload_check_ms(),
-            other_hosts: vec![],
-            remove_hosts: vec![],
-            deploy_agents: vec![],
-            remove_deploy_agents: vec![],
-        };
-        let binding = format!(
-            "# hgl-v3 {} {} {} {} {} {} {} {}\n",
-            p.uid,
-            p.machine,
-            p.host,
-            p.home.display(),
-            p.listen,
-            p.client,
-            p.local,
-            p.monitor_addr()
-        );
+        let mut p = profile_of(&home, uid);
+        let binding = binding(&p);
         let keys = Keys {
             admin: Credential::generate("admin")?,
             users: vec![],

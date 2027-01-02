@@ -54,6 +54,17 @@ pub fn supervisor_input() -> Result<Stdio> {
     process_input(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE)
 }
 
+pub use crate::drain::DrainInterval;
+
+/// Resolve the current service override, host file value, or default.
+/// A launcher can pass the returned seconds to a separate job owner.
+pub fn resolve_drain_interval() -> DrainInterval {
+    crate::drain::resolve(
+        crate::settings::process_path().ok(),
+        crate::settings::Timing::windows_jobs(),
+    )
+}
+
 /// Dropping the job kills its members. Call [`Job::finish`] before
 /// reusing any workspace or consuming its outputs.
 #[must_use]
@@ -120,17 +131,27 @@ pub fn assign(worker: &impl AsRawHandle, bytes: u64) -> Result<Job> {
 impl Job {
     /// Stop any remaining processes and wait for the job to become empty.
     pub fn finish(self) -> Result<()> {
+        self.finish_with_interval(resolve_drain_interval())
+    }
+
+    /// Drain with an explicit interval, including one received from the
+    /// launching service. This uses the supplied value for every packet wait.
+    pub fn finish_with_interval(self, interval: DrainInterval) -> Result<()> {
         // SAFETY: the private job and completion port remain open through drain.
         if unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } == 0 {
             return Err(io::Error::last_os_error()).context("end step descendants");
         }
-        drain(self.job.as_raw_handle(), self.port.as_raw_handle())
+        drain(
+            self.job.as_raw_handle(),
+            self.port.as_raw_handle(),
+            interval,
+        )
     }
 }
 
 // Termination requests cancellation of pending writes. The job's active
 // count, not return from TerminateJobObject, proves all members have exited.
-fn drain(job: HANDLE, port: HANDLE) -> Result<()> {
+fn drain(job: HANDLE, port: HANDLE, interval: DrainInterval) -> Result<()> {
     let active = || {
         let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         // SAFETY: the caller keeps the private job open. The buffer matches its API type.
@@ -148,9 +169,7 @@ fn drain(job: HANDLE, port: HANDLE) -> Result<()> {
         }
         Ok(accounting.ActiveProcesses)
     };
-    // Read once for each job, so a change needs no restart.
-    let wait = crate::drain::look_again_ms(crate::settings::process_path().ok());
-    let packet = || {
+    let packet = |wait| {
         let (mut message, mut key, mut value) = (0, 0, ptr::null_mut());
         // SAFETY: the caller keeps the private port open. Job packets carry opaque
         // values, never dereferenced.
@@ -159,7 +178,7 @@ fn drain(job: HANDLE, port: HANDLE) -> Result<()> {
             _ => Ok(()),
         }
     };
-    crate::drain::until_empty(active, packet)
+    crate::drain::until_empty(active, interval, packet)
 }
 
 /// Before releasing a worker, check cancellation and service exit.

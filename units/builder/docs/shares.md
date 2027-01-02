@@ -88,12 +88,41 @@ from before `asked_order` goes by the kit's record of its request. Where that is
 neither build ends the other. A build with `measurement` and the
 operator's `fresh` stay, as do a gate, a Ready and the builds of other roles.
 
+### No place for an author's build
+
+Ready and gate builds go first, so an author's own build can wait for hours.
+With `waits.author_wait` set, one that is queued for that long ends as `not-run` with the reason `no place on HOST after Ns: hand in, or go on without it`.
+What it waits for does not matter: a place, a TEST slot, its checkout, an input of a release or the end of a drain.
+The time counts from `started_at`, also over a restart and until a host is chosen ([Placement](placement.md#an-authors-own-build)).
+One that has no host by then names `any host` as HOST, and ends at the next look (`waits.look_retry`).
+One that is overdue ends so even if a place is free by then or comes free in that moment.
+
+Such an end is an answer.
+The record has `note_owed`, the author gets `note.build.v2`, and `again` by the coordinator is refused with the reason.
+The author or the operator can ask anew.
+No note is owed where a newer ask or another build of the same ask answers the author.
+With the setting on, the coordinator's retry that has no host yet therefore waits for another build of the same ask, and ends silently once that one has a result.
+With the setting on, the operator's `override end` of an author's build is an answer too, with the operator's reason.
+`override end --authors HOST` ends each queued build of an author on that host, and `--authors REPO#N` that of one task.
+One that has no host yet is ended by the second form only.
+One that starts between the listing and its `end` is ended as well.
+A builder that does not answer is not asked again for the rest of its builds, and the command goes on with those of other hosts.
+Any builder ends those of a retired one, so each of these is asked for.
+
+Set it only once the bridge, roles and state read `note.build.v2` (`contracts/README.md`).
+Before that the author would get neither a build nor an answer, so the default is 0.
+
+`health` shows the age of the oldest that waits on the host in `author builds` and warns after `waits.author_late`.
+`build resources --json` has the time since when it waits in `oldest_author_at`.
+
 The debugger's `roles run-build` keeps its usual host slot with or without
 `--tests`. It needs no TEST slot. No iterate build can supply a gate.
 
 A build gets its checkout and its place on the host together, so a waiting build holds
-neither. Those that can start go by the live [queue order](../README.md#queue-order),
-by default gates first. A gate whose checkout is in use changes the order of no other build.
+neither. [Order](../../../design/v3/hosts.md#order) says which build that can start goes
+first, and [Until it is built](../../../design/v3/hosts.md#until-it-is-built) has the
+defaults and settings of today.
+A gate whose checkout is in use changes the order of no other build.
 The steps of the pool go in the same order as the builds, by the `rank` in the build's
 record: a class, the task's priority and the time asked, by the hub's clock.
 So where `queue_order` has Ready first, its steps go before those of a gate, and the steps

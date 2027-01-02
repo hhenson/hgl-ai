@@ -189,7 +189,7 @@ fn missing_policy_host_ignores_monitor_and_counts_seats_served_elsewhere() {
         }]
     );
     let stall = findings[0].to_stall(&default_health_limits(), now);
-    assert!(schema::accepts("evt.watcher.stall.v2", &stall.body));
+    assert!(schema::accepts("evt.watcher.stall.v6", &stall.body));
 }
 
 #[test]
@@ -211,7 +211,7 @@ fn five_minutes_is_stale_and_fresh_successor_restores_coverage() {
         }]
     );
     assert!(schema::accepts(
-        "evt.watcher.stall.v2",
+        "evt.watcher.stall.v6",
         &findings[0].to_stall(&limits, now).body
     ));
     snapshot.bridges.push(bridge_rec(
@@ -253,7 +253,7 @@ fn drain_and_upgrade_are_stuck_only_after_limit() {
             }]
         );
         assert!(schema::accepts(
-            "evt.watcher.stall.v2",
+            "evt.watcher.stall.v6",
             &findings[0].to_stall(&limits, now).body
         ));
     }
@@ -295,7 +295,7 @@ fn builder_drains_restart_window_restarts_requeues_and_builds() {
     );
     for f in &findings {
         assert!(schema::accepts(
-            "evt.watcher.stall.v2",
+            "evt.watcher.stall.v6",
             &f.to_stall(&limits, now).body
         ));
     }
@@ -345,7 +345,7 @@ fn builder_drains_restart_window_restarts_requeues_and_builds() {
     let findings = evaluate(&FleetRules::default(), &limits, &snap, now);
     assert_eq!(findings.len(), 1);
     assert!(schema::accepts(
-        "evt.watcher.stall.v2",
+        "evt.watcher.stall.v6",
         &findings[0].to_stall(&limits, now).body
     ));
 
@@ -379,7 +379,7 @@ fn builder_drains_restart_window_restarts_requeues_and_builds() {
         }]
     );
     assert!(schema::accepts(
-        "evt.watcher.stall.v2",
+        "evt.watcher.stall.v6",
         &findings[0].to_stall(&limits, now).body
     ));
 
@@ -414,7 +414,7 @@ fn builder_drains_restart_window_restarts_requeues_and_builds() {
     assert_eq!(findings.len(), 3);
     for f in &findings {
         assert!(schema::accepts(
-            "evt.watcher.stall.v2",
+            "evt.watcher.stall.v6",
             &f.to_stall(&limits, now).body
         ));
     }
@@ -470,7 +470,7 @@ fn priority_idle_threshold_clock_holds_and_missing_evidence() {
     assert_eq!(at_n.len(), 1);
     assert_eq!(at_n[0].incident_key(), "assigned-idle:w1:demo#365:note #7");
     assert!(schema::accepts(
-        "evt.watcher.stall.v2",
+        "evt.watcher.stall.v6",
         &at_n[0].to_stall(&limits, now).body
     ));
     assert!(
@@ -526,7 +526,7 @@ fn priority_idle_threshold_clock_holds_and_missing_evidence() {
         [Finding::PriorityActivityUnknown { .. }]
     ));
     assert!(schema::accepts(
-        "evt.watcher.stall.v2",
+        "evt.watcher.stall.v6",
         &unknown[0].to_stall(&limits, now).body
     ));
     assert_eq!(
@@ -552,7 +552,7 @@ fn priority_idle_threshold_clock_holds_and_missing_evidence() {
     let gaps = evaluate(&FleetRules::default(), &limits, &snap, now);
     assert_eq!(gaps.len(), 1);
     assert!(schema::accepts(
-        "evt.watcher.stall.v2",
+        "evt.watcher.stall.v6",
         &gaps[0].to_stall(&limits, now).body
     ));
 }
@@ -934,7 +934,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     assert!(
         ready
             .iter()
-            .all(|s| schema::accepts("evt.watcher.stall.v2", &s.body))
+            .all(|s| schema::accepts("evt.watcher.stall.v6", &s.body))
     );
     assert!(ready.iter().any(|s| s.body["on"] == "landing"));
     assert!(ready.iter().any(|s| s.summary.contains("the landing gate")));
@@ -976,7 +976,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     assert_eq!(not_run.len(), 3);
     for s in &not_run {
         assert!(
-            schema::accepts("evt.watcher.stall.v2", &s.body),
+            schema::accepts("evt.watcher.stall.v6", &s.body),
             "{}",
             s.body
         );
@@ -993,15 +993,15 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
         "schedules": 1, "armed": 1, "overdue": 0
     });
     let s_stale = check_scheduler_stale(Some(&stale_hb), &limits, now, &mut fs).unwrap();
-    assert!(schema::accepts("evt.watcher.stall.v2", &s_stale.body));
+    assert!(schema::accepts("evt.watcher.stall.v6", &s_stale.body));
     assert!(check_scheduler_stale(None, &limits, now, &mut fs).is_none());
     let later = now + limits.scheduler_stale.unwrap() + TimeDelta::seconds(1);
     let s_missing = check_scheduler_stale(None, &limits, later, &mut fs).unwrap();
-    assert!(schema::accepts("evt.watcher.stall.v2", &s_missing.body));
+    assert!(schema::accepts("evt.watcher.stall.v6", &s_missing.body));
     assert_eq!(s_missing.body["instance"], Value::Null);
     let missed = check_schedules_missed(&rules, &limits, &BTreeMap::new(), now);
     assert_eq!(missed.len(), 1);
-    assert!(schema::accepts("evt.watcher.stall.v2", &missed[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v6", &missed[0].body));
 
     // 4. restart_hold, reboot_pending, disk
     let hosts = vec![json!({
@@ -1018,12 +1018,12 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     assert_eq!(rr.len(), 2);
     assert!(
         rr.iter()
-            .all(|s| schema::accepts("evt.watcher.stall.v2", &s.body))
+            .all(|s| schema::accepts("evt.watcher.stall.v6", &s.body))
     );
     let disks = disk::check_hosts(&hosts, &limits, now);
     assert_eq!(disks.len(), 1);
     assert_eq!(disks[0].body["level"], "critical");
-    assert!(schema::accepts("evt.watcher.stall.v2", &disks[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v6", &disks[0].body));
 
     // 5. forge_aside
     let forge = json!({
@@ -1039,12 +1039,12 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     });
     let fa = check_forge_aside(Some(&forge), &limits, now, &mut fs);
     assert_eq!(fa.len(), 1);
-    assert!(schema::accepts("evt.watcher.stall.v2", &fa[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v6", &fa[0].body));
 
     // 6. unread_inbox
     let inbox = check_unread_inbox(&seats, &[], &rules, &limits, now);
     assert_eq!(inbox.len(), 1);
-    assert!(schema::accepts("evt.watcher.stall.v2", &inbox[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v6", &inbox[0].body));
 
     // 7. v3 workers: unbound_work, bound_after_task, handover_open, round_end_owed
     let tasks = vec![
@@ -1085,7 +1085,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     );
     for s in &v3 {
         assert!(
-            schema::accepts("evt.watcher.stall.v2", &s.body),
+            schema::accepts("evt.watcher.stall.v6", &s.body),
             "{}",
             s.body
         );
@@ -1175,36 +1175,51 @@ fn landing_limit_uses_the_larger_live_value_only_for_active_waits() {
     );
 }
 
-#[test]
-fn review_stall_uses_its_own_wait_and_waits_for_the_gate() {
+/// Checks one pull request with the waits `pr_waits` and its task with the fields `task`,
+/// or no task where that is null. The first-seen store lives from one call to the next.
+fn gate_review_check() -> impl FnMut(&Value, &Value, &str) -> Vec<Stall> {
     let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
-    let pr = json!({
-        "repo": "demo", "number": 5, "head": head,
-        "waits": { "on": "review", "since": "20261220T110000Z", "queue": { "place": 1 } }
-    });
-    let mut task = json!({
-        "repo": "demo", "issue": 42, "pr": { "number": 5, "head": head },
-        "open_waits": [
-            { "on": "review", "since": "20261220T120000Z" },
-            { "on": "gate", "since": "20261220T115900Z" }
-        ]
-    });
     let rules = Rules::from_value(&json!({
         "stall_limits": { "ready_stalled": "15m", "operator_silent": "20m" },
         "lander": { "review_wait": { "demo": 30 } }
     }))
     .unwrap();
     let mut first_seen = FirstSeen::new();
-    let mut check = |task: &Value, at| {
+    move |pr_waits, task, at| {
+        let pr = json!({ "repo": "demo", "number": 5, "head": head, "waits": pr_waits });
+        let mut task = task.clone();
+        if let Some(task) = task.as_object_mut() {
+            task.insert("repo".to_owned(), json!("demo"));
+            task.insert("issue".to_owned(), json!(42));
+            task.insert("pr".to_owned(), json!({ "number": 5, "head": head }));
+        }
         check_ready_stalled(
-            std::slice::from_ref(&pr),
-            std::slice::from_ref(task),
+            &[pr],
+            &[task],
             &rules,
             &rules.limits(),
             t(at),
             &mut first_seen,
         )
-    };
+    }
+}
+
+#[test]
+fn review_stall_uses_its_own_wait_and_waits_for_the_gate() {
+    let pr_waits = json!({ "on": "review", "since": "20261220T110000Z", "queue": { "place": 1 } });
+    let mut task = json!({
+        "open_waits": [
+            { "on": "review", "since": "20261220T120000Z" },
+            { "on": "gate", "since": "20261220T115900Z" }
+        ]
+    });
+    let mut check_waits = gate_review_check();
+    // The gate of the full list goes before the pull request's own.
+    let pr_gate = json!({ "on": "gate", "since": "20261220T115000Z" });
+    let gate = check_waits(&pr_gate, &task, "20261220T124459Z");
+    assert_eq!(gate[0].body["since"], "20261220T115900Z");
+
+    let mut check = |task: &Value, at| check_waits(&pr_waits, task, at);
     let gate = check(&task, "20261220T124459Z");
     assert_eq!(gate.len(), 1);
     assert_eq!(gate[0].body["on"], "landing");
@@ -1220,13 +1235,174 @@ fn review_stall_uses_its_own_wait_and_waits_for_the_gate() {
         stalls[0].body["limit"],
         json!({ "name": "review_wait", "seconds": 1800 })
     );
-    assert!(schema::accepts("evt.watcher.stall.v2", &stalls[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v6", &stalls[0].body));
 
     // Without an open task the pull request's own wait is all there is.
     let alone = check(&Value::Null, "20261220T113000Z");
     assert_eq!(alone.len(), 1);
     assert_eq!(alone[0].body["since"], "20261220T110000Z");
     assert_eq!(alone[0].body["limit"], stalls[0].body["limit"]);
+}
+
+#[test]
+fn review_stall_reads_the_summary_of_a_task_without_open_waits() {
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let mut pr = json!({ "repo": "demo", "number": 5, "head": head, "draft": false });
+    let mut task = json!({
+        "repo": "demo", "issue": 42, "pr": { "number": 5, "head": head },
+        "waits": { "on": "review", "since": "20261220T110000Z" }
+    });
+    let rules = Rules::from_value(&json!({ "stall_limits": { "ready_stalled": "15m" } })).unwrap();
+    let check = |pr: &Value, task: &Value, at| {
+        check_ready_stalled(
+            std::slice::from_ref(pr),
+            std::slice::from_ref(task),
+            &rules,
+            &rules.limits(),
+            t(at),
+            &mut FirstSeen::new(),
+        )
+    };
+    assert!(check(&pr, &task, "20261220T111459Z").is_empty());
+    let stalls = check(&pr, &task, "20261220T113000Z");
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].body["since"], "20261220T110000Z");
+    assert!(schema::accepts("evt.watcher.stall.v2", &stalls[0].body));
+
+    // A summary of another wait does not hide the pull request's own review.
+    pr["waits"] = json!({ "on": "review", "since": "20261220T110500Z" });
+    task["waits"]["on"] = json!("build");
+    let stalls = check(&pr, &task, "20261220T113000Z");
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].body["since"], "20261220T110500Z");
+
+    // An empty list means that no wait is open, whatever the summaries say.
+    task["waits"]["on"] = json!("review");
+    task["open_waits"] = json!([]);
+    assert!(check(&pr, &task, "20261220T113000Z").is_empty());
+}
+
+#[test]
+fn review_stall_waits_for_the_gate_of_a_task_without_open_waits() {
+    let none = Value::Null;
+    let review = json!({ "on": "review", "since": "20261220T110000Z" });
+    let gate = json!({ "on": "gate", "since": "20261220T120000Z" });
+    // Each row has the waits of the pull request and of the task, first with the gate and
+    // then with the gate alone cleared.
+    for (with_gate, cleared) in [
+        ([&gate, &review], [&none, &review]),
+        ([&review, &gate], [&review, &none]),
+    ] {
+        let mut check_waits = gate_review_check();
+        let mut check =
+            |[pr, task]: [&Value; 2], at| check_waits(pr, &json!({ "waits": task }), at);
+        assert!(check(with_gate, "20261220T120100Z").is_empty());
+        let stalls = check(with_gate, "20261220T123000Z");
+        assert_eq!(stalls.len(), 1);
+        assert_eq!(stalls[0].body["on"], "landing");
+        assert_eq!(stalls[0].body["since"], "20261220T120000Z");
+        assert!(stalls[0].summary.contains("the landing gate"));
+
+        // The review gets a fresh budget once the gate clears.
+        assert!(check(cleared, "20261220T123100Z").is_empty());
+        assert!(check(cleared, "20261220T124559Z").is_empty());
+        let stalls = check(cleared, "20261220T124600Z");
+        assert_eq!(stalls.len(), 1);
+        assert_eq!(stalls[0].body["since"], "20261220T110000Z");
+        assert_eq!(stalls[0].body["limit"]["name"], "ready_stalled");
+    }
+
+    // Where both summaries name a gate, the pull request's own start counts.
+    let later = json!({ "waits": { "on": "gate", "since": "20261220T121000Z" } });
+    let mut check = gate_review_check();
+    assert!(check(&gate, &later, "20261220T122959Z").is_empty());
+    let stalls = check(&gate, &later, "20261220T123000Z");
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].body["since"], "20261220T120000Z");
+}
+
+#[test]
+fn review_stall_waits_for_the_pr_gate_when_task_open_waits_lists_queue() {
+    let pr_gate = json!({ "on": "gate", "since": "20261220T120000Z", "queue": { "place": 1 } });
+    let pr_review = json!({ "on": "review", "since": "20261220T110000Z", "queue": { "place": 1 } });
+    let task_queued = json!({
+        "open_waits": [
+            { "on": "review", "since": "20261220T110000Z" },
+            { "on": "queue", "since": "20261220T120000Z" }
+        ]
+    });
+    let task_review = json!({
+        "open_waits": [{ "on": "review", "since": "20261220T110000Z" }]
+    });
+
+    // State puts `gate` on the PR and `review` + `queue` in `task.open_waits`.
+    let mut check = gate_review_check();
+    assert!(check(&pr_gate, &task_queued, "20261220T120100Z").is_empty());
+    let stalls = check(&pr_gate, &task_queued, "20261220T123000Z");
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].body["on"], "landing");
+    assert_eq!(stalls[0].body["since"], "20261220T120000Z");
+    assert!(stalls[0].summary.contains("the landing gate"));
+
+    // When the PR gate clears while still queued, review gets a fresh budget.
+    assert!(check(&pr_review, &task_queued, "20261220T123100Z").is_empty());
+    assert!(check(&pr_review, &task_queued, "20261220T130059Z").is_empty());
+    let stalls = check(&pr_review, &task_queued, "20261220T130100Z");
+    assert_eq!(stalls.len(), 1);
+    assert!(stalls[0].body.get("on").is_none());
+    assert_eq!(stalls[0].body["since"], "20261220T110000Z");
+    assert_eq!(
+        stalls[0].body["limit"],
+        json!({ "name": "review_wait", "seconds": 1800 })
+    );
+
+    // When the PR gate clears and leaves the queue, the fresh budget uses ready_stalled.
+    let mut check = gate_review_check();
+    assert!(check(&pr_gate, &task_queued, "20261220T120100Z").is_empty());
+    assert!(check(&Value::Null, &task_review, "20261220T123100Z").is_empty());
+    assert!(check(&Value::Null, &task_review, "20261220T124559Z").is_empty());
+    let stalls = check(&Value::Null, &task_review, "20261220T124600Z");
+    assert_eq!(stalls.len(), 1);
+    assert!(stalls[0].body.get("on").is_none());
+    assert_eq!(stalls[0].body["since"], "20261220T110000Z");
+    assert_eq!(stalls[0].body["limit"]["name"], "ready_stalled");
+
+    // Also under default rules (20m operator_silent, no lander.review_wait).
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let rules = Rules::from_value(&json!({
+        "stall_limits": { "ready_stalled": "15m", "operator_silent": "20m" }
+    }))
+    .unwrap();
+    let pr = json!({ "repo": "demo", "number": 5, "head": head, "waits": pr_gate });
+    let mut task = task_queued.clone();
+    task["repo"] = json!("demo");
+    task["issue"] = json!(42);
+    task["pr"] = json!({ "number": 5, "head": head });
+    let mut first_seen = FirstSeen::new();
+    let check_default = |pr: &Value, at, first_seen: &mut FirstSeen| {
+        check_ready_stalled(
+            std::slice::from_ref(pr),
+            std::slice::from_ref(&task),
+            &rules,
+            &rules.limits(),
+            t(at),
+            first_seen,
+        )
+    };
+    assert!(check_default(&pr, "20261220T120100Z", &mut first_seen).is_empty());
+    let stalls = check_default(&pr, "20261220T122000Z", &mut first_seen);
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].body["on"], "landing");
+    assert_eq!(stalls[0].body["since"], "20261220T120000Z");
+    assert_eq!(stalls[0].body["limit"]["name"], "operator_silent");
+    let pr_after = json!({ "repo": "demo", "number": 5, "head": head, "waits": pr_review });
+    assert!(check_default(&pr_after, "20261220T122100Z", &mut first_seen).is_empty());
+    assert!(check_default(&pr_after, "20261220T124059Z", &mut first_seen).is_empty());
+    let stalls = check_default(&pr_after, "20261220T124100Z", &mut first_seen);
+    assert_eq!(stalls.len(), 1);
+    assert!(stalls[0].body.get("on").is_none());
+    assert_eq!(stalls[0].body["since"], "20261220T110000Z");
+    assert_eq!(stalls[0].body["limit"]["name"], "operator_silent");
 }
 
 #[tokio::test]
@@ -1281,7 +1457,7 @@ async fn landing_wait_is_reported_at_the_live_limit() {
     assert!(stalls[0].summary.contains("the author's turn"));
 
     assert_eq!(stalls[0].body["on"], "landing");
-    assert!(schema::accepts("evt.watcher.stall.v2", &stalls[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v6", &stalls[0].body));
 }
 
 /// The stalls of a pull request whose gate waits for the build work `ids`.
@@ -1609,12 +1785,13 @@ async fn service_tick_heartbeat_deadline_raised_limits_and_check_command() {
     running.stop().await.unwrap();
 }
 
-/// The id and body of each stall event that the hub stored, in order.
+/// The id and body of each stall event that the hub stored, in order. Each is a v6.
 fn published(mem: &MemoryHub) -> Vec<(String, Value)> {
     mem.stored()
         .iter()
         .filter(|m| m.subject == "evt.watcher.stall")
         .map(|m| m.decode().unwrap())
+        .inspect(|m| assert_eq!(m.env.v, 6, "{}", m.body))
         .map(|m| (m.env.id, m.body))
         .collect()
 }
@@ -2148,6 +2325,48 @@ async fn an_owed_event_waits_for_no_rules() {
     let owed = l.outbox[0].event_id.clone();
     assert_eq!(published(&mem), [(owed, low.body)]);
     assert_eq!(active(&mem), [low.key]);
+}
+
+/// An event that an earlier version owed, when it wrote that kind as v2 or v4, goes out as
+/// v6 under its id and with its body.
+#[tokio::test]
+async fn an_event_owed_by_an_earlier_version_goes_out_as_v6() {
+    let owed: Vec<(String, Value)> = [
+        "v2.examples/ok/scheduler-stale",
+        "v2.examples/ok/not-run-wait",
+        "v2.examples/ok/not-run-wait-run",
+        "v2.examples/ok/not-run-wait-worker-build",
+        "v2.examples/ok/not-run-wait-worker-run",
+        "v2.examples/ok/not-run-wait-gate",
+        "v4.examples/ok/reader-stopped",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(n, name)| {
+        let example = state_example(&format!("watcher/evt.watcher.stall.{name}.json"));
+        (
+            format!("stall-20261220T120000Z-{n}"),
+            example["body"].clone(),
+        )
+    })
+    .collect();
+    let (mem, _) = MemoryHub::scripted();
+    let hub = mem.connect("watcher");
+    let outbox: Vec<Value> = owed
+        .iter()
+        .map(|(id, body)| json!({"key": id, "event_id": id, "body": body}))
+        .collect();
+    hub.doc_create(LEDGER_KEY, json!({"next": owed.len(), "outbox": outbox}))
+        .await
+        .unwrap();
+
+    let (ledger, _) = ledger::open(&hub).await.unwrap();
+    assert!(ledger.outbox.is_empty());
+    let sent = published(&mem);
+    assert_eq!(sent, owed);
+    for (_, body) in &sent {
+        assert!(schema::accepts("evt.watcher.stall.v6", body), "{body}");
+    }
 }
 
 /// A ledger from before the outbox kept the id of an unconfirmed event and not its body.

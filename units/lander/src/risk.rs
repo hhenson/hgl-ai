@@ -15,7 +15,9 @@ use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{About, Answer, Doc, Draft, Hub, Message, Reply, Revision, State, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub(crate) const HIGH: &str = "risk-high";
 pub(crate) const SENSITIVE: &str = "risk:sensitive";
@@ -173,8 +175,8 @@ pub(crate) fn named(doc: &Value) -> Issues {
 }
 
 /// The events read so far, against which a document is current or not.
-pub(crate) struct Read<'a> {
-    pub events: &'a [Message],
+pub(crate) struct Read<'a, M = Arc<Message>> {
+    pub events: &'a [M],
     /// The issues whose events are among them.
     pub issues: &'a Issues,
     pub seen: &'a Seen,
@@ -235,11 +237,11 @@ impl At {
 
 /// The labels by the latest document. Without a proof this only tells where
 /// the ask stands: no landing rests on it.
-pub(crate) async fn labels(
+pub(crate) async fn labels<M: Borrow<Message>>(
     hub: &dyn Hub,
     t: Target<'_>,
     full: &str,
-    read: &Read<'_>,
+    read: &Read<'_, M>,
     proof: Option<&Proof>,
 ) -> Result<(At, Labels)> {
     let doc = document(hub, t.repo, t.pr).await?;
@@ -251,11 +253,11 @@ pub(crate) async fn document(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Optio
 }
 
 /// The labels by this one read of the document.
-pub(crate) fn from_doc(
+pub(crate) fn from_doc<M: Borrow<Message>>(
     doc: Option<&Doc>,
     t: Target<'_>,
     full: &str,
-    read: &Read<'_>,
+    read: &Read<'_, M>,
     proof: Option<&Proof>,
 ) -> Result<(At, Labels)> {
     let doc = doc.context("the forge has no risk evidence for the pull request")?;
@@ -346,11 +348,11 @@ impl std::error::Error for Persistent {}
 
 /// Only two distinct requested reads can displace a passed train member.
 /// A failed request, stale document or changed gap leaves the gate in place.
-pub(crate) async fn train_proof(
+pub(crate) async fn train_proof<M: Borrow<Message>>(
     hub: &dyn Hub,
     t: Target<'_>,
     full: &str,
-    read: &Read<'_>,
+    read: &Read<'_, M>,
     lease: Time,
     wait: chrono::Duration,
 ) -> Result<Proof> {
@@ -422,7 +424,12 @@ fn identity(v: &Value) -> Result<Identity> {
 }
 
 /// What the schema leaves to the reader, then the rule for `risk-high`.
-pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> Result<Labels> {
+pub(crate) fn judge<M: Borrow<Message>>(
+    doc: &Value,
+    t: Target<'_>,
+    full: &str,
+    now: &Read<'_, M>,
+) -> Result<Labels> {
     ensure!(
         schema::accepts("doc.forge.risk.v1", doc) && doc["repo"] == t.repo && doc["pr"] == t.pr,
         "invalid risk evidence"
@@ -496,6 +503,7 @@ pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> R
     if let Some(m) = now
         .events
         .iter()
+        .map(Borrow::borrow)
         .find(|m| m.place.seq > through && begins(m, t, &about))
     {
         anyhow::bail!("risk evidence is older than EVT {}", m.place.seq);

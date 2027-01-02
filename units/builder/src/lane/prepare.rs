@@ -270,8 +270,13 @@ impl Lane {
         };
         let main = main.as_str();
         let proof = matches!(purpose, "gate" | "ready");
-        let judge = (repo == crate::unit::HOME && purpose != "main")
-            .then(|| self.judge(&ws, main, programs))
+        // A build of purpose `main` runs no built-in check.
+        let installed = match purpose {
+            "main" => None,
+            _ => self.installed_checks(repo)?,
+        };
+        let judge = (installed.as_ref())
+            .map(|installed| self.judge(&ws, main, programs, installed))
             .transpose()?;
         let train = if let Some(judge) = judge.as_ref().filter(|_| proof) {
             let tip = (purpose == "gate" && sha == head).then_some((head, meta.issue));
@@ -608,7 +613,7 @@ impl Lane {
                 .git(&ws.src, &["merge-base", "--is-ancestor", main, "HEAD"])
                 .is_ok_and(|out| out.ok)
         {
-            self.ready_key(b, main, &self.checks_choice(repo, programs)?)
+            self.ready_key(b, main, &self.checks_choice(installed.as_ref(), programs))
         } else {
             None
         };

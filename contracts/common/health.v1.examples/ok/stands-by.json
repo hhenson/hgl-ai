@@ -1,0 +1,13 @@
+{
+  "unit": "state",
+  "version": "3.0.0",
+  "id": "state-2",
+  "standby": true,
+  "checks": [
+    {
+      "name": "picture",
+      "level": "ok",
+      "detail": "reads beside the writer"
+    }
+  ]
+}

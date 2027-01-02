@@ -1,6 +1,8 @@
 //! `READY=1` to the service manager that started this process, by v2's `notify_ready`
 //! (`crates/hgl-ai/src/cmd/bridge.rs`): once the service takes its requests and no check
 //! of its health fails. A Windows service reports running at the same point.
+//!
+//! setting Every ready_every: 5s | file | rules: fallback for kit.ready_every
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -125,9 +127,18 @@ pub(super) struct Ready {
 
 impl Ready {
     pub(super) fn new(target: Target, file: Option<PathBuf>, now: crate::Time) -> Self {
+        Self::with_timing(target, file, now, crate::settings::Timing::default())
+    }
+
+    pub(super) fn with_timing(
+        target: Target,
+        file: Option<PathBuf>,
+        now: crate::Time,
+        timing: crate::settings::Timing,
+    ) -> Self {
         Self {
             target,
-            every: Every::new(file, "ready_every", DEFAULT, MOST),
+            every: Every::new(file, "ready_every", DEFAULT, MOST).with_timing(timing),
             again: now,
             trouble: Trouble::default(),
         }

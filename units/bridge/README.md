@@ -423,8 +423,24 @@ has no bridge.
 ## The free room and the trees of the host
 
 `src/host.rs` publishes `evt.bridge.host` at the start and then `host_every_s`
-after each one (#3893). It has a task of its own, with one listing at a time, so a
-slow one delays no turn.
+after each one (#3893). It has a task of its own, with one listing for it at a time,
+so a slow one delays no turn.
+
+No decision of the bridge needs a tree's size: only this event has them, for the
+watcher's disk check. What the bridge itself needs is who has each tree, to free those
+of turns that were cut short. So a start first asks `tree list --local --no-size --json`,
+which walks no tree, and again at each beat of 30 s until a listing was good (#8586).
+The listing with the sizes starts after the first answer, and runs beside any retry. It
+takes minutes on a host with many trees.
+
+Even the quick listing waits for each place that another command of tree has. So until a
+listing has told, a turn that is to start has its own tree alone asked for: a `tree free`
+in the name of a turn that never was frees nothing, and its `in-use` names who is there.
+A turn there that runs no more is freed as one from the listing. Where tree does not say,
+the turn waits, the check `claims` warns, and tree is asked again at each beat until it
+says or a listing has told. An answer that comes after the listing counts for nothing.
+Where tree refuses the question itself (`bad-request`), asking again would not help: that
+is logged, and the turn starts with no warning in `claims`.
 
 - `trees` is `hgl-ai tree list --local --json`, by the front on the PATH as `roles`
   calls it, without the paths and what the event has no field for.
@@ -436,9 +452,10 @@ slow one delays no turn.
   So does an event that the hub did not confirm, under its id and with no new
   listing until it is `host_every_s` old. One that the contract or the hub refuses
   waits for `host_every_s`.
-- A listing has no limit. Health's `host` warns once it takes longer than
-  `host_every_s`, and otherwise shows the last failure and when the hub last took
-  an event.
+- A listing has no limit. Health's `host` warns once one takes longer than
+  `host_every_s`, or fails: each of the two by itself, with its own command. It also
+  shows when the hub last took an event, and when the listing that measured its sizes
+  began.
 - Not stated: `memcap_gb`, `min_free_gb` (`doc.rules` has it), `bridge`
   (`evt.bridge.up`), power and accounts.
 
@@ -592,7 +609,8 @@ the command that gets past it.
   `doc.bridge.load.<host>`. A bridge is away after three missed signs (`alive.v1`).
 - A wait names the note here that ends it, where one waits at a seat that takes it, and what
   lets that note go: to end the wait would lose the reply. The reply is proven as at its
-  admission. Where the records do not prove it, the text says so and names `bridge end wait`.
+  admission. Where the records do not prove it, the text says why, with the ids that were compared, and
+  names `bridge end wait`. One view lists the builder's and the tester's records once.
   A control seat's or a topic's wait keeps its task's tree until the reply is taken.
 - A note for which the hub shows no cause is `busy`, and its text says so.
 - `--host HOST` keeps only that host and the seats and notes served by it; `--seat SEAT`
@@ -619,6 +637,7 @@ without its group is one of these.
 | A worker with no binding that can run | `notes` | The coordinator binds it again, or `move` |
 | The task's text or the handoff is missing or wrong | `notes` | `hgl-ai state override rebuild` |
 | A wait for a build or a test run | `evt.bridge.seat` `waiting` | Its reply; an `assign` once no try can give a result and no note is owed; else `bridge end wait` |
+| A reply that is not proven | `notes` and `bridge status`, with the reason; the log, once for each note and reason | A later look at the records that proves it; else `bridge end wait` for a build or a test, and `helper_report_s` for a helper's report |
 | A wait for a helper's report | `waiting` | It ends by itself after `helper_report_s` |
 | A turn that does not end | `busy` | Its limits in roles, or `bridge end turn` |
 | The tree is busy, or a round end is owed | `waiting`, the turn's `forge_has` | None is needed: it is tried again, the debt each `debt_retry_s` |
@@ -837,9 +856,12 @@ If the place is still open, the bridge handling `--over` takes it with
 `evt.bridge.fence` before replacing the binding. The fence says nothing
 about the turn's start or end. A Ready that won the place stays published.
 After each reservation the bridge reads again the run and the build that the
-Ready names in `tested`. Where one was replaced or fenced, or has no valid
-record, the Ready is refused with the reason. To find a fenced retry it uses
-the index of the runs that the replies use. At the end of each try one
+Ready names in `tested`. Where one is of another head, was replaced or
+fenced, or has no valid record, the Ready is refused with the reason. So it
+is where the run is no clean release pass of a Ready build that passed, or
+another attempt at it has a result of its own. The same holds for a build that
+is a retry, as where a reply is taken. To find the retries it uses the index of
+the runs and the builds that the replies use. At the end of each try one
 catch-up of the index, with a list where it needs one, shows that no retry is
 missing and that nothing read has changed. Otherwise the bridge reads again.
 It reads at most five times in all for one reservation, then refuses the
@@ -1099,6 +1121,13 @@ The bridge guesses no head.
 
 A turn whose command could not start, as the host has no process or descriptor left or
 the program is not there, ends as `crashed` with that reason in `error`.
+One whose command exits with a failure ends so too. Its `error` is then `roles turn failed:`
+and the `error` of the last line that roles printed, masked, on one line and cut to the 512
+characters of the event; the log says the same. Where roles printed none, the end has no
+`error`. The coordinator counts stated reasons on turns with notes: a reviewer that fails twice
+with the same one is reported and not asked again. An implementor's crash on this path has no
+result and states no `end_head`, so it does not reach that stop even where both start heads
+match.
 
 Both halves of a turn keep the saved binding, head and `can_write`. The end
 of a turn that never prepared is decided with its start in one write: both
@@ -1397,7 +1426,8 @@ A reply is from the builder's or the tester's identity in the contracts' hub
 files (singleton or per host; a host must own the work that it states), is
 addressed to the exact seat, and agrees with the request and with the builder's
 or the tester's record of the work. A reply that the bridge cannot prove stays
-queued and the wait stays. So does a report that cites an open ask for a helper: it
+queued and the wait stays, and `src/refusals.rs` keeps the reason: fixed words and ids, no
+text of a note or a record. So does a report that cites an open ask for a helper: it
 starts no turn before it is proven or the wait is over, at the latest by `helper_report_s`.
 A report cites the ask in `about.ask` or in its body, and only one that does in both is
 proven. A release pass of a Ready build needs `about.head` too, as roles does.
@@ -1414,7 +1444,7 @@ An ask's row keeps `role`, `expected` (`build`, `release` or `custom`), `for` an
 `of_build`; roles does not see them. A successful build that awaits tests keeps
 its wait. A row from before has none of these and is checked against the saved
 request in the record. An admitting turn keeps `claim` until the wait is
-retired, and `matched` by note, which `cmd.roles.turn.v2` states. A topic that
+retired, and `matched` by note, which `cmd.roles.turn.v3` states. A topic that
 takes the reply to its control seat's own ask retires that row under the
 parent's lock. Such an older wait and the topic's own for the same task each let
 the other's reply pass. Each turn is told of the asks

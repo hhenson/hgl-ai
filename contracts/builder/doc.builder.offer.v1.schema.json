@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.builder.offer.<host>: what the host offers for builds, and the builds that wait there, as offer.v1 has it (hgl-ai#8361). The builder of that host writes it. An example is the document's value. No v2 source.",
+  "$ref": "../common/offer.v1.schema.json",
+  "properties": {
+    "kind": {
+      "const": "build"
+    }
+  }
+}

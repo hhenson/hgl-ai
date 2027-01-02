@@ -488,7 +488,7 @@ async fn end_cancels_a_queued_build_even_with_every_slot_taken() {
     r["head"] = "1".repeat(40).into();
     h.doc_create(&key(FIRST), r).await.unwrap();
     worker.dispatch(h.clone(), FIRST.into());
-    let ended = worker.end(h.as_ref(), FIRST).await.unwrap();
+    let ended = worker.end(h.as_ref(), FIRST, None).await.unwrap();
     assert_eq!(ended.value["status"], "not-run");
     assert_eq!(ended.value["not_run_cause"], "ended");
     worker.drained().await;
@@ -510,7 +510,7 @@ async fn an_end_does_not_wait_for_a_build_whose_last_write_failed() {
         .lock()
         .unwrap()
         .extend([running(FIRST), running(SECOND)]);
-    let end = worker.end(h.as_ref(), FIRST);
+    let end = worker.end(h.as_ref(), FIRST, None);
     tokio::pin!(end);
     assert!(end.as_mut().now_or_never().is_none());
     assert!(cancel.is_cancelled());
@@ -624,7 +624,7 @@ async fn a_build_that_its_builder_lost_is_ended_and_asked_again() {
         h.doc_create(&key(FIRST), lost).await.unwrap();
         // The hub is away as the end is stated.
         memory.cut("evt.builder.not_run", 0);
-        let ended = full_hub::with_time(&clock, worker.end(h.as_ref(), FIRST))
+        let ended = full_hub::with_time(&clock, worker.end(h.as_ref(), FIRST, None))
             .await
             .unwrap()
             .value;
@@ -650,7 +650,7 @@ async fn a_build_that_is_being_ended_is_not_dispatched() {
         .await
         .unwrap();
     let ending = memory.gate(&format!("put:{}", key(FIRST)));
-    let end = worker.end(h.as_ref(), FIRST);
+    let end = worker.end(h.as_ref(), FIRST, None);
     let adopt = async {
         ending.reached().await;
         assert!(worker.active.lock().unwrap().contains_key(FIRST));
@@ -903,9 +903,9 @@ async fn an_accepted_build_stays_queued_while_its_owner_cannot_be_read() {
 }
 
 /// A scripted clock that tells how long each wait is, once it is armed.
-struct Waits {
-    clock: hgl_ai_kit::clock::ScriptedClock,
-    armed: tokio::sync::mpsc::UnboundedSender<chrono::Duration>,
+pub(super) struct Waits {
+    pub(super) clock: hgl_ai_kit::clock::ScriptedClock,
+    pub(super) armed: tokio::sync::mpsc::UnboundedSender<chrono::Duration>,
 }
 
 #[async_trait]
@@ -948,7 +948,7 @@ impl Looks {
         let script = crate::lane::scripted::Script::default();
         script.tree.lock().unwrap().list = Some(json!([]));
         let file = root.path().join("host.toml");
-        let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
+        let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nrules_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
         std::fs::write(&file, others).unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a",
             "root":root.path(),"tree":"unused","checks":"unused",
@@ -2374,7 +2374,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let shown = watch.next().await.unwrap();
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","build_limit":"0s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","warm_wait":"300s","absent_for":"2700s","rules_retry":"30s",
-        "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
+        "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","author_wait":"0s","author_late":"1800s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s",
         "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000,"progress_per_minute":4});
     assert_eq!(shown, json!({ "in_force": first, "host_file": first }));
@@ -2392,7 +2392,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let shown = watch.next().await.unwrap();
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","build_limit":"2400s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","ready_placement":false,"ready_ask":"30s","warm_wait":"300s","absent_for":"2700s","rules_retry":"30s",
-        "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
+        "result_retry":"15s","reply_kept":"30s","look_retry":"30s","claim_look":"120s","claim_late":"3600s","author_wait":"0s","author_late":"1800s","left_look":"600s","left_measure":"21600s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s",
         "keep_limit":"86400s","keep_sweep":"60s","transfer_idle":"300s","kept_bytes":68_719_476_736u64,"artifact_cache":16,"reply_refusals":5,"reply_sweep_floor":1000,"progress_per_minute":2});
     assert_eq!(shown, json!({ "in_force": good, "host_file": good }));
@@ -2556,21 +2556,36 @@ async fn the_hub_dates_an_ask_and_not_its_sender() {
     let old = record(FIRST, "not-run");
     h.doc_create(&key(FIRST), old.clone()).await.unwrap();
     let ms = chrono::Duration::milliseconds;
-    for (n, (skew, taken, want)) in [
-        (-90, Some(now - ms(1500)), now - ms(1500)),
-        (90, Some(now - ms(1500)), now - ms(1500)),
+    for (n, (skew, taken, passed, original, want)) in [
+        (-90, Some(now - ms(1500)), false, None, now - ms(1500)),
+        (90, Some(now - ms(1500)), false, None, now - ms(1500)),
         // The hub's clock is ahead of this host's.
-        (-90, Some(now + ms(1500)), now + ms(1500)),
-        (-90, None, now),
+        (-90, Some(now + ms(1500)), false, None, now + ms(1500)),
+        // A copy passed by the kit carries the original's time, or falls back to the copy's.
+        (
+            -90,
+            Some(now - ms(100)),
+            true,
+            Some(now - ms(5000)),
+            now - ms(5000),
+        ),
+        (-90, Some(now - ms(100)), true, None, now - ms(100)),
+        (-90, None, false, None, now),
     ]
     .into_iter()
     .enumerate()
     {
         let id = &format!("20261218-170000-00000{n}");
-        let mut m = message(&json!({}));
-        m.env.time = now + chrono::Duration::minutes(skew);
+        let mut raw = message(&json!({})).to_json();
+        raw["env"]["passed"] = passed.into();
+        let mut place = hgl_ai_kit::Place::new("REQ", 1);
         if let Some(at) = taken {
-            m.place = m.place.with_accepted_at(at);
+            place = place.with_accepted_at(at);
+        }
+        let mut m = Message::decode(raw.to_string().as_bytes(), place).unwrap();
+        m.env.time = now + chrono::Duration::minutes(skew);
+        if let Some(at) = original {
+            m = m.with_original_accepted_at(at);
         }
         let mut r = json!({"purpose":"ready"});
         date(h.as_ref(), &m, &mut r);

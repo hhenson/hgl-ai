@@ -62,10 +62,21 @@ if unfinished "$places"; then
     chown @BRIDGE@:hgl-v3-places "$places"
     chmod @REGISTRY_MODE@ "$places"
 fi
-if [ ! -d "$places" ] || [ -L "$places" ] ||
-    [ "$(group_of "$places")" != hgl-v3-places ] ||
-    [ "$(owner_mode "$places")" != "$bridge @REGISTRY_MODE@" ]; then
-    echo "unsafe task places: $places" >&2
+# Say each condition that the places do not meet.
+wrong=
+add() { wrong="${wrong:+$wrong, and }$1"; }
+if [ -L "$places" ]; then
+    add "it is a link"
+elif [ ! -d "$places" ]; then
+    add "it is not a folder"
+fi
+has_group=$(group_of "$places") || has_group=unknown
+[ "$has_group" = hgl-v3-places ] || add "its group is $has_group, not hgl-v3-places"
+has=$(owner_mode "$places") || has="unknown unknown"
+[ "${has% *}" = "$bridge" ] || add "UID ${has% *} owns it, not $bridge"
+[ "${has#* }" = @REGISTRY_MODE@ ] || add "its mode is ${has#* }, not @REGISTRY_MODE@"
+if [ -n "$wrong" ]; then
+    echo "unsafe task places: $places: $wrong" >&2
     exit 1
 fi
 publish() {
