@@ -42,6 +42,7 @@ pub mod sync;
 pub mod tap;
 mod versions;
 pub mod waits;
+mod want;
 pub mod way;
 
 pub use list::List;

@@ -178,6 +178,42 @@ fn a_child_json_flag_does_not_change_front_diagnostics() {
 }
 
 #[test]
+fn a_literal_json_reason_does_not_change_front_diagnostics() {
+    let root = tempfile::tempdir().unwrap();
+    let args = [
+        "missing",
+        "override",
+        "skip",
+        "m-1",
+        "--reason",
+        "--json",
+        "--request",
+        "-",
+    ]
+    .map(OsString::from);
+    let reply = dispatch(root.path(), &args, |_| panic!("unknown group ran")).unwrap();
+    assert_eq!(reply.code, 1);
+    assert!(reply.stdout.is_empty());
+    assert!(reply.stderr.contains("missing"));
+
+    let mut args = args.to_vec();
+    args.push("--json".into());
+    let reply = dispatch(root.path(), &args, |_| panic!("unknown group ran")).unwrap();
+    assert_eq!(reply.code, 1);
+    let result: Value = serde_json::from_str(&reply.stdout).unwrap();
+    assert_eq!(result["error"], "unknown group");
+
+    let args = [
+        "missing", "override", "skip", "m-1", "--reason", "--", "--json",
+    ]
+    .map(OsString::from);
+    let reply = dispatch(root.path(), &args, |_| panic!("unknown group ran")).unwrap();
+    assert_eq!(reply.code, 1);
+    let result: Value = serde_json::from_str(&reply.stdout).unwrap();
+    assert_eq!(result["error"], "unknown group");
+}
+
+#[test]
 fn malformed_manifest_returns_a_help_diagnostic_without_partial_groups() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

@@ -33,7 +33,7 @@ its standard input, which has no limit on a remote host as a command line has.
 Each build still proves its own checkout.
 
 Everything else ends as not run with the cause `invalid-request`: another
-unit, a change that `checks change` refuses, one without a file, and an answer
+unit, a change that `checks change` refuses (unless that program is outdated, see below), one without a file, and an answer
 that names no areas. `iterate`, `custom`, `artifact` and `release` builds and
 other repositories have no such rule. Ready keys from before it (`ready.v2`)
 answer no gate.
@@ -47,6 +47,8 @@ installed `checks` knows the rules of its last update only.
 - **Which program:** the newest passed artifact of `units/checks` on this host whose version
   that main holds. If there is none, the installed one (`checks`, `remote.checks`).
   The installed one also judges where the commit in the `version` of its `health` is a newer version of main than that artifact.
+  That `version` counts also where a check of its health fails, on this host and over SSH.
+- **A copy for each build** (#8601): the builder copies the installed program first and reads its digest and health from that copy, which the steps also run, so an update or rollback meanwhile reaches the next build only. When the installed program is absent, a usable landed artifact still judges.
 - **Why not built from the tree:** the artifact was built from main and is there already, and
   its change passed its tests. A build of it would add a compile of the kit to the first
   build after each landing, and could fail for a reason of the host.
@@ -56,6 +58,8 @@ installed `checks` knows the rules of its last update only.
   The installed one counts as outdated while its `version` names no commit.
   A landing of the kit that only refreshed the lock of `units/checks` is no version: it builds no artifact.
   What it finds in a change is no verdict: the step and the build end as not run, and the reason names the program and main's version.
+  This holds for a built-in check and for a step of the recipe whose whole command is `"$HGL_AI_CHECKS" CHECK ...` with plain arguments.
+  A retry that reaches its limit without an exit leaves the finding of the first attempt, which is no verdict then either (#8488).
   The same goes for a refusal of `checks change` before the steps, which then is no `invalid-request`.
   A pass stays a pass.
   Past it: build the artifact of `checks` on that host, or install a program that names its commit.

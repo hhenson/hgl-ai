@@ -477,8 +477,12 @@ async fn a_quick_recipe_step_alone_has_the_checks_program() {
     .await;
     assert_eq!(row["proof"], "compiled", "{row}");
     assert_eq!(row["planned"], json!(["layers", "compile"]));
-    let checks = site.worker.lane.cfg.checks.display().to_string();
-    assert_eq!(*seen.lock().unwrap(), [Some(checks)]);
+    let seen = seen.lock().unwrap();
+    let [Some(checks)] = &seen[..] else {
+        panic!("{seen:?}");
+    };
+    // The build's own copy of the installed one.
+    assert!(checks.ends_with("/checks/hgl-ai-checks"), "{checks}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1384,6 +1388,146 @@ async fn a_hanging_health_ends_with_the_gate_that_looks_for_a_ready_result() {
     let gate = gate(&site, FIRST, "demo");
     let look = site.worker.ready_gate(site.h.as_ref(), &gate);
     stops_as_a_writer(&site, &site.script.health, look).await;
+}
+
+/// hgl-ai#8601: digest, health and execution come from one snapshot of the installed checks
+/// program. Neither an update and rollback around health nor a missing source that reappears
+/// during health can mix executables or hand a missing copy to a build.
+#[tokio::test(start_paused = true)]
+async fn an_update_of_the_installed_checks_does_not_reach_a_prepared_build() {
+    use crate::driver::known::CHECKS_ENV;
+    use crate::lane::scripted::HEAD;
+    use crate::unit::HOME;
+    let site = kit().await;
+    let lane = &site.worker.lane;
+    let installed = lane.cfg.checks.clone();
+    let gate = gate(&site, FIRST, "demo");
+    let prepare = || lane.prepare(&gate, &[], &Cancel::default());
+    let outdated = json!({"version": "1 (111111111111)"}).to_string();
+    let current = json!({"version": format!("1 ({HEAD:.12})")}).to_string();
+
+    // An update after preparation does not reach the prepared copy.
+    fs::write(&installed, &outdated).unwrap();
+    let job = prepare().unwrap();
+    fs::write(&installed, &current).unwrap();
+    let (_, path) = job.opts.env.iter().find(|(k, _)| k == CHECKS_ENV).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), outdated);
+    assert_eq!(
+        job.opts.main.as_ref().unwrap().outdated.as_deref(),
+        Some(HEAD)
+    );
+    assert!(lane.free(&job.tree_key, FIRST).unwrap());
+
+    // Update to current during health and rollback to outdated: both selection and reuse keep
+    // the snapshot's digest and outdated version, never treating outdated as current.
+    fs::write(&installed, &outdated).unwrap();
+    let swap = {
+        let installed = installed.clone();
+        let current = current.clone();
+        move || fs::write(installed, current).unwrap()
+    };
+    *site.script.health.lock().unwrap() = Some(Box::new(swap));
+    let job = prepare().unwrap();
+    fs::write(&installed, &outdated).unwrap();
+    let main = job.opts.main.as_ref().unwrap();
+    assert_eq!(main.outdated.as_deref(), Some(HEAD), "{}", main.judge);
+    assert!(main.judge.contains("1 (111111111111)"), "{}", main.judge);
+    let (_, path) = job.opts.env.iter().find(|(k, _)| k == CHECKS_ENV).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), outdated);
+    assert!(lane.free(&job.tree_key, FIRST).unwrap());
+
+    // Ready reuse inspects a snapshot too, so a swap during health still matches the snapshot.
+    let swap = {
+        let installed = installed.clone();
+        let current = current.clone();
+        move || fs::write(installed, current).unwrap()
+    };
+    *site.script.health.lock().unwrap() = Some(Box::new(swap));
+    let seen = lane.installed_checks(HOME).unwrap().unwrap();
+    fs::write(&installed, &outdated).unwrap();
+    assert_eq!(seen, lane.installed_checks(HOME).unwrap().unwrap());
+
+    // The next build after an update sees the current program.
+    fs::write(&installed, &current).unwrap();
+    let job = prepare().unwrap();
+    let main = job.opts.main.as_ref().unwrap();
+    assert_eq!(main.outdated, None, "{}", main.judge);
+    let (_, path) = job.opts.env.iter().find(|(k, _)| k == CHECKS_ENV).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), current);
+    assert!(lane.free(&job.tree_key, FIRST).unwrap());
+
+    // A missing source that would reappear during health fails preparation with a host error,
+    // never leaving a nonexistent copy for checks change (WrongTarget).
+    fs::remove_file(&installed).unwrap();
+    let recover = {
+        let installed = installed.clone();
+        let current = current.clone();
+        move || fs::write(installed, current).unwrap()
+    };
+    *site.script.health.lock().unwrap() = Some(Box::new(recover));
+    let why = prepare().err().expect("missing installed checks");
+    assert!(!why.is::<crate::lane::WrongTarget>(), "{why:#}");
+    assert!(why.to_string().contains("cannot copy"), "{why:#}");
+    assert!(lane.installed_checks(HOME).is_err());
+    assert!(
+        site.worker
+            .ready_gate(site.h.as_ref(), &gate)
+            .await
+            .is_err()
+    );
+
+    // With a current landed artifact present and the installed file absent, both Ready and
+    // gate prepare with the landed artifact (bypassing reuse instead of failing on copy).
+    let landed = crate::lane::Landed {
+        version: HEAD.into(),
+        build: SECOND.into(),
+    };
+    let packed = lane
+        .cfg
+        .root
+        .join("artifacts")
+        .join(SECOND)
+        .join("pack/bin/hgl-ai-checks");
+    fs::create_dir_all(packed.parent().unwrap()).unwrap();
+    fs::write(&packed, &current).unwrap();
+    let mut artifact = record(SECOND, "pass");
+    artifact["repo"] = HOME.into();
+    artifact["unit"] = "checks".into();
+    artifact["purpose"] = "artifact".into();
+    artifact["host"] = lane.cfg.host.clone().into();
+    artifact["platform"] = lane.exec.platform().as_str().into();
+    artifact["arch"] = lane.arch.clone().into();
+    artifact["version"] = HEAD.into();
+    site.h.doc_create(&key(SECOND), artifact).await.unwrap();
+    assert!(
+        site.worker
+            .ready_gate(site.h.as_ref(), &gate)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    site.script
+        .kit
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut ready = gate.clone();
+    ready["purpose"] = "ready".into();
+    ready["asked"]["request"]["body"]["purpose"] = "ready".into();
+    for (req, expect_ready_key) in [(&ready, false), (&gate, false)] {
+        let job = lane
+            .prepare(req, std::slice::from_ref(&landed), &Cancel::default())
+            .unwrap();
+        let main = job.opts.main.as_ref().unwrap();
+        assert_eq!(main.program.as_ref(), Some(&landed));
+        assert_eq!(main.outdated, None);
+        assert_eq!(job.ready_key.is_some(), expect_ready_key);
+        let (_, path) = job.opts.env.iter().find(|(k, _)| k == CHECKS_ENV).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), current);
+        assert!(lane.free(&job.tree_key, FIRST).unwrap());
+    }
+
+    fs::write(&installed, &current).unwrap();
+    let job = prepare().unwrap();
+    assert!(lane.free(&job.tree_key, FIRST).unwrap());
 }
 
 /// hgl-ai#8061. It was 101 for each build with 12 members, and 297 with 40. Each member

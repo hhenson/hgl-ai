@@ -59,8 +59,23 @@ fn some_of(members: &[Admission]) -> String {
 impl Lander {
     /// Return true when the queue changed. Do not publish any more status
     /// from that look after recording a refusal or selecting a new probe.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn isolate(
+    pub(super) fn isolate<'f, 'a: 'f>(
+        &'f self,
+        s: &'f Settings,
+        r: &'f Repo,
+        remote: &'f Remotes,
+        gate: &'f TrainGate,
+        train: &'f mut Train,
+        candidates: &'f [Candidate<'a>],
+        probe: Probe,
+    ) -> futures::future::BoxFuture<'f, Result<bool>> {
+        Box::pin(self.isolate_inner(s, r, remote, gate, train, candidates, probe))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn isolate_inner(
         &self,
         s: &Settings,
         r: &Repo,

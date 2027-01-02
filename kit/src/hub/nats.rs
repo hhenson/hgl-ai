@@ -1461,13 +1461,13 @@ impl NatsHub {
 
     /// Some JetStream versions check the expected sequence before looking up the id.
     /// An invalid rollup is rejected after that lookup, so this publish can recover
-    /// a live duplicate receipt without storing an event if the id has expired.
-    async fn duplicate_event_ack(
+    /// a live duplicate receipt without storing anything if the id has expired.
+    async fn probe_duplicate_ack(
         &self,
+        js: &jetstream::Context,
         subject: &str,
         id: &str,
-        expected: u64,
-    ) -> Result<jetstream::publish::PublishAck> {
+    ) -> Result<Option<jetstream::publish::PublishAck>> {
         use std::error::Error as _;
 
         let probe = Publish::build()
@@ -1475,28 +1475,39 @@ impl NatsHub {
             .header("Nats-Rollup", "invalid");
         let conn = &self.conn;
         let what = format!("checking the duplicate receipt for {subject}");
-        let ack = conn
-            .js
+        let ack = js
             .send_publish(subject.to_owned(), probe)
             .await
             .map_err(|e| conn.failed(&what, e))?
             .await;
         match ack {
-            Ok(ack) if ack.duplicate => Ok(ack),
+            Ok(ack) if ack.duplicate => Ok(Some(ack)),
             Err(e)
                 if e.source()
                     .and_then(|source| source.downcast_ref::<jetstream::Error>())
                     .is_some_and(|error| error.error_code() == ErrorCode::STREAM_ROLLUP_FAILED) =>
             {
-                Err(HubError::Conflict {
-                    key: subject.to_owned(),
-                    expected,
-                })
+                Ok(None)
             }
             Err(e) => Err(conn.failed(&what, e)),
             Ok(_) => Err(HubError::Invalid(format!(
                 "{what}: the hub stored the probe"
             ))),
+        }
+    }
+
+    async fn duplicate_event_ack(
+        &self,
+        subject: &str,
+        id: &str,
+        expected: u64,
+    ) -> Result<jetstream::publish::PublishAck> {
+        match self.probe_duplicate_ack(&self.conn.js, subject, id).await? {
+            Some(ack) => Ok(ack),
+            None => Err(HubError::Conflict {
+                key: subject.to_owned(),
+                expected,
+            }),
         }
     }
 
@@ -2062,31 +2073,62 @@ impl NatsHub {
             }
             DocWrite::Delete(_) => None,
         };
+        let js = context(&conn.client, conn.doc_wait);
+        let publish_subject = kv_publish_subject(&store, API_PREFIX, key);
         // Recheck after each pause, before sending the conditional write.
         loop {
+            let candidate = crate::hub::new_id();
+            // Preserve previously valid documents that exactly fill MAX_DOC_BYTES
+            // with only the CAS header: omit Nats-Msg-Id when adding it would
+            // exceed the bucket limit, and do not blindly retry if its reply is lost.
+            let write_id = value
+                .as_ref()
+                .is_none_or(|bytes| {
+                    bytes.len() + doc_put_header_bytes(revision, Some(&candidate)) <= MAX_DOC_BYTES
+                })
+                .then_some(candidate);
+            let mut publish = Publish::build().expected_last_subject_sequence(revision);
+            if let Some(id) = &write_id {
+                publish = publish.message_id(id.as_str());
+            }
+            publish = match &value {
+                Some(bytes) => publish.payload(bytes.clone().into()),
+                None => publish
+                    .header("KV-Operation", "PURGE")
+                    .header("Nats-Rollup", "sub"),
+            };
             let mut attempts = 0;
-            let written = conn
-                .document(&subject, || {
-                    attempts += 1;
-                    async {
-                        if !conn.connected() {
-                            return Err(conn.away(format!("disconnected before writing {name}")));
-                        }
-                        check_write_line(name, line, connects(conn))?;
-                        let written = match &value {
-                            Some(bytes) => store.update(key, bytes.clone().into(), revision).await,
-                            None => store
-                                .purge_expect_revision(key, Some(revision))
-                                .await
-                                .map(|()| 0),
-                        };
-                        written.map(Revision).map_err(|e| match e.kind() {
-                            kv::UpdateErrorKind::WrongLastRevision => conflict(),
+            let mut send_once = || {
+                attempts += 1;
+                let publish = publish.clone();
+                async {
+                    if !conn.connected() {
+                        return Err(conn.away(format!("disconnected before writing {name}")));
+                    }
+                    check_write_line(name, line, connects(conn))?;
+                    let ack = js
+                        .send_publish(publish_subject.clone(), publish)
+                        .await
+                        .map_err(|e| conn.failed(&format!("writing {name}"), e))?
+                        .await;
+                    ack.map(|ack| Revision(if value.is_some() { ack.sequence } else { 0 }))
+                        .map_err(|e| match e.kind() {
+                            PublishErrorKind::WrongLastSequence => conflict(),
                             _ => conn.failed(&format!("writing {name}"), e),
                         })
-                    }
+                }
+            };
+            let written = if write_id.is_some() {
+                conn.document(&subject, send_once).await
+            } else {
+                let wait = conn.doc_wait.unwrap_or(conn.recovery.limit);
+                conn.guarded(&subject, async {
+                    tokio::time::timeout(wait, send_once())
+                        .await
+                        .map_err(|_| conn.away(format!("{subject}: no answer in {wait:?}")))?
                 })
-                .await;
+                .await
+            };
             // A sweep may have removed the deletion marker. Only a definite
             // refusal on the first send permits a new condition. Never follow
             // a newer marker, or change the condition after a lost answer.
@@ -2098,9 +2140,103 @@ impl NatsHub {
                 revision = 0;
                 continue;
             }
-            return written;
+            let Err(err @ HubError::Conflict { .. }) = written else {
+                return written;
+            };
+            if attempts == 1 {
+                return Err(err);
+            }
+            let Some(write_id) = write_id else {
+                return Err(err);
+            };
+            check_write_line(name, line, connects(conn))?;
+            // An earlier send can be what moved the document on. Check the hub's
+            // duplicate index first (recovers this write's exact revision even
+            // after a later overwrite within the window), then the live entry's
+            // message id for an answer lost longer than the duplicate window.
+            let recovered = conn
+                .document(&subject, || async {
+                    if !conn.connected() {
+                        return Err(conn.away(format!("disconnected before checking {name}")));
+                    }
+                    check_write_line(name, line, connects(conn))?;
+                    self.probe_duplicate_ack(&js, &publish_subject, &write_id)
+                        .await
+                })
+                .await?;
+            check_write_line(name, line, connects(conn))?;
+            if let Some(ack) = recovered {
+                tracing::info!(name, "the hub has the write whose answer was lost");
+                return Ok(Revision(if value.is_some() { ack.sequence } else { 0 }));
+            }
+            let live = conn
+                .last_for_subject(&store.stream_name, &format!("$KV.{bucket}.{key}"))
+                .await?;
+            let live = live
+                .as_ref()
+                .map(|m| (Revision(m.sequence), msg_id(&m.headers)));
+            let landed = resolve_readback(
+                name,
+                line,
+                connects(conn),
+                live,
+                Revision(revision),
+                &write_id,
+                err,
+            )?;
+            tracing::info!(name, "the document has the write whose answer was lost");
+            return Ok(if value.is_some() { landed } else { Revision(0) });
         }
     }
+}
+
+/// Header bytes JetStream counts against `MAX_DOC_BYTES` for a conditional
+/// document put with `Nats-Expected-Last-Subject-Sequence` and optional `Nats-Msg-Id`.
+fn doc_put_header_bytes(revision: u64, write_id: Option<&str>) -> usize {
+    let cas = b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: \r\n\r\n".len()
+        + revision.checked_ilog10().unwrap_or(0) as usize
+        + 1;
+    let id = write_id.map_or(0, |id| b"Nats-Msg-Id: \r\n".len() + id.len());
+    cas + id
+}
+
+fn kv_publish_subject(store: &kv::Store, api_prefix: &str, key: &str) -> String {
+    let mut subject = String::new();
+    if store.use_jetstream_prefix {
+        subject.push_str(api_prefix);
+        subject.push('.');
+    }
+    subject.push_str(store.put_prefix.as_ref().unwrap_or(&store.prefix));
+    subject.push_str(key);
+    subject
+}
+
+/// The revision of a write at `after` whose answer was lost, where the document's
+/// latest entry carries this write's unique `Nats-Msg-Id` past `after`.
+fn landed(
+    live: Option<(Revision, Option<&str>)>,
+    after: Revision,
+    write_id: &str,
+) -> Option<Revision> {
+    match live {
+        Some((at, Some(id))) if at > after && id == write_id => Some(at),
+        _ => None,
+    }
+}
+
+/// Verify connection continuity before interpreting a readback, so a reconnect to a
+/// restored bucket never turns an uncertain write into a definite conflict.
+fn resolve_readback(
+    name: &str,
+    line: u64,
+    current_line: u64,
+    live: Option<(Revision, Option<&str>)>,
+    after: Revision,
+    write_id: &str,
+    conflict: HubError,
+) -> Result<Revision> {
+    check_write_line(name, line, current_line)?;
+    landed(live, after, write_id).ok_or(conflict)
 }
 
 fn check_write_line(name: &str, line: u64, current: u64) -> Result<()> {
@@ -4911,6 +5047,46 @@ mod tests {
                 assert_eq!(result, Ok(()));
                 assert_eq!(calls, 2);
             }
+        }
+    }
+
+    #[test]
+    fn a_lost_write_landed_only_where_the_document_has_it() {
+        let (r7, r8) = (Revision(7), Revision(8));
+        let conflict = || HubError::Conflict {
+            key: "doc.u.k".into(),
+            expected: 7,
+        };
+        for (live, want) in [
+            (Some((r8, Some("ours"))), Some(r8)),
+            (Some((r8, Some("theirs"))), None),
+            (Some((r8, None)), None),
+            (Some((r7, Some("ours"))), None),
+            (None, None),
+        ] {
+            assert_eq!(landed(live, r7, "ours"), want, "{live:?}");
+            let resolved = resolve_readback("doc.u.k", 1, 1, live, r7, "ours", conflict());
+            assert_eq!(resolved, want.ok_or_else(conflict), "{live:?}");
+            // A reconnect during readback must be Invalid even for a nonmatching entry.
+            let reconnected = resolve_readback("doc.u.k", 1, 2, live, r7, "ours", conflict());
+            assert!(
+                matches!(reconnected, Err(HubError::Invalid(_))),
+                "{live:?}: {reconnected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn doc_put_header_bytes_matches_wire_headers() {
+        let id = crate::hub::new_id();
+        for rev in [0, 1, 9, 10, 999, u64::MAX] {
+            let cas = format!("NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: {rev}\r\n\r\n");
+            let both = format!(
+                "NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: {rev}\r\nNats-Msg-Id: {id}\r\n\r\n"
+            );
+            assert_eq!(doc_put_header_bytes(rev, None), cas.len(), "{rev}");
+            assert_eq!(doc_put_header_bytes(rev, Some(&id)), both.len(), "{rev}");
+            assert_eq!(both.len() - cas.len(), 47, "{rev}");
         }
     }
 
