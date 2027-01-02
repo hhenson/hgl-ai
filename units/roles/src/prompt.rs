@@ -540,6 +540,7 @@ fn review_draft(
         s,
         "Send one JSON receipt with `hgl-ai note send --kind receipt --body-file -` on stdin. Set verdict to clean or findings, give evidence and state limitations. The bridge publishes it and the forge posts it.\n{receipt}"
     );
+    s.push_str("With verdict findings, add `worst` to the receipt: `P1`, `P2` or `P3`, the severity of the worst finding that stands at this head, also one of an earlier round. P1 blocks the change, P3 is minor and P2 is between them. The author mends what is no P1 and the next head may get no second review, so do not rate a finding lower than it is. Without `worst` the receipt counts as P1. Leave it out of a clean receipt.\n");
     s.push_str("Send a blocked note in place of the receipt only where the review itself has to wait for something else. A fault in the change is a finding.\n");
     s.push_str(include_str!("../skills/waits.md"));
     s.push_str(&crate::open::told(j, limits));
