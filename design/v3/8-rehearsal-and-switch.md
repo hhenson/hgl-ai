@@ -497,7 +497,8 @@ Before step 1 the script runs `hgl-ai install login` again for each login that w
    **A tree without a verified head stays held.** List the exception on the switch
    issue and name the tree on the task issue. Set and verify a task hold before the
    fleet hold can end. A label or issue dependency gives no such protection.
-   The [declared wait contract](../../contracts/README.md#what-a-blocked-task-waits-for) landed in #7239. Persistence in `doc.coordinator.waiting` and waking on landing await #7240.
+   Nor does [what a blocked worker waits for](../../contracts/README.md#what-a-blocked-task-waits-for):
+   that wait ends by itself when what it names is over.
 
    Keep the hold until the work is pushed and read back or the operator gives up the
    tree by name on the issue as in [When v2 goes](#when-v2-goes). For a head beyond
@@ -1066,10 +1067,12 @@ again after a stop, which it does at every upgrade. A stop of days has not been 
 After seven days without a return to v2, remove its stopped services, hub and trees.
 The deletion pass in hgl-ai#2356 removes `crates/` and `recipes/`.
 
-Until hgl-ai#2596 is done, keep the v2 hub, the Windows builder and its timer, with
-their installed command and recipe. After the switch the builder takes only Windows
-builds of `main` for the repository named by that timer. The seven-day removal applies
-to the rest.
+Until v3 builds and tests `main` on Windows for the repository that the Windows builder's
+timer names, and a build and its tests have passed there, keep the v2 hub, that builder and
+its timer, with their installed command and recipe (the architect, hgl-ai#2596, comment
+141266). The work left is hgl-ai#6347, and hgl-ai#3802 for the lane after a landing. The
+close of an issue alone does not end this. After the switch the builder takes only those
+builds of `main`. The seven-day removal applies to the rest.
 
 **A tree is removed only when its work is on the forge.** v3 takes a task up from its
 pushed branch, so a commit that is only in a v2 tree has one copy. The task runs the

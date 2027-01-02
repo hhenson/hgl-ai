@@ -240,7 +240,8 @@ async fn a_closed_change_leaves_the_stack_and_the_others_land() -> Result<()> {
     built_again(Upset::Closed, &[34, 36], &["demo", "builder"]).await
 }
 
-/// The gate under way passes in each case, and is of no use any more. These are left.
+/// The gate under way passes in each case, and is of no use any more. These are left. Only a
+/// move of main waits for it: else its work has its stop, and holds nothing (#8493).
 async fn built_again(by: Upset, prs: &[u64], units: &[&str]) -> Result<()> {
     let (run, _) = on_trains(3).await?;
     let old = requests(&run);
@@ -249,7 +250,8 @@ async fn built_again(by: Upset, prs: &[u64], units: &[&str]) -> Result<()> {
     let run = run.restarted().await?;
     caught_up(&run).await?;
     idle(&run).await;
-    assert_eq!(gates(&run.hub).len(), 3);
+    let more = if by == Upset::Main { 0 } else { units.len() };
+    assert_eq!(gates(&run.hub).len(), 3 + more);
     pass(&run, &old).await?;
     run.until(|hub| gates(hub).len() > 3).await?;
     nothing_landed(&run, &main).await?;
