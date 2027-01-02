@@ -1,7 +1,7 @@
 //! A note of a kind that roles does not know (hgl-ai#8585). No turn can act on it. It ends
 //! with that reason in its result and not as a crash, and the bridge settles the note.
-//! The bridge runs a note of the deputy once more after any end but `clean`, so there it is
-//! `clean` with the reason.
+//! The bridge would run a note of the deputy once more after a first turn that is `blocked`
+//! and published nothing, so there it is `clean` with the reason.
 use crate::redact::single_line;
 use serde_json::{Value, json};
 

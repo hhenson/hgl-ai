@@ -993,7 +993,8 @@ fn the_turn_of_another_role_proposes_no_act() {
     assert_eq!(result["code"], "not-the-deputy", "{result}");
 }
 
-/// hgl-ai#8585: after any other end than `clean` the bridge runs the note once more.
+/// hgl-ai#8585: after a first turn that is `blocked` and published nothing, the bridge would
+/// run the note once more.
 #[test]
 fn an_unknown_kind_ends_clean_and_is_named_in_the_result() {
     let f = Fixture::deputy();

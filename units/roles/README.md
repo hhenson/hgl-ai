@@ -1183,8 +1183,8 @@ without last words does not fail the turn.
 A request with a note of a kind that is not in `consumes` of `unit.toml` starts no model and
 takes no tree (#8585, `src/unknown.rs`). The result is `blocked`, and its `why` names the
 kind. The turn has ended, so the bridge settles the note and does not give it again. The
-deputy's is `clean` with the same `why`: after any other end the bridge runs its note once
-more.
+deputy's is `clean` with the same `why`: after a first turn that is `blocked` and published
+nothing, the bridge would run its note once more.
 
 ## The owner's words to a control seat
 
