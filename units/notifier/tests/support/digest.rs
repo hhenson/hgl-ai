@@ -297,6 +297,40 @@ async fn a_digest_reads_events_by_place_and_does_not_repeat_them() {
         .await;
 }
 
+/// With a row for the level `critical` alone, `high` is in the next digest, once, and what was
+/// told at once is not. No other stall is there.
+#[tokio::test]
+async fn a_hub_store_that_is_not_urgent_is_in_the_digest() {
+    let mut fleet = Fleet::new(&[]).await;
+    let when = json!({ "kind": ["hub_store"], "level": ["critical"] });
+    let row = json!({ "event": "evt.watcher.stall", "when": when });
+    fleet.rule("urgent", json!([row])).await;
+    let mut up = fleet.start().await;
+    for (name, id) in [
+        ("hub-store-file-high", "high"),
+        ("hub-store-file-high", "high-again"),
+        ("disk", "disk"),
+        ("hub-store-file-critical", "critical"),
+    ] {
+        let mut event = example("watcher/evt.watcher.stall.v9", name);
+        event["env"]["id"] = json!(id);
+        fleet.inject(&event);
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        assert_eq!(fleet.item(id).await.is_some(), id == "critical", "{id}");
+    }
+    let now = fleet.attempts.recv().await.unwrap();
+    assert!(now.title.starts_with("stall: hub file store critical"));
+
+    fleet.schedule_tick("tick-digest-1", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-digest-1").await, Handled::Done);
+    assert_eq!(
+        fleet.attempts.recv().await.unwrap().title,
+        "Digest: 1 hub store warning\nHub store:\n\
+         - hub file store high: 70% of 68.7 GB used, grows 2.1 GB an hour, 9h left; \
+         largest: KV_doc_state 21.5 GB, EVT 15.0 GB, KV_doc_forge 9.7 GB"
+    );
+}
+
 /// Restart before delivery keeps the cursor unadvanced and retries once; a later valid tick
 /// while a digest is pending is retained as deferred and materializes on settlement (even
 /// across restarts) without a third tick; restart after `sent` reconciles without duplicating.

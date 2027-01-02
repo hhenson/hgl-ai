@@ -1,9 +1,9 @@
 //! The scheduled digest (hgl-ai#2400, hgl-ai#5319): on an `evt.scheduler.tick` of the
 //! `digest` schedule, reads the events since the last settled digest by place (`event_batch`)
-//! — open `p2` questions (v2's `p2_batch` / `p2_prune`), `evt.lander.landed`, `evt.<unit>.override`
-//! records that were not already delivered as urgent items — together with what
-//! `doc.state.unit.*` holds set aside, writes one `doc.notifier.item.<tick id>`, and advances
-//! [`RECORD`] only once a channel has taken that item.
+//! — open `p2` questions (v2's `p2_batch` / `p2_prune`), `hub_store` of `evt.watcher.stall`,
+//! `evt.lander.landed`, `evt.<unit>.override` records that were not already delivered as urgent
+//! items — together with what `doc.state.unit.*` holds set aside, writes one
+//! `doc.notifier.item.<tick id>`, and advances [`RECORD`] only once a channel has taken that item.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -22,10 +22,11 @@ use crate::{
     },
     notify::Priority,
     redact::bound,
-    release, schema,
+    release, report, schema,
     sender::Queue,
     service::RULES,
     settings::{Settings, Tuning},
+    stall,
     wake::{self, Hold, Waker},
 };
 
@@ -56,7 +57,7 @@ pub const OVERFLOW_PREFIX: &str = "doc.notifier.digest-qs.";
 /// Cap per overflow shard document, safely below the hub's 1 MiB document limit.
 const OVERFLOW_PART_BYTES: usize = 512 * 1024;
 
-const SCAN_FILTERS: [&str; 4] = [QUESTION, ANSWER, LANDED, OVERRIDES];
+const SCAN_FILTERS: [&str; 5] = [QUESTION, ANSWER, LANDED, OVERRIDES, stall::KIND];
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -148,6 +149,11 @@ pub struct Summary {
     pub questions: Vec<Question>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub extra_questions: usize,
+    /// Levels of the hub's store that no row made urgent, a line for each crossing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hub_stores: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub extra_hub_stores: usize,
     #[serde(default)]
     pub landings: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -168,6 +174,8 @@ impl Summary {
     pub fn is_empty(&self) -> bool {
         self.questions.is_empty()
             && self.extra_questions == 0
+            && self.hub_stores.is_empty()
+            && self.extra_hub_stores == 0
             && self.landings.is_empty()
             && self.extra_landings == 0
             && self.overrides.is_empty()
@@ -190,6 +198,11 @@ impl Summary {
     }
 
     fn limit_lists(&mut self, listed: usize) {
+        if self.hub_stores.len() > listed {
+            self.extra_hub_stores += self.hub_stores.len() - listed;
+            self.hub_stores.truncate(listed);
+        }
+
         if self.landings.len() > listed {
             self.extra_landings += self.landings.len() - listed;
             self.landings.truncate(listed);
@@ -217,7 +230,7 @@ impl Summary {
         let mut listed = tuning.digest_listed as usize;
         let questions = tuning.digest_questions as usize;
         self.limit_lists(listed);
-        for line in &mut self.landings {
+        for line in self.hub_stores.iter_mut().chain(&mut self.landings) {
             *line = shown(line, title_chars);
         }
         for ov in &mut self.overrides {
@@ -1444,6 +1457,14 @@ async fn assemble_item(
             .collect()
     };
 
+    let mut hub_stores = Vec::new();
+    for (event_id, told, line) in &scan.hub_stores {
+        // Also where another report of the same crossing was told.
+        if !has_item(hub, event_id).await? && hub.doc_get(told).await?.is_none() {
+            hub_stores.push(line.clone());
+        }
+    }
+
     let mut landings = Vec::new();
     for (event_id, line) in &scan.landings {
         if !has_item(hub, event_id).await? {
@@ -1476,6 +1497,7 @@ async fn assemble_item(
     let aside = read_asides(hub).await?;
     let mut summary = Summary {
         questions,
+        hub_stores,
         landings,
         overrides,
         aside,
@@ -1505,6 +1527,8 @@ struct Scan {
     seen: HashSet<String>,
     p2_order: Vec<String>,
     p2_map: BTreeMap<String, (String, String, String)>,
+    /// The event's ID, the name of the record of a told crossing, and the line.
+    hub_stores: Vec<(String, String, String)>,
     landings: Vec<(String, String)>,
     overrides: Vec<(String, String, String, bool)>,
 }
@@ -1512,6 +1536,17 @@ struct Scan {
 impl Scan {
     fn take(&mut self, m: &Message) {
         let kind = m.env.kind.as_str();
+        if kind == stall::KIND {
+            if m.body["kind"] != stall::HUB_STORE || !report::accepts_event(m) {
+                return;
+            }
+            let told = stall::told_name(&m.body);
+            if self.seen.insert(told.clone()) {
+                let line = stall::hub_store(&m.body);
+                self.hub_stores.push((m.env.id.clone(), told, line));
+            }
+            return;
+        }
         if m.env.v != 1 {
             return;
         }
@@ -1727,6 +1762,8 @@ pub fn render(summary: &Summary, settings: &Settings) -> (String, Priority, Stri
     };
     let single_question = total_questions == 1
         && summary.questions.len() == 1
+        && summary.hub_stores.is_empty()
+        && summary.extra_hub_stores == 0
         && summary.landings.is_empty()
         && summary.extra_landings == 0
         && summary.overrides.is_empty()
@@ -1760,6 +1797,7 @@ pub fn render(summary: &Summary, settings: &Settings) -> (String, Priority, Stri
                 summary
                     .landings
                     .len()
+                    .max(summary.hub_stores.len())
                     .max(summary.overrides.len())
                     .max(summary.aside.len()),
             )
@@ -1788,6 +1826,7 @@ fn within(limits: &Limits, summary: &Summary, single_question: bool) -> String {
         return shown(&title, limits.chars);
     }
     let total_questions = summary.questions.len() + summary.extra_questions;
+    let total_hub_stores = summary.hub_stores.len() + summary.extra_hub_stores;
     let total_landings = summary.landings.len() + summary.extra_landings;
     let listed_overrides: u64 = summary.overrides.iter().map(|o| o.count).sum();
     let total_overrides = listed_overrides + summary.extra_override_count;
@@ -1800,6 +1839,13 @@ fn within(limits: &Limits, summary: &Summary, single_question: bool) -> String {
             "1 p2 question".into()
         } else {
             format!("{total_questions} p2 questions")
+        });
+    }
+    if total_hub_stores > 0 {
+        parts.push(if total_hub_stores == 1 {
+            "1 hub store warning".into()
+        } else {
+            format!("{total_hub_stores} hub store warnings")
         });
     }
     if total_landings > 0 {
@@ -1825,6 +1871,17 @@ fn within(limits: &Limits, summary: &Summary, single_question: bool) -> String {
             lines.push(format!("- {}", shown(question_label(q), limits.chars)));
         }
         let rest = total_questions.saturating_sub(displayed);
+        if rest > 0 {
+            lines.push(format!("and {rest} more"));
+        }
+    }
+    if total_hub_stores > 0 {
+        lines.push("Hub store:".into());
+        let displayed = summary.hub_stores.len().min(limits.listed);
+        for line in summary.hub_stores.iter().take(displayed) {
+            lines.push(format!("- {}", shown(line, limits.chars)));
+        }
+        let rest = total_hub_stores.saturating_sub(displayed);
         if rest > 0 {
             lines.push(format!("and {rest} more"));
         }

@@ -2788,6 +2788,51 @@ async fn each_crossing_of_the_hub_store_is_told_once() {
     assert!(fleet.attempts.try_recv().is_err());
 }
 
+/// Stream names that do not fit in the title follow it whole, in the same message.
+#[tokio::test]
+async fn long_stream_names_of_the_hub_store_are_not_cut() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    let mut event = v9_example("hub-store-file-high", "long-names");
+    let mut names = Vec::new();
+    for (n, size) in ["21.5 GB", "15.0 GB", "9.7 GB"].into_iter().enumerate() {
+        let name = format!("{n}{}", "s".repeat(254));
+        event["body"]["largest"][n]["stream"] = json!(name);
+        names.push(format!("{name} {size}"));
+    }
+    fleet.inject_stall(&event);
+    let sent = fleet.attempts.recv().await.unwrap();
+    let title = "stall: hub file store high: 70% of 68.7 GB used, grows 2.1 GB an hour, 9h left";
+    let want = format!("{title}\nLargest streams: {}", names.join(", "));
+    assert_eq!(sent.title, want);
+}
+
+/// An event that waited in the watcher's outbox for longer than the hub holds one is told, once.
+/// Its record takes no field that the contract does not name.
+#[tokio::test]
+async fn a_late_hub_store_is_told_once() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let mut event = v9_example("hub-store-file-high", "late");
+    event["body"]["since"] = json!("20261218T000000Z");
+    event["body"]["tasks"] = json!("not of this kind");
+    fleet.after(20 * 86_400);
+    fleet.inject_stall(&event);
+    assert_eq!(handled(&mut up, "late").await, Handled::Done);
+    assert!(fleet.attempts.recv().await.is_some());
+    let hub = fleet.notifier();
+    let told = hub.doc_keys(stall::TOLD_PREFIX).await.unwrap();
+    assert_eq!(told.len(), 1);
+    let record = hub.doc_get(&told[0]).await.unwrap().unwrap().value;
+    assert_eq!(record["key"], "hub_store:file:high");
+    assert_eq!(record.get("tasks"), None);
+
+    event["env"]["id"] = json!("late-again");
+    fleet.inject_stall(&event);
+    assert_eq!(handled(&mut up, "late-again").await, Handled::Done);
+    assert_eq!(fleet.item("late-again").await, None);
+}
+
 #[tokio::test]
 async fn a_hub_store_since_no_time_is_refused() {
     let fleet = Fleet::new(&[]).await;

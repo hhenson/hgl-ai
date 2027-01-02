@@ -44,7 +44,7 @@ const MAX_FIELDS_BYTES: usize = 1024;
 const MAX_IDS: usize = 64;
 const GB: u64 = 1_000_000_000;
 const BUCKET: &str = "bucket_size";
-const HUB_STORE: &str = "hub_store";
+pub(crate) const HUB_STORE: &str = "hub_store";
 /// One day: how often a `bucket_size` repeats where the rules have no `bucket_alert_every`.
 const BUCKET_EVERY_SECS: u64 = 86_400;
 /// The watcher counts from its own clock, so its repeat can come this much early.
@@ -574,24 +574,26 @@ pub(crate) fn is_told_once(b: &Value) -> bool {
     matches!(text(b, "kind"), "turns_at_limit" | HUB_STORE)
 }
 
-/// The ID of one crossing. The key of a store's level is the same at each crossing, and `since`
-/// tells these apart. The key of `turns_at_limit` is the host and the turn, but a turn whose end the watcher no
-/// longer has on record can count again, and then reach the number again (ruling on hgl-ai#7400).
-/// `since` tells these apart: the hub took the second end later. Each report of one crossing has
-/// the same. It is no key alone, as two turns can end in one second.
+/// The ID of one crossing, by its key and `since`. The key of a store's level is the same at each
+/// crossing. That of `turns_at_limit` is the host and the turn, but a turn whose end the watcher
+/// no longer has on record can count again, and then reach the number again (ruling on
+/// hgl-ai#7400): the hub took the second end later. Each report of one crossing has the same
+/// `since`. It is no key alone, as two turns can end in one second.
 fn told_id(b: &Value) -> String {
     sha256_hex(format!("{}\0{}", key(b), text(b, "since")).as_bytes())[..16].to_owned()
 }
 
-fn told_name(b: &Value) -> String {
+pub(crate) fn told_name(b: &Value) -> String {
     format!("{TOLD_PREFIX}{}", told_id(b))
 }
 
-/// Whether an event that the hub took at `at` is too late to be told: the hub no longer holds
-/// what it took at the crossing, such as the end of the turn. So no event of a crossing is told that comes after
-/// this, and a record has to outlast only those that came before ([`prune_told`]).
+/// Whether a `turns_at_limit` that the hub took at `at` is too late to be told: the hub no longer
+/// holds the end of the turn that it is about. So no event of a crossing is told that comes after
+/// this, and a record has to outlast only those that came before ([`prune_told`]). A level of the
+/// hub's store is never too late: an event that waited in the watcher's outbox is its only alarm.
 fn is_late(b: &Value, at: Time) -> bool {
-    parse_stamp(text(b, "since")).is_none_or(|since| at - since > Duration::days(HUB_DAYS))
+    text(b, "kind") == "turns_at_limit"
+        && parse_stamp(text(b, "since")).is_none_or(|since| at - since > Duration::days(HUB_DAYS))
 }
 
 async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> {
@@ -599,8 +601,9 @@ async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> 
     // Never before `since`, by which `is_late` judges.
     let at = parse_stamp(text(body, "since")).map_or(now, |since| since.max(now));
     let mut value = json!({ "key": key, "since": body["since"], "at": utc_stamp(at) });
-    if let Some(tasks) = body.get("tasks") {
-        value["tasks"] = tasks.clone();
+    // Another kind can have a field of this name that its schema does not bound.
+    if text(body, "kind") == "turns_at_limit" {
+        value["tasks"] = body["tasks"].clone();
     }
     match hub.doc_create(&told_name(body), value).await {
         Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
@@ -608,8 +611,9 @@ async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> 
     }
 }
 
-/// Delete the records that no event can need. One that is not late came at most `HUB_DAYS`
-/// after `at`, and the hub holds it for as long again, read or not.
+/// Delete the records that no event can need. One of `turns_at_limit` that is not late came at
+/// most `HUB_DAYS` after `at`, and the hub holds it for as long again, read or not. The watcher
+/// reports a level of the hub's store once, so its event came before `at`.
 pub(crate) async fn prune_told(hub: &dyn Hub) -> hub::Result<()> {
     let old = hub.clock().now() - Duration::days(2 * HUB_DAYS);
     for name in hub.doc_keys(TOLD_PREFIX).await? {
@@ -1822,37 +1826,42 @@ pub fn title(on: &str, b: &Value, repeat: bool) -> String {
 }
 
 /// What a channel delivers of a stall: its title within `max` characters. Where the tasks of
-/// `turns_at_limit` do not fit there, they follow whole on a line of their own, as many as a
-/// channel takes with `link` and the longest message of the deputy. The rest is counted, with
-/// the command that shows all. The command of a `train_held` has its own line, whole.
+/// `turns_at_limit` or the streams of `hub_store` do not fit there, they follow whole on a line
+/// of their own, as many as a channel takes with `link` and the longest message of the deputy.
+/// The rest is counted, for tasks with the command that shows all. The command of a `train_held`
+/// has its own line, whole.
 pub(crate) fn message(on: &str, b: &Value, repeat: bool, max: usize, link: &str) -> String {
     let line = title(on, b, repeat);
-    if text(b, "kind") == "train_held" {
-        // One line by its schema. Its spaces can be part of an argument.
-        let command = hgl_ai_kit::redact::redact(text(b, "command"));
-        return format!("{}\nTo go on: {command}", shown(&line, max));
-    }
-    let tasks = b["tasks"].as_array().map(Vec::as_slice).unwrap_or_default();
-    if text(b, "kind") != "turns_at_limit"
-        || tasks.is_empty()
-        || shown(&line, usize::MAX).chars().count() <= max
-    {
+    let (field, heading, show, all): (_, _, fn(&Value) -> String, _) = match text(b, "kind") {
+        "train_held" => {
+            // One line by its schema. Its spaces can be part of an argument.
+            let command = hgl_ai_kit::redact::redact(text(b, "command"));
+            return format!("{}\nTo go on: {command}", shown(&line, max));
+        }
+        "turns_at_limit" => {
+            let all = format!("more, see hgl-ai notifier tasks {}", told_id(b));
+            ("tasks", "Tasks", task_display, all)
+        }
+        HUB_STORE => ("largest", "Largest streams", stream_display, "more".into()),
+        _ => return shown(&line, max),
+    };
+    let items = b[field].as_array().map(Vec::as_slice).unwrap_or_default();
+    if items.is_empty() || shown(&line, usize::MAX).chars().count() <= max {
         return shown(&line, max);
     }
     let mut bare = b.clone();
-    bare["tasks"] = json!([]);
-    let mut out = shown(&title(on, &bare, repeat), max) + "\nTasks: ";
-    let all = format!("more, see hgl-ai notifier tasks {}", told_id(b));
+    bare[field] = json!([]);
+    let mut out = format!("{}\n{heading}: ", shown(&title(on, &bare, repeat), max));
     // With the blank line under the deputy's message, and "and N " before `all`.
     let most = MOST_TEXT_BYTES.saturating_sub(link.len() + SAID_BYTES + 2 + all.len() + 30);
-    for (n, task) in tasks.iter().enumerate() {
-        let task = shown(&task_display(task), usize::MAX);
+    for (n, item) in items.iter().enumerate() {
+        let item = shown(&show(item), usize::MAX);
         let comma = if n == 0 { "" } else { ", " };
-        if out.len() + comma.len() + task.len() > most {
-            out += &format!("{comma}and {} {all}", tasks.len() - n);
+        if out.len() + comma.len() + item.len() > most {
+            out += &format!("{comma}and {} {all}", items.len() - n);
             break;
         }
-        out += &format!("{comma}{task}");
+        out += &format!("{comma}{item}");
     }
     out
 }
@@ -2144,8 +2153,12 @@ fn detail(on: &str, b: &Value) -> String {
     }
 }
 
-/// The streams are last: where the title is cut, they go first.
-fn hub_store(b: &Value) -> String {
+fn stream_display(stream: &Value) -> String {
+    let bytes = stream["bytes"].as_u64().unwrap_or_default();
+    format!("{} {}", text(stream, "stream"), size(bytes))
+}
+
+pub(crate) fn hub_store(b: &Value) -> String {
     let count = |field: &str| b[field].as_u64().unwrap_or_default();
     let (used, limit) = (count("used_bytes"), count("limit_bytes"));
     // Rounded down, so that it never shows a share that is not reached.
@@ -2169,10 +2182,7 @@ fn hub_store(b: &Value) -> String {
         Some(hours) => out += &format!(", {}h left", grouped(hours)),
         None => {}
     }
-    let largest = joined(&b["largest"], |s| {
-        let bytes = s["bytes"].as_u64().unwrap_or_default();
-        format!("{} {}", text(s, "stream"), size(bytes))
-    });
+    let largest = joined(&b["largest"], stream_display);
     if !largest.is_empty() {
         out += &format!("; largest: {largest}");
     }
@@ -2289,6 +2299,8 @@ mod tests {
             (1_250_000, "1.3 MB"),
             (68_719_476_736, "68.7 GB"),
             (1_234_000_000_000, "1,234.0 GB"),
+            // 18,446,744,073.7096 GB.
+            (u64::MAX, "18,446,744,073.7 GB"),
         ] {
             assert_eq!(size(bytes), want);
         }

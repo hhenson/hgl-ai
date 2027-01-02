@@ -79,7 +79,10 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
 - **The hub's store.** `hub_store` (v9) is keyed by `store` and `level`.
   The title has the store, the level, the share used, the limit, the growth in an hour, the hours left and the three largest streams.
   Each crossing is told once, by its key and `since`, and has no reminder: the watcher reports it once, and no document backs it.
-  It has a record in `doc.notifier.stall-told.<digest>` as `turns_at_limit` has, without tasks, and the same 14 and 28 days.
+  It has a record in `doc.notifier.stall-told.<digest>` as `turns_at_limit` has, without tasks, for the same 28 days.
+  However late its event comes, it is told: one that waited in the watcher's outbox is the only alarm.
+  Streams that do not fit in `title_chars` go whole on a second line, as tasks do.
+  A crossing that no `urgent` row matches is in the next digest.
 - **A held train.** `train_held` (v9) is keyed by `repo`, `since`, `spent`, `next` and
   `figure`. Its command follows the title whole, on a line of its own. No tick reminds of it.
 - **Reader checks.** What the schemas of v6 and v9 cannot say is checked here, and an event that breaks it
@@ -109,7 +112,7 @@ A hub that already has a rules document keeps its own rows. `hgl-ai rules set ur
 The health check `urgent` lists the events of the rows, and those that this version does not
 read.
 
-A title is one line, but for the tasks of `turns_at_limit`. It is bounded, with known secrets
+A title is one line, but for the tasks of `turns_at_limit`, the streams of `hub_store` and the command of `train_held`. It is bounded, with known secrets
 and home paths masked, since it leaves the fleet. No context is sent. The link is the question's thread on the console, or else the
 issue or pull request, or else the console.
 
@@ -157,6 +160,7 @@ change later:
 
 - open `p2` questions (`evt.roles.question` of type `ask`), pruning any withdrawn by their
   seat, answered by `evt.owner.answer`, or no longer `open` in `doc.owner.thread.<id>`;
+- levels of the hub's store (`hub_store` of `evt.watcher.stall`), a line for each crossing, and no other stall;
 - landings (`evt.lander.landed`);
 - overrides (`evt.<unit>.override`), counted by unit and way;
 - currently set-aside messages (`aside` of `doc.state.unit.*`, joining multi-part sets and
