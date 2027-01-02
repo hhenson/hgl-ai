@@ -176,7 +176,10 @@
         "order": {
           "enum": []
         }
-      }
+      },
+      "required": [
+        "wanted"
+      ]
     },
     {
       "description": "Rolling or waiting: in progress or awaiting proof, a host or its turn.",

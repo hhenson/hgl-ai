@@ -2502,8 +2502,9 @@ Readers read it fresh instead of recomputing rollout state from `doc.deploy.set`
   (`rolled`, `rolling`, `waiting`, `stalled`, `blocked`), optional `reason`, `way` and
   `order`, and `hosts` (by host name, carrying `installed`, `wanted`, `state`, `reason`,
   `way` and `order`).
-- `rolled` forbids `reason`, `way` and `order` at both unit and host level; `stalled` and
-  `blocked` require `reason`; a `rolling` host requires `order`.
+- `rolled` requires `wanted` at the unit level and forbids `reason`, `way` and `order` at
+  both unit and host level; `stalled` and `blocked` require `reason`; a `rolling` host
+  requires `order`.
 - No hub rights change is needed (`deploy` writes `doc.deploy.>`). `units/deploy/src/unit_plan.rs`
   currently uses the same `doc.deploy.unit.` prefix for internal plan storage; the deploy
   writer task reconciles the two before publishing `doc.deploy.unit.v1`.

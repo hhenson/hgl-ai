@@ -16,6 +16,6 @@
       "name": "queue_stall_seconds",
       "seconds": 180
     },
-    "key": "test-queue-idle:host-b:20261220T120000Z"
+    "key": "test-queue-idle:host-b:20261230T101500Z"
   }
 }
