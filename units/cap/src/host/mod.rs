@@ -48,23 +48,32 @@ mod settings;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use ask::PreviewNested;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use ask::preview_nested_in;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use ask::read_shares_in;
+#[cfg(target_os = "linux")]
+pub(crate) use ask::read_shares_linux;
 pub use ask::{AdmitError, Host, Inside, Nested, Share, WaitNotice, WaitWhy};
 #[cfg(any(target_os = "macos", test))]
 #[doc(hidden)]
 pub use ask::{MacOsDecision, in_sandbox_share, macos_decision};
+pub(crate) use ask::{PreviewNested, summarize_share_names};
 #[cfg(target_os = "linux")]
 pub use ask::{in_sandbox, in_sandbox_v3};
 #[cfg(target_os = "linux")]
 pub(crate) use ask::{preview_nested, unshared};
-pub(crate) use memory::host_ram;
+pub(crate) use memory::{available as host_available, host_ram};
 pub use names::{SandboxAdmission, confined};
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use names::{confined_in, sandbox_admission};
-pub use room::{DEFAULT_HELD_STEP, DEFAULT_HELD_STEP_MIB, Settings};
+pub use room::{
+    Count, DEFAULT_ALONE_PERCENT, DEFAULT_ALONE_WAIT, DEFAULT_GROWTH_LARGEST_PERCENT,
+    DEFAULT_GROWTH_PERCENT, DEFAULT_HELD_STEP, DEFAULT_HELD_STEP_MIB, DEFAULT_SMALL,
+    DEFAULT_SMALL_MIB, Settings,
+};
+pub(crate) use room::{SharesSummary, tenths};
 #[cfg(any(target_os = "macos", test))]
 #[doc(hidden)]
 pub use settings::SharesDir;

@@ -86,10 +86,16 @@ const DEFAULT_CENSUS_RETRIES: u32 = 8;
 /// All `[cap]` host settings in force across Linux and macOS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CapSettings {
+    pub count: crate::host::Count,
     pub total_gib: u32,
     pub count_percent: u32,
     pub reserve_gib: u32,
     pub start_percent: u32,
+    pub growth_percent: u32,
+    pub growth_largest_percent: u32,
+    pub small_mib: u32,
+    pub alone_percent: u32,
+    pub alone_wait: Duration,
     pub block_for: Duration,
     pub recheck: Duration,
     pub report_every: Duration,
@@ -110,10 +116,16 @@ pub(crate) struct CapSettings {
 impl Default for CapSettings {
     fn default() -> Self {
         Self {
+            count: crate::host::Count::Size,
             total_gib: 400,
             count_percent: 40,
             reserve_gib: 20,
             start_percent: 25,
+            growth_percent: crate::host::DEFAULT_GROWTH_PERCENT,
+            growth_largest_percent: crate::host::DEFAULT_GROWTH_LARGEST_PERCENT,
+            small_mib: crate::host::DEFAULT_SMALL_MIB,
+            alone_percent: crate::host::DEFAULT_ALONE_PERCENT,
+            alone_wait: crate::host::DEFAULT_ALONE_WAIT,
             block_for: Duration::from_secs(300),
             recheck: Duration::from_secs(2),
             report_every: Duration::from_secs(60),
@@ -136,14 +148,21 @@ impl CapSettings {
             .census_limit
             .map_or_else(|| "0".to_owned(), crate::format_duration);
         format!(
-            "total_gib={} count_percent={} reserve_gib={} start_percent={} \
+            "count={} total_gib={} count_percent={} reserve_gib={} start_percent={} \
+             growth_percent={} growth_largest_percent={} small_mib={} alone_percent={} alone_wait={} \
              block_for={} recheck={} report_every={} slice_wait={} held_step_mib={} \
              socket_calls={} census_limit={} census_retries={} \
              author_cpu_weight={} author_weight_recheck={} shares_dir={} unit_places={}",
+            self.count.as_str(),
             self.total_gib,
             self.count_percent,
             self.reserve_gib,
             self.start_percent,
+            self.growth_percent,
+            self.growth_largest_percent,
+            self.small_mib,
+            self.alone_percent,
+            crate::format_duration(self.alone_wait),
             crate::format_duration(self.block_for),
             crate::format_duration(self.recheck),
             crate::format_duration(self.report_every),
@@ -167,10 +186,22 @@ impl CapSettings {
 #[derive(Deserialize)]
 #[serde(default)]
 struct RawCapSettings {
+    /// setting: size | file | move: host share counting rule ("size" or "held") #7615
+    count: String,
     total_gib: u32,
     count_percent: u32,
     reserve_gib: u32,
     start_percent: u32,
+    /// setting: 25 | file | move: share of remaining growth held back across running caps #7615
+    growth_percent: u32,
+    /// setting: 100 | file | move: minimum share of the largest running cap growth held back #7615
+    growth_largest_percent: u32,
+    /// setting: 1024 | file | move: expectation threshold skipping the wait line (0 disables) #7615
+    small_mib: u32,
+    /// setting: 50 | file | move: share of expectation available to start alone on the host #7615
+    alone_percent: u32,
+    /// setting: 30m | file | move: how long a cap waits alone for available memory before failing #7615
+    alone_wait: String,
     block_for: String,
     recheck: String,
     report_every: String,
@@ -190,10 +221,16 @@ struct RawCapSettings {
 impl Default for RawCapSettings {
     fn default() -> Self {
         Self {
+            count: crate::host::Count::Size.as_str().into(),
             total_gib: 400,
             count_percent: 40,
             reserve_gib: 20,
             start_percent: 25,
+            growth_percent: crate::host::DEFAULT_GROWTH_PERCENT,
+            growth_largest_percent: crate::host::DEFAULT_GROWTH_LARGEST_PERCENT,
+            small_mib: crate::host::DEFAULT_SMALL_MIB,
+            alone_percent: crate::host::DEFAULT_ALONE_PERCENT,
+            alone_wait: "30m".into(),
             block_for: "300s".into(),
             recheck: "2s".into(),
             report_every: "1m".into(),
@@ -212,6 +249,7 @@ impl Default for RawCapSettings {
 
 impl RawCapSettings {
     fn resolve(self) -> Result<CapSettings, String> {
+        let count = crate::host::Count::parse(&self.count)?;
         if self.total_gib == 0 {
             return Err("cap.total_gib must be at least 1".into());
         }
@@ -220,6 +258,15 @@ impl RawCapSettings {
         }
         if self.start_percent > 100 {
             return Err("cap.start_percent must be at most 100".into());
+        }
+        if self.growth_percent > 100 {
+            return Err("cap.growth_percent must be at most 100".into());
+        }
+        if self.growth_largest_percent > 100 {
+            return Err("cap.growth_largest_percent must be at most 100".into());
+        }
+        if !(1..=100).contains(&self.alone_percent) {
+            return Err("cap.alone_percent must be from 1 to 100".into());
         }
         if self.held_step_mib == 0 {
             return Err("cap.held_step_mib must be at least 1".into());
@@ -245,10 +292,16 @@ impl RawCapSettings {
             .socket_calls
             .map_or(DEFAULT_SOCKET_CALLS, NonZeroU32::get);
         Ok(CapSettings {
+            count,
             total_gib: self.total_gib,
             count_percent: self.count_percent,
             reserve_gib: self.reserve_gib,
             start_percent: self.start_percent,
+            growth_percent: self.growth_percent,
+            growth_largest_percent: self.growth_largest_percent,
+            small_mib: self.small_mib,
+            alone_percent: self.alone_percent,
+            alone_wait: duration("alone_wait", &self.alone_wait, false)?,
             block_for: duration("block_for", &self.block_for, true)?,
             recheck: duration("recheck", &self.recheck, false)?,
             report_every: duration("report_every", &self.report_every, false)?,

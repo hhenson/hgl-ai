@@ -278,6 +278,7 @@ fn run(args: Args) -> std::io::Result<i32> {
     if args.dry_run {
         let plan = hgl_ai_cap::dry_run::inspect(
             &spec,
+            args.expect,
             &soft,
             hgl_ai_cap::dry_run::SandboxInput {
                 profile: args.profile,
