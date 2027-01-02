@@ -604,6 +604,10 @@ pub struct Settings {
     /// Read only by the check of landing rules. Each group has its full gate (#7597).
     #[serde(default)]
     pub(crate) group_proof: BTreeMap<String, GroupProof>,
+    /// Repository for which the builder generates the built-in `checks-*` steps itself.
+    /// setting: none | file | receiver: must match the builder's judge repository
+    #[serde(default)]
+    pub(crate) judge_repository: Option<String>,
     #[serde(default)]
     pub(crate) compile_ahead: BTreeMap<String, CompileAhead>,
     #[serde(default)]
@@ -680,6 +684,13 @@ impl Settings {
                 .keys()
                 .all(|r| hgl_ai_kit::hub::is_repo(r)),
             "invalid name in group_proof"
+        );
+        ensure!(
+            settings
+                .judge_repository
+                .as_deref()
+                .is_none_or(hgl_ai_kit::hub::is_repo),
+            "invalid name in judge_repository"
         );
         ensure!(
             settings
@@ -888,6 +899,10 @@ impl Live {
             line
         } else {
             format!("{line}, group_proof {:?}", settings.group_proof)
+        };
+        let line = match &settings.judge_repository {
+            None => line,
+            Some(repo) => format!("{line}, judge_repository {repo}"),
         };
         let line = if settings.wait_labels.is_empty() {
             line
@@ -1646,5 +1661,23 @@ mod tests {
             let got = w.next_open(t).map(hgl_ai_kit::clock::utc_stamp);
             assert_eq!(got.as_deref(), expected_next, "{hours} at {now}");
         }
+    }
+
+    #[test]
+    fn judge_repository_is_validated_and_live() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let write = |more: &str| std::fs::write(file.path(), format!("{FILE}{more}"));
+        write("")?;
+        let live = Live::open(file.path())?;
+        assert_eq!(live.current().judge_repository, None);
+        assert!(!live.shown().0.contains("judge_repository"));
+        write("judge_repository='demo'\n")?;
+        assert_eq!(live.current().judge_repository.as_deref(), Some("demo"));
+        assert!(live.shown().0.contains("judge_repository demo"));
+        assert!(live.shown().1.is_none());
+        write("judge_repository='bad/repo'\n")?;
+        assert_eq!(live.current().judge_repository.as_deref(), Some("demo"));
+        assert!(live.shown().1.unwrap().contains("judge_repository"));
+        Ok(())
     }
 }

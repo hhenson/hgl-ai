@@ -29,6 +29,7 @@
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](gates-ahead.md#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
 | `train_repositories` | [] | opt-in for repository trains with the sole `repository` target and for unit trains with named gate targets, including a single named unit. Unit trains require the coordinated Forge receiver switch described under [shared trains](trains.md#shared-trains-6010) |
 | `group_proof.<repo>` | `full` | `full` or `compile`: the group proof that [the check of landing rules](check-rules.md) takes where no rule sets one. Until #7597 each group still has its full gate, whatever it says |
+| `judge_repository` | none | exact repository name for which the builder generates the built-in `checks-*` steps itself, aligned with the builder and `[receiver].judge_repository`. Elsewhere `compile_ahead.<repo>.checks` requires those steps in the landed recipe |
 | `figures.train_reads` | 4 | maximum simultaneous pull reads per repository during train formation. Use 1 for serial reads |
 | `figures.batch` | 16 | maximum members in a new train. 0 pauses new shared trains of either kind and drains issued work and prior pushes. Individual gates under way can finish |
 | `figures.trains` | 4 | concurrent shared gates across selected repositories. 0 holds fresh trains |

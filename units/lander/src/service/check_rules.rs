@@ -284,11 +284,12 @@ impl Lander {
         let now = self.now();
         let by = msg.env.until.map(|until| now + (until - now) * 3 / 4);
         let rows = scope.iter().map(|repo| {
-            let (edit, file, settings) = (&edit, &file, &settings);
+            let (edit, file, host, settings) = (&edit, &file, &host, &settings);
             async move {
                 let needed = edit.sides(repo).iter().any(Side::reads_plans);
                 let plans = if needed {
-                    let plans = self.landed_plans(settings, file, repo, by).await;
+                    let judge = host.judge_repository.as_deref() == Some(repo.as_str());
+                    let plans = self.landed_plans(settings, file, repo, judge, by).await;
                     plans.map_err(|e| redact(&format!("{e:#}")))
                 } else {
                     Ok(Plans::new())
@@ -306,6 +307,7 @@ impl Lander {
         settings: &Settings,
         file: &Value,
         repo: &str,
+        judge: bool,
         by: Option<Time>,
     ) -> Result<Plans> {
         let (targets, unknown) = targets(file, repo)?;
@@ -320,7 +322,7 @@ impl Lander {
                 .fetch_ref_files(&remotes.forge, MAIN, "refs/hgl/main")
                 .await?
                 .context("main is absent")?;
-            compile_plan::read(&remotes.ws, &main, repo, &targets).await
+            compile_plan::read(&remotes.ws, &main, repo, &targets, judge).await
         };
         let late = async {
             match by {

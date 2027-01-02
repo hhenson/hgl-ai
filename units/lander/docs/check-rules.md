@@ -22,8 +22,8 @@ moves no ref. Only `rules` may ask.
   key says. A target `repository` whose `tests.toml` has a `[release]` needs all
   this for the nightly's steps too.
 - **Checks.** `checks` of `compile_ahead` asks for the built-in `checks-*` steps.
-  The builder makes them for `hgl-ai` alone. The recipe of any other repository
-  has to have steps with those names.
+  The builder makes them for `[lander].judge_repository` alone. The recipe of
+  any other repository has to have steps with those names.
 
 Example: `demo` compiles ahead and its recipe has only `cargo build`. Setting
 `group_proof.demo` from `compile` to `full` is answered with `introduced`:

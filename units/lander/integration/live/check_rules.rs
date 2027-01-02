@@ -67,6 +67,77 @@ async fn an_unreadable_file_hides_no_fault_of_another_target() -> Result<()> {
     Ok(())
 }
 
+/// Targets are read in bounded groups past the 8 MiB Git batch limit, and unused scripts
+/// are never read.
+#[tokio::test]
+async fn bounded_groups_handle_more_than_one_batch_of_large_recipes() -> Result<()> {
+    let rig = change("", None, &["src/b"]).await?;
+    let ws = rig.primary.clone();
+    lands(&ws, BUILD).await?;
+    let pad = "#".repeat(950 * 1024);
+    let suites =
+        format!("{pad}\nrepo='demo'\n[[step]]\nname='x'\nrun='sh x.sh'\ncompile='suites'\n");
+    let build = format!("{pad}\n{BUILD}");
+    let oversized_unused = "#".repeat((1 << 20) + 1);
+    let mut rows = String::from("[github.gate.demo.units]\n");
+    for i in 0..9 {
+        let unit = format!("u{i}");
+        lands_at(&ws, &format!("units/{unit}/unit.toml"), "").await?;
+        let recipe = if i == 8 { &build } else { &suites };
+        lands_at(&ws, &format!("units/{unit}/recipe.toml"), recipe).await?;
+        lands_at(&ws, &format!("units/{unit}/pack.sh"), &oversized_unused).await?;
+        rows += &format!("{unit}={{verdicts=['linux-x86_64']}}\n");
+    }
+    let (fleet, _hub) = set_up(rig, &rows, Work::Pass).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let entry =
+        json!({"at_once":1,"length":2,"keep_seconds":60,"timeout_seconds":60,"checks":false});
+    let proposed = json!({"lander":{
+        "compile_ahead":{"demo":entry},"train_repositories":{"demo":true},
+    }});
+    let row = check(&fleet, json!({}), proposed).await?;
+    let why = "compile_ahead with full proof needs a test executable producer in the landed \
+               plan (u8 on linux-x86_64)";
+    assert_eq!(row["introduced"], json!([why]), "{row}");
+    assert_eq!(row["unavailable"], json!([]), "{row}");
+    running.stop().await?;
+    Ok(())
+}
+
+/// `[lander].judge_repository` exempts that repository from listing the built-in `checks-*`
+/// steps in its landed recipe, and reloads live from the host file.
+#[tokio::test]
+async fn judge_repository_exempts_built_in_checks_from_the_landed_recipe() -> Result<()> {
+    let rig = change("", None, &["src/b"]).await?;
+    let ws = rig.primary.clone();
+    lands(&ws, &format!("{BUILD}compile='suites'\n")).await?;
+    let (fleet, _hub) = set_up(rig, ONLY, Work::Pass).await?;
+    let file = fleet.dir.path().join("host.toml");
+    let base = std::fs::read_to_string(&file)?;
+    std::fs::write(&file, format!("{base}train_repositories=['demo']\n"))?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let entry = |checks: bool| {
+        json!({"lander":{"compile_ahead":{"demo":{
+            "at_once":1,"length":2,"keep_seconds":60,"timeout_seconds":60,"checks":checks,
+        }}}})
+    };
+    let row = check(&fleet, entry(false), entry(true)).await?;
+    let why = "compile_ahead with checks needs the steps checks-change, checks-contracts, \
+               checks-units, checks-literals in the landed recipe";
+    assert_eq!(row["introduced"], json!([why]), "{row}");
+
+    std::fs::write(
+        &file,
+        format!("{base}train_repositories=['demo']\njudge_repository='demo'\n"),
+    )?;
+    let row = check(&fleet, entry(false), entry(true)).await?;
+    for list in ["existing", "introduced", "resolved", "unavailable"] {
+        assert_eq!(row[list], json!([]), "{row}");
+    }
+    running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_rules_edit_is_compared_by_the_landed_recipe_and_moves_nothing() -> Result<()> {
     let rig = change("", None, &["src/b"]).await?;
