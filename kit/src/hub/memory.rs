@@ -696,14 +696,15 @@ impl State {
     }
 
     /// A read of `wanted`, a name or a filter: open to an identity that no limit names;
-    /// else to its own unit's names and what its limits cover. A refusal is kept.
+    /// else to its own unit's names and what its limits cover. A refusal is kept,
+    /// but not of the kit's own watch: what the unit reads is what its tests judge.
     /// `reported` is what a refusal names, where it is not what is checked.
     fn may_read(&mut self, identity: &str, wanted: &str, reported: &str) -> bool {
         let open = self.limits(identity).is_none_or(|limits| {
             unit_of(wanted).is_some_and(|u| self.unit(identity).as_deref() == Some(u))
                 || limits.iter().any(|f| covers(f, wanted))
         });
-        if !open {
+        if !open && super::KIT_WATCH.try_with(|()| ()).is_err() {
             let refusal = (identity.to_owned(), reported.to_owned());
             if !self.refused.contains(&refusal) {
                 self.refused.push(refusal);
@@ -757,6 +758,7 @@ impl MemoryHub {
             identity: identity.to_owned(),
             host,
             playing: false,
+            timing: crate::settings::Timing::default(),
         }
     }
 
@@ -788,7 +790,8 @@ impl MemoryHub {
         self.lock().docs.clear();
     }
 
-    /// Each read that a limit refused: the identity and the name or filter, once each.
+    /// Each read that a limit refused: the identity and the name or filter, once each. The
+    /// kit's own watch of the timing rules is none.
     pub fn refused_reads(&self) -> Vec<(String, String)> {
         self.lock().refused.clone()
     }
@@ -1550,6 +1553,7 @@ pub struct MemoryClient {
     identity: String,
     host: Option<String>,
     playing: bool,
+    timing: crate::settings::Timing,
 }
 
 impl MemoryClient {
@@ -1906,9 +1910,10 @@ impl MemoryClient {
             let made = state.remade.get(&stream).copied();
             (VecDeque::from(now), state.writes.len(), made)
         };
+        let absent = now.is_empty();
         let read = Arc::new((of, stream, what.to_owned()));
         let open = Some((self.hub.clone(), rx, now, from));
-        futures::stream::unfold(open, move |open| {
+        let changes = futures::stream::unfold(open, move |open| {
             let read = read.clone();
             async move {
                 let (of, stream, what) = &*read;
@@ -1949,7 +1954,8 @@ impl MemoryClient {
                 }
             }
         })
-        .boxed()
+        .boxed();
+        super::watch_initial_absence(what, self.hub.clock.now(), absent, changes)
     }
 
     /// The inbox `durable` on the note subjects `filters`, with the inactivity limit
@@ -2077,6 +2083,10 @@ impl MemoryClient {
 
 #[async_trait]
 impl Hub for MemoryClient {
+    fn kit_timing(&self) -> crate::settings::Timing {
+        self.timing.clone()
+    }
+
     fn identity(&self) -> &str {
         &self.identity
     }

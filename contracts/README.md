@@ -21,7 +21,7 @@ Its name on the hub, with its major version:
 | File | `file.<unit>.<name>.v<N>` | `file.release.list.v1` |
 
 A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply.v1`,
-`override.v1`, `override.v2`, `override-record.v1`, `override-part.v1`, `aside.v1`, `health.v1`, `up.v1`, `alive.v1`, `file.unit.v1`,
+`override.v1`, `override.v2`, `override-record.v1`, `override-part.v1`, `aside.v1`, `health.v1`, `up.v1`, `alive.v1`, `offer.v1`, `file.unit.v1`,
 `file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`, `work-pass.v1`, `wait.v1`. A `unit.toml` names ids. The example names of page 5, such as
 `bridge.seat.v1`, are read as ids: `evt.bridge.seat.v1`.
 
@@ -43,7 +43,11 @@ A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply
    than two versions named.
 
 Contracts older than this rule may break 1, 2 and 4; their next change-over brings them
-in line.
+in line. One exception, by the operator's ruling on hgl-ai#8414 (q-0b1599e3):
+`evt.watcher.stall`, and no other id, may stand in four versions, v2, v4, v6 and v9, until
+the hub holds none of the first three. That day is 14 days, the age of the stream `EVT`, after
+the watcher that writes v9 alone is installed. hgl-ai#8518 records the date, deletes the old
+versions and then removes this exception.
 
 Enforced today:
 
@@ -88,7 +92,8 @@ if it is bad as each version.
 JSON Schema 2020-12, in these words only: `type`, `properties`, `required`, `items`,
 `enum`, `const`, `pattern`, `minimum`, `maximum`, `minLength`, `maxLength`, `oneOf`,
 `$ref` (to a file under `contracts/`, by a path relative to the schema),
-`description`, and `additionalProperties` with a schema, for a map: v2's types have
+`description`, `default` (a note: no check reads it and no reader fills it in), and
+`additionalProperties` with a schema, for a map: v2's types have
 maps, and a map stays a map. `$schema` is at the top. Never `additionalProperties:
 false`: a reader ignores what it does not know. Require only what a reader cannot act
 without, so that a later fix is an addition.
@@ -187,6 +192,7 @@ common shapes:
 | `health.v1` | the value: a reply's `value`, or `<command> health --json` |
 | `up.v1` | a whole message: `evt.<unit>.up` |
 | `alive.v1` | the value of `doc.<unit>.alive.<host>` |
+| `offer.v1` | the value of `doc.builder.offer.<host>`, `doc.tester.offer.<host>` or `doc.bridge.offer.<host>` |
 | `file.unit.v1` | the value: `unit.toml` read as JSON |
 | `file.hub.v1` | the value: a `hub.toml` read as JSON |
 | `binding.v1` | the value: a worker's binding, a part |
@@ -1287,6 +1293,83 @@ request for its existing kinds. Existing writers retain their versions for
 their existing purposes. Landing and release readers exclude main runs from
 proof. Scheduling, reporting and monitoring belong to hgl-ai#7595.
 
+### The place of a tested commit on main
+
+`main_place` in the build record and its outcome events orders the tested commits of a
+repository for good, without landing events and without a clock (hgl-ai#8050). A place is
+the number of commits on main's first-parent line from the root up to and with the commit.
+Count on the full history, without grafts or replace refs.
+
+Places compare only on one line. A push straight to main can take it to a tip whose
+first-parent line does not hold the old tip, and a forced push can drop commits. After
+either, a newer commit may have a lower place, so a new line starts, and a line only goes
+forward. A push of several commits whose first-parent line holds the old tip stays on the
+line. The builders of all hosts share `doc.builder.main-line.v1`, one per repository, and
+its `line` goes into each record. At each admission, before the build ID is claimed or, for
+a landing, before `doc.builder.main-batch.v1` is created, the builder reads it, then fetches
+and observes the primary's main, in this order, and compares the observed tip with the
+stored one:
+
+| The observed tip | The document |
+| --- | --- |
+| No document yet | Create it with a new `line` ID, the observed tip and its place |
+| Is the stored tip | Stays. The place counts on the stored `line` |
+| Has the stored tip on its own first-parent line | Same `line`, with the observed tip and its place |
+| Any other, also one behind the stored tip | A new `line` ID, the observed tip and its place |
+
+- No row takes a tip observed before that read. Main may have moved back since, and another
+  builder may have started a new line on which that tip never was.
+- The tip observed then is `main_head`. Check the membership of `head` against it, and refuse
+  as above if that fails: a forced push may have dropped `head` since an earlier look. A
+  landing then gets no claim.
+- Each write is by revision. If it fails or its answer is lost, begin again with the read, and
+  observe main again after it. Where a line starts, take another new ID.
+- The place is part of the admission. An exact replay returns it as stored, and nothing adds
+  or changes it later. Each outcome event copies it from the record.
+- For a landing the claim is the admission. It holds `main_head` and `main_place`, and each
+  build record of the batch copies both, also where another host resumes it later. Where the
+  claim has no `main_place`, its records have none.
+- If the history or the document cannot be read or written, the build goes on without
+  `main_place`. A missing place never refuses or holds a build; only failed membership does.
+  A landing for which main itself cannot be read stays undecided, as below.
+
+`main_place.main_head` is always there. `main_place.head` is left out where the head came in
+by another parent of a merge: such a head is on main but has no place on the line. Where
+`head` and `main_head` are the same commit, both places are there and equal.
+
+**Order.** A reader takes `main_place` from `doc.builder.build.v5`, `doc.builder.build.v6` or
+their outcome events. For a test result it takes that of the build that the result names. Any
+record of the same repository and line may give a commit's place.
+
+| Two different commits of a repository | Order |
+| --- | --- |
+| Both have a place on one line | The higher place is newer |
+| One has none, and the other's place is that of the first's `main_head` or higher, on one line | The one without a place is older |
+| Any other | Unknown |
+
+These are faults, and the order of those records is unknown: a `head` above its `main_head`,
+one place for two commits of a line, two places for one commit of a line, and no `head` place
+where `head` is `main_head`. Show unknown as such, and never settle it by the time of a
+request, the order of arrival or a build ID. A test of an older commit that ends after that
+of a newer one changes nothing: the newer stays the newest tested.
+
+**Lag.** The reader takes main's current line from `doc.builder.main-line.v1`. For a commit
+with a place on that `line`, the document's `place` less the commit's is the number of
+commits that main gained after it, up to the document's `tip`. For a head without a place,
+count from its own `main_head` on that line, which gives a lower bound. The lag counts
+commits, also those pushed without a landing, so it is no number of landings. No builder may
+have seen what came after that tip: call the lag "at least", as of that tip, unless main is
+known to stand there still.
+
+Subtract only if the document's `place` is at or above each place in the record. A document
+read before the build was admitted may be behind: read it again. The lag to today's main is
+unknown where the document is still behind or cannot be read, without `main_place`, for a
+commit placed only on an earlier line, and for a record with a fault named above.
+
+**Rollout.** The field is optional, so the versions stay, and a record without it is valid
+with its order unknown. The readers of hgl-ai#7984 and hgl-ai#7985 take it before the
+builder's main writes are switched on.
+
 ### Automatic main runs after a landing
 
 A landing alone authorizes nothing, and the lander never sends `req.builder.run.v4`:
@@ -1490,6 +1573,89 @@ tree, no round end, and a new session. The note gives the controller no new righ
    `evt.coordinator.decision.v2` take a decision without an issue and make no task of it.
 3. The coordinator publishes the decision and sends the note (hgl-ai#7984). Until then it
    does neither, since a note sent earlier would only fail its turn.
+
+## The hub's store as a whole
+
+A full store refuses every write, so all units stop at once. `hub_store` of
+`evt.watcher.stall.v9` says so early, for the file store and the memory store each
+(hgl-ai#8414).
+
+**Source.** `/jsz` on the hub's monitor port, at the address `[hub_store] monitor` of the
+host file. It gives the use and the limit of each store and the size of each stream. The
+watcher runs on the hub's host and needs no right on the hub. A store without a limit is not
+judged.
+
+| Level | Reported when | Over when |
+| --- | --- | --- |
+| `high` | the store is at `hub_store_percent` or more | it is below that share |
+| `critical` | it is at `hub_store_critical_percent` or more, or full in less than `hub_store_full_within` | it is below that share and no longer full within that time |
+
+`critical` can come without `high`, where a store below the first share grows fast. The key is
+store and level, so a store has at most two incidents. Each is reported once and not repeated
+while it holds, also where its figures or the row in `limit` change. No event says that it is
+over: after that, a new crossing is a new event.
+
+The rows are in `stall_limits` of `doc.rules.v2`. Where one is absent, its default holds:
+
+| Row | Default |
+| --- | --- |
+| `hub_store_percent` | 70 |
+| `hub_store_critical_percent`, above the first | 90 |
+| `hub_store_full_within`; zero: the time left is not judged | 6h |
+| `hub_store_growth_over`, more than zero | 30m |
+
+Growth is the change of the use over the last `hub_store_growth_over`, as bytes in an hour. The
+watcher judges the time left, and works out `hours_left`, by the growth before any rounding.
+`growth_bytes_per_hour` is that growth rounded up to a whole byte, so a store that grows, however
+slowly, has at least 1.
+Until the watcher has figures for that long, also after a restart, `growth_bytes_per_hour` is
+absent, and the time left raises no alarm and ends none. Figures that cannot be read also
+do neither. `hours_left` is there only where the store grows, in whole hours rounded down: 0
+is less than an hour.
+
+The schema cannot say these, so the reader checks them: `largest` has at most three streams,
+largest first, and the second share is above the first, with the default for an absent row. A
+watcher that finds rules with shares in another order takes both defaults. The `reader-bad`
+examples show each.
+
+**The version.** v9 stands alone, as [the version rule](#when-a-version-goes) asks: it has
+each kind of v8, with the same fields, meaning and reader checks (the three sections on v6, v7
+and v8 above), and refers to no older version. No unit writes v7 or v8, so the hub holds
+neither: where the rollouts above have a unit read or write one of them, it takes v9, in the
+order below.
+
+**Rollout.** v2, v4, v6 and v9 stand side by side for a time, by the exception beside the
+version rule. Each step is installed before the next one lands.
+
+1. Both readers take v9, with the reader checks of every kind, beside v2, v4 and v6, which the
+   hub still holds. They land in this order, so that no fifth version is ever named:
+   1. The notifier (hgl-ai#8415), the only unit that names v8, takes v9 in its place.
+   2. State (hgl-ai#8426) adds v9. It goes there from v6 and names neither v7 nor v8.
+2. The watcher writes v9 and no other version (hgl-ai#8452), also for a stall recovered from
+   its outbox, and reports `hub_store` (hgl-ai#8402). Its `provides` has v9 and keeps v2, v4
+   and v6. A kind whose own rollout is not done is not reported yet.
+3. 14 days after step 2 the last v2, v4 and v6 have left the stream. Then, by hgl-ai#8518,
+   State and the notifier drop them from `consumes`, after them the watcher from `provides`,
+   and the next contracts change deletes each version that no `unit.toml` names.
+
+Before step 2 too:
+
+- The watcher's card (`design/v3/3-contracts.md`) lists the monitor port under Reads and this
+  stall under Guarantees, and its Never allows the defaults above (hgl-ai#8417).
+- A row of `urgent` in `doc.rules` names `hub_store` with the level `critical`, in the
+  defaults and in the rules in force (hgl-ai#8416). Without it the alarm goes to the digest
+  alone.
+
+What deploy makes of this order:
+
+- It holds a watcher that drops a version from `provides` while an installed or kept reader
+  consumes it. So in step 3 `provides` loses a version after the readers do, and that roll can
+  wait until no reader keeps a version from before.
+- No version of the watcher may provide v9 before step 1 is installed on every host. Once one
+  that does is wanted, deploy holds each reader of v9 until that watcher is installed, and the
+  watcher would go first. Until then nobody provides v9, which holds no reader.
+- To go back from step 2, a new version of the watcher writes the older versions again and
+  keeps v9 in `provides`. The 14 days start again once v9 alone is written.
 
 ## Programs of landed main in a turn
 

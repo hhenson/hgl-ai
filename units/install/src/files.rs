@@ -1,36 +1,37 @@
-use anyhow::{Error, Result};
-fn other(s: &str) -> Error {
-    anyhow::anyhow!("{s}")
-}
+use crate::refusal::Found;
+use anyhow::{Context, Result};
 use rustix::fs::{Mode, OFlags, mkdirat, openat};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+fn private(dir: &File, path: &Path) -> Result<()> {
+    let m = dir.metadata();
+    let m = m.with_context(|| format!("cannot inspect the folder {}", path.display()))?;
+    let found = Found::new(&m).owner(unsafe { libc::geteuid() }).mode(0o700);
+    found.accept("unsafe private folder", path)
+}
 
 pub(super) fn directory(path: &Path, create: bool) -> Result<File> {
     if create {
         match fs::DirBuilder::new().mode(0o700).create(path) {
             Ok(()) => (),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
-            Err(_) => return Err(other("cannot create the private stack directory")),
+            Err(e) => {
+                let why = format!("cannot create the private folder {}", path.display());
+                return Err(e).context(why);
+            }
         }
     }
     let dir = File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)
-        .map_err(|_| other("expected a private stack directory"))?;
-    let m = dir
-        .metadata()
-        .map_err(|_| other("cannot inspect stack directory"))?;
-    if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o777 != 0o700 {
-        return Err(other(
-            "stack directories must be owned by the login user with mode 0700",
-        ));
-    }
+        .with_context(|| format!("cannot open the private folder {}", path.display()))?;
+    private(&dir, path)?;
     Ok(dir)
 }
 
@@ -48,26 +49,37 @@ pub(super) fn read_bounded(file: File, limit: u64) -> std::io::Result<Option<Vec
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
-pub(super) fn read_private(file: File, limit: u64) -> Result<Vec<u8>> {
-    let invalid = || other("invalid private stack file (expected mode 0600)");
-    let m = file.metadata().map_err(|_| invalid())?;
-    if !m.is_file()
-        || m.uid() != unsafe { libc::geteuid() }
-        || m.nlink() != 1
-        || m.mode() & 0o777 != 0o600
-        || m.len() > limit
-    {
-        return Err(invalid());
-    }
-    let bytes = read_bounded(file, limit).map_err(|_| invalid())?;
-    bytes.filter(|b| !b.is_empty()).ok_or_else(invalid)
+/// What the private file `file` holds. `at` is its path, for a message alone.
+pub(super) fn read_private(file: File, at: &Path, limit: u64) -> Result<Vec<u8>> {
+    let m = file.metadata();
+    let m = m.with_context(|| format!("cannot inspect {}", at.display()))?;
+    let found = Found::new(&m).file().owner(unsafe { libc::geteuid() });
+    let found = found.one_link().mode(0o600).at_most(limit);
+    found.accept("unsafe private file", at)?;
+    let bytes = read_bounded(file, limit);
+    let bytes = bytes.with_context(|| format!("cannot read {}", at.display()))?;
+    let bytes = bytes.with_context(|| {
+        let at = at.display();
+        format!("unsafe private file {at}: it has more than {limit} bytes")
+    })?;
+    anyhow::ensure!(
+        !bytes.is_empty(),
+        "unsafe private file {}: it is empty",
+        at.display()
+    );
+    Ok(bytes)
 }
 
-pub(super) fn child_dir(parent: &File, name: &str, create: bool) -> Result<File> {
+/// The private folder at the path `at`, as the entry of its last name in the open `parent`.
+pub(super) fn child_dir(parent: &File, at: &Path, create: bool) -> Result<File> {
+    let name = name_of(at)?;
     if create {
         match mkdirat(parent, name, Mode::RWXU) {
             Ok(()) | Err(rustix::io::Errno::EXIST) => (),
-            Err(_) => return Err(other("cannot create stack CLI directory")),
+            Err(e) => {
+                let why = format!("cannot create the private folder {}", at.display());
+                return Err(e).context(why);
+            }
         }
     }
     let dir = File::from(
@@ -77,20 +89,22 @@ pub(super) fn child_dir(parent: &File, name: &str, create: bool) -> Result<File>
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::empty(),
         )
-        .map_err(|_| other("expected a private stack CLI directory"))?,
+        .with_context(|| format!("cannot open the private folder {}", at.display()))?,
     );
-    let m = dir
-        .metadata()
-        .map_err(|_| other("cannot inspect stack CLI directory"))?;
-    if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o777 != 0o700 {
-        return Err(other("expected stack CLI directory mode 0700"));
-    }
+    private(&dir, at)?;
     Ok(dir)
 }
 
-pub(super) fn read_at(parent: &File, name: &str, limit: u64) -> Result<Vec<u8>> {
-    let file = open_at(parent, name.as_ref()).map_err(|_| other("missing stack CLI file"))?;
-    read_private(file, limit)
+/// The private file at the path `at`, as the entry of its last name in the open `parent`.
+pub(super) fn read_at(parent: &File, at: &Path, limit: u64) -> Result<Vec<u8>> {
+    let file = open_at(parent, name_of(at)?);
+    let file = file.with_context(|| format!("cannot open {}", at.display()))?;
+    read_private(file, at, limit)
+}
+
+fn name_of(at: &Path) -> Result<&OsStr> {
+    at.file_name()
+        .with_context(|| format!("no name in {}", at.display()))
 }
 
 // Closing the last local descriptor is insufficient if a simultaneous
@@ -145,6 +159,87 @@ impl std::ops::Deref for DirectoryLock {
 impl Drop for DirectoryLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::refusal::tests::{chmod, file, place, why};
+
+    #[test]
+    fn a_folder_or_file_that_is_not_private_is_refused_by_its_path() {
+        let (_dir, root, _) = place();
+        let open = directory(&root, false).unwrap();
+        let sub = root.join("sub");
+        child_dir(&open, &sub, true).unwrap();
+        chmod(&sub, 0o750);
+        let said = format!(
+            "unsafe private folder {}: its mode is 0750, not 0700",
+            sub.display()
+        );
+        assert_eq!(why(directory(&sub, true)), said);
+        assert_eq!(why(child_dir(&open, &sub, true)), said);
+
+        let path = root.join("key");
+        file(&path, "s3cret", 0o640);
+        let read = |limit| why(read_at(&open, &path, limit));
+        let at = format!("unsafe private file {}: ", path.display());
+        assert_eq!(
+            read(3),
+            format!("{at}its mode is 0640, not 0600, and it has 6 bytes, more than 3")
+        );
+        file(&path, "", 0o600);
+        assert_eq!(read(3), format!("{at}it is empty"));
+
+        // The path is the caller's own, so a system that tells none of an open file is no loss.
+        let given = Path::new("/given");
+        file(&path, "s3cret", 0o640);
+        for said in [
+            why(read_at(&open, &given.join("key"), 9)),
+            why(read_private(
+                File::open(&path).unwrap(),
+                &given.join("key"),
+                9,
+            )),
+        ] {
+            assert_eq!(
+                said,
+                "unsafe private file /given/key: its mode is 0640, not 0600"
+            );
+        }
+        assert_eq!(
+            why(child_dir(&open, &given.join("sub"), false)),
+            "unsafe private folder /given/sub: its mode is 0750, not 0700"
+        );
+
+        // What the system said stays.
+        let none = root.join("none/below");
+        for (said, at, cause) in [
+            (
+                why(read_at(&open, &root.join("none"), 3)),
+                root.join("none"),
+                "os error 2",
+            ),
+            (
+                why(child_dir(&open, &root.join("none"), false)),
+                root.join("none"),
+                "os error 2",
+            ),
+            (
+                why(child_dir(&open, &path, false)),
+                path.clone(),
+                "os error 20",
+            ),
+            (why(directory(&path, false)), path.clone(), "os error 20"),
+            (why(directory(&none, true)), none.clone(), "os error 2"),
+        ] {
+            assert!(
+                said.starts_with("cannot ") && said.contains(&*at.to_string_lossy()),
+                "{said}"
+            );
+            assert!(said.contains(cause), "{said}");
+        }
     }
 }
 

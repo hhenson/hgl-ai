@@ -595,6 +595,7 @@ fn a_packed_file_leaves_the_limit_of_the_next_one_whole() {
         let dest = root.join(names.concat());
         let target = crate::exec::ArtifactTarget {
             dir: &dest,
+            below: &[],
             kept: &[],
             spent: &mut spent,
             seen: &mut Default::default(),
@@ -647,6 +648,7 @@ fn a_local_copy_that_the_host_fails_is_tried_again() {
         let mut again = Repair(dest.clone(), repaired, 0);
         let target = ArtifactTarget {
             dir: &dest,
+            below: &[],
             kept: &[],
             spent: &mut Default::default(),
             seen: &mut Default::default(),
@@ -718,6 +720,7 @@ fn artifacts_are_regular_files_opened_within_the_workspace() {
         let dest = root.path().join(format!("collected-{daemon}"));
         let target = crate::exec::ArtifactTarget {
             dir: &dest,
+            below: &[],
             kept: &[],
             spent: &mut Default::default(),
             seen: &mut Default::default(),
@@ -741,6 +744,7 @@ fn artifacts_are_regular_files_opened_within_the_workspace() {
         for (kept, new) in [(&kept[..], false), (&[dest.join("other.xml")], true)] {
             let target = crate::exec::ArtifactTarget {
                 dir: &dest,
+                below: &[],
                 kept,
                 spent: &mut Default::default(),
                 seen: &mut Default::default(),
@@ -793,6 +797,7 @@ fn an_artifact_that_is_not_kept_is_named_with_its_size_and_the_limit() {
         };
         let target = crate::exec::ArtifactTarget {
             dir: &root.path().join(dest),
+            below: &[],
             kept: &[],
             spent: &mut spent,
             seen: &mut Default::default(),
@@ -834,6 +839,7 @@ fn an_artifact_that_is_not_kept_is_named_with_its_size_and_the_limit() {
         let patterns = ["out/*.tar".to_owned()];
         let target = crate::exec::ArtifactTarget {
             dir: &root.path().join("odd"),
+            below: &[],
             kept: &[],
             spent: &mut Default::default(),
             seen: &mut Default::default(),

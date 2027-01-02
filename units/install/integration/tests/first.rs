@@ -1,10 +1,7 @@
 //! What the operator does around a first start (hgl-ai#2426): stage a service,
 //! correct it later, and run commands of their own.
 use super::*;
-use crate::{
-    client::{Host, INTERRUPT, Repin, Stage, digest},
-    doctor::ANY_OWNER,
-};
+use crate::client::{Host, INTERRUPT, Repin, Stage, digest};
 use futures::StreamExt;
 use hgl_ai_kit::{About, Deliveries, Level, Reply, Seat};
 use serde_json::json;
@@ -426,7 +423,8 @@ async fn doctor_shows_the_running_hubs_store_against_the_figures_in_force() -> R
 #[cfg_attr(target_os = "macos", ignore = "services with settings are Linux only")]
 async fn the_pinned_policy_follows_the_file_and_no_stage_replaces_it() -> Result<()> {
     let f = Beside::new().await?;
-    ANY_OWNER.set(true);
+    // This login stands for root, and this folder is the last that is checked.
+    fs::set_permissions(f.dir.path(), fs::Permissions::from_mode(0o700))?;
     let policy = f.dir.path().join("landing.toml");
     let new = format!("{LANDING}[github.gate.demo.units.more]\nverdicts=['linux-x86_64']\n");
     let table = |text: &str| {
@@ -948,7 +946,8 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
 async fn real_services() -> Result<()> {
     let bin = PathBuf::from(std::env::var_os("HGL_V3_PROGRAMS").context("use real.sh")?);
     let f = Beside::new().await?;
-    ANY_OWNER.set(true);
+    // This login stands for root, and this folder is the last that is checked.
+    fs::set_permissions(f.dir.path(), fs::Permissions::from_mode(0o700))?;
     copy(Path::new("../../contracts"), &f.base.join("contracts"))?;
     let policy = f.dir.path().join("landing.toml");
     write(&policy, LANDING)?;

@@ -863,7 +863,7 @@ impl Places {
         ))
     }
 
-    #[cfg(test)]
+    /// Wait for the checkout and a place for `r`, which has no record on the hub.
     pub(super) async fn for_build(
         &self,
         r: &Value,

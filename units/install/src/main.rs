@@ -38,6 +38,7 @@ mod plan;
 mod reader;
 mod reads;
 mod receiver;
+mod refusal;
 mod release;
 mod requests;
 mod rights;
@@ -47,6 +48,8 @@ mod sweep;
 pub mod sys;
 #[cfg(test)]
 mod test_dirs;
+#[cfg(test)]
+use refusal::tests::root_of;
 mod tools;
 mod tty;
 mod weight;
@@ -284,6 +287,16 @@ fn error_exit(e: &anyhow::Error) -> ExitCode {
     }
 }
 
+/// What a command says of its failure, with every cause. A cause that can hold a credential is
+/// left out where the error is made, so none is left out here.
+fn failure(e: &anyhow::Error, json: bool) -> String {
+    if json {
+        serde_json::json!({"ok":false,"error":format!("{e:#}")}).to_string()
+    } else {
+        format!("Error: {e:#}")
+    }
+}
+
 fn main() -> ExitCode {
     let Ok(exe) = std::env::current_exe() else {
         return ExitCode::FAILURE;
@@ -308,9 +321,9 @@ async fn cli() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             if json {
-                println!("{}", serde_json::json!({"ok":false,"error":e.to_string()}));
+                println!("{}", failure(&e, json));
             } else {
-                eprintln!("Error: {e}");
+                eprintln!("{}", failure(&e, json));
             }
             error_exit(&e)
         }
@@ -728,7 +741,7 @@ async fn install(args: &[&str]) -> Result<()> {
         ["install", "hub", verb @ ("free" | "stop" | "start")] => {
             let home = home()?;
             let control = |args: &[&str]| linux::control(&home, args);
-            let apart = || components::busy_beside(&sys::RealSystem, &home);
+            let apart = || components::busy_beside(&sys::RealSystem, &root_of(&home), &home);
             return start::hub(verb, control, apart);
         }
         ["install", "policy-pin"] => return whole(client::Host::open()?.repin(&request()?)),

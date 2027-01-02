@@ -639,7 +639,7 @@ fn of_the_fixture() -> bool {
     #[cfg(test)]
     return false;
     #[cfg(not(test))]
-    crate::FIXTURE_KEPT_KEYS
+    crate::SWEEP_CLOCK_AHEAD
 }
 
 /// The service itself.

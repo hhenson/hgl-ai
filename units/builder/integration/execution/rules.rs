@@ -3,6 +3,7 @@ use super::target::{HOME, Home};
 use super::*;
 use crate::driver::known::Main;
 use crate::program::executable;
+use sha2::{Digest as _, Sha256};
 
 const LIST: &str = "units/next/list.toml";
 const PROGRAM: &str = "units/checks/src/rules.txt";
@@ -161,6 +162,138 @@ async fn the_operator_can_go_past_a_landed_program_that_cannot_judge() {
     assert_eq!((&step["exit"], &step["reason"]), (&json!(0), &Value::Null));
 }
 
+/// hgl-ai#8350: this host has no program of the rules that main has. What the older one
+/// finds is no fault of the change, and once the newer one is here it is.
+#[tokio::test]
+async fn an_outdated_program_gives_no_verdict_on_a_change() {
+    let home = Home::with_old_rules().await;
+    let own = "units/demo/list.toml";
+    let older = home.land(&[(PROGRAM, "first\n")]);
+    let head = home.change(&[(own, Some("name\n"))]);
+    let log = |n| {
+        let dir = home.site.worker.lane.log_dir(&id(n)).unwrap();
+        fs::read_to_string(dir.join("checks-literals.log")).unwrap()
+    };
+    let (built, step) = home.rows("ready", &id(0), &head).await;
+    assert_eq!(built["status"], "not-run", "{built}");
+    assert_eq!(step["status"], "not-run", "{step}");
+    // No fault of the request, so it is asked for again.
+    assert_eq!(built["not_run_cause"], Value::Null, "{built}");
+    let why = built["reason"].as_str().unwrap();
+    assert!(
+        why.contains("the installed checks") && why.contains(&older[..12]),
+        "{why}"
+    );
+    assert!(
+        log(0).contains("judged by the installed checks 1, sha256 ")
+            && log(0).contains(", not known"),
+        "{}",
+        log(0)
+    );
+
+    home.built_checks(&id(1), "-").await;
+    let (built, step) = home.rows("ready", &id(2), &head).await;
+    assert_eq!(
+        (&built["status"], &step["status"]),
+        (&json!("fail"), &json!("fail"))
+    );
+    let named = format!("judged by checks {older:.12} of build {}\n", id(1));
+    assert!(log(2).ends_with(&named), "{}", log(2));
+
+    // Main moves on, and that artifact is the older one now.
+    let newest = home.land(&[(PROGRAM, "second\n")]);
+    let head = home.change(&[(own, Some("name too\n"))]);
+    let (built, _) = home.rows("ready", &id(3), &head).await;
+    assert_eq!(built["status"], "not-run", "{built}");
+    let why = built["reason"].as_str().unwrap();
+    assert!(
+        why.contains(&older[..12]) && why.contains(&newest[..12]),
+        "{why}"
+    );
+    // An installed program that says it is of main goes before it.
+    let text = format!(
+        "#!/bin/sh\nif [ \"$1\" = health ]; then echo '{{\"unit\":\"checks\",\"version\":\"1 ({newest:.12})\",\"checks\":[]}}'; exit; fi\n{}",
+        program("-")
+    );
+    install(&home.installed(), &text);
+    let (built, _) = home.rows("ready", &id(4), &head).await;
+    assert_eq!(built["status"], "fail", "{built}");
+    let named = format!("judged by the installed checks 1 ({newest:.12}), sha256 ");
+    assert!(
+        log(4).contains(&named) && !log(4).contains("not known"),
+        "{}",
+        log(4)
+    );
+}
+
+/// A landing of the kit refreshes the unit's lock and builds no artifact of it.
+#[tokio::test]
+async fn a_kit_landing_does_not_outdate_the_program() {
+    let home = Home::with_old_rules().await;
+    home.land(&[(PROGRAM, "first\n"), ("units/checks/Cargo.lock", "a\n")]);
+    home.built_checks(&id(0), "-").await;
+    home.land(&[
+        ("units/checks/Cargo.lock", "b\n"),
+        ("kit/Cargo.lock", "b\n"),
+    ]);
+    let head = home.change(&[("units/demo/list.toml", Some("name\n"))]);
+    let (built, _) = home.rows("ready", &id(1), &head).await;
+    assert_eq!(built["status"], "fail", "{built}");
+}
+
+/// The refusal before the steps too: an outdated one is asked for again, and that of the
+/// program of main goes to the author.
+#[tokio::test]
+async fn an_outdated_refusal_of_the_target_is_no_invalid_request() {
+    let home = Home::with_old_rules().await;
+    let version = home.land(&[(PROGRAM, "first\n")]);
+    let both = ["demo", "next"].map(|unit| format!("units/{unit}/src/lib.rs"));
+    let head = home.change(&[(&both[0], Some("b")), (&both[1], Some("b"))]);
+    let built = home.build("ready", "demo", &id(0), &head).await;
+    assert_eq!(built["status"], "not-run", "{built}");
+    assert_eq!(built["not_run_cause"], Value::Null, "{built}");
+    let why = built["reason"].as_str().unwrap();
+    for part in [
+        "the installed checks 1, sha256 ",
+        &version[..12],
+        "two areas",
+    ] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    home.built_checks(&id(1), "-").await;
+    let built = home.build("ready", "demo", &id(2), &head).await;
+    assert_eq!(built["status"], "not-run", "{built}");
+    assert_eq!(built["not_run_cause"], "invalid-request", "{built}");
+}
+
+/// The review of #8382: health did not answer while an older program passed a Ready build.
+/// That pass does not answer the gate once the installed program says that it is of main.
+#[tokio::test]
+async fn a_pass_is_reused_only_while_the_installed_program_says_the_same() {
+    let home = Home::with_old_rules().await;
+    let own = "units/demo/list.toml";
+    home.land(&[(PROGRAM, "first\n")]);
+    home.built_checks(&id(0), own).await;
+    let newest = home.land(&[(PROGRAM, "second\n")]);
+    let health = home.installed().with_extension("health");
+    let text = format!(
+        "#!/bin/sh\nif [ \"$1\" = health ]; then cat '{}'; exit; fi\n{}",
+        health.display(),
+        program("-")
+    );
+    install(&home.installed(), &text);
+    let head = home.change(&[(own, Some("name\n"))]);
+    let (ready, _) = home.rows("ready", &id(1), &head).await;
+    assert_eq!(ready["status"], "pass", "{ready}");
+    let (gate, _) = home.rows("gate", &id(2), &head).await;
+    assert_eq!(gate["reused"]["from"], id(1).as_str(), "{gate}");
+    let says = json!({"unit":"checks","version":format!("1 ({newest:.12})"),"checks":[]});
+    fs::write(&health, says.to_string()).unwrap();
+    let (gate, _) = home.rows("gate", &id(3), &head).await;
+    assert_eq!(gate["reused"], Value::Null, "{gate}");
+    assert_eq!(gate["status"], "fail", "{gate}");
+}
+
 /// Later rules than those of its own main do not judge a tree.
 #[tokio::test]
 async fn a_program_that_main_does_not_hold_judges_nothing() {
@@ -287,9 +420,10 @@ async fn a_fault_of_main_is_told_once() {
     let [told] = &home.told().await[..] else {
         panic!("{:?}", home.told().await);
     };
+    let sha256 = hex::encode(Sha256::digest(fs::read(home.installed()).unwrap()));
     let text = format!(
-        "checks-literals finds 1 fault in main at {first:.12}, in {LIST}, by the installed checks. \
-         No change is held up by it. Check whether main or the rule is wrong"
+        "checks-literals finds 1 fault in main at {first:.12}, in {LIST}, by the installed checks \
+         1, sha256 {sha256:.12}. No change is held up by it. Check whether main or the rule is wrong"
     );
     assert_eq!(
         told.body,

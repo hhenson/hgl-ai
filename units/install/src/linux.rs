@@ -12,6 +12,7 @@ use crate::{
     Profile,
     managed::Managed,
     plan::{HUB, Manager, Paths, owned_dir},
+    refusal::{Found, above, look},
     sweep::ROLE as SWEEP,
 };
 
@@ -73,21 +74,13 @@ fn resources(
     store_fits(profile, used_disk, free.saturating_mul(1024))
 }
 
-fn system_binary(path: &Path) -> Result<()> {
-    for p in path.ancestors() {
-        let m = p.symlink_metadata()?;
-        ensure!(
-            m.uid() == 0
-                && m.mode() & 0o022 == 0
-                && if p == path {
-                    m.is_file() && m.mode() & 0o111 != 0
-                } else {
-                    m.is_dir()
-                },
-            "unsafe system tool"
-        );
-    }
-    Ok(())
+/// A program of `uid`, root, in folders of root's up to `top`.
+fn system_binary(path: &Path, top: &Path, uid: u32) -> Result<()> {
+    let m = look(path)?;
+    let found = Found::new(&m).file().owner(uid).closed();
+    let found = found.any(0o111, "anybody run it");
+    found.accept("unsafe system tool", path)?;
+    above(path, top, uid, "unsafe folder of a system tool")
 }
 
 impl<'a> Host<'a> {
@@ -126,8 +119,9 @@ impl<'a> Host<'a> {
             .map(PathBuf::from)
             .find(|path| path.is_file())
             .context("nats-server missing")?;
-        system_binary(&server)?;
-        system_binary(Path::new("/usr/bin/curl"))?;
+        for tool in [&server, Path::new("/usr/bin/curl")] {
+            system_binary(tool, Path::new("/"), 0)?;
+        }
         ensure!(
             output(server.to_str().unwrap(), &["-v"])?.starts_with("nats-server: v2."),
             "expected nats-server v2"
@@ -248,7 +242,8 @@ impl crate::plan::Manager for Host<'_> {
             }
         }
         let home = &self.profile.home;
-        let apart = crate::components::busy_beside(&crate::sys::RealSystem, home)?;
+        let apart =
+            crate::components::busy_beside(&crate::sys::RealSystem, &crate::root_of(home), home)?;
         self.busy.borrow_mut().extend(apart);
         let conf = paths.root.join("nats.conf");
         // Even a process that has not bound its sockets yet must not be duplicated.
@@ -451,6 +446,34 @@ fn listeners(p: &Profile, text: &str, pid: Option<u32>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_system_tool_is_named_with_what_is_wrong() {
+        use crate::refusal::tests::{chmod, file, place, why};
+        let (_dir, root, uid) = place();
+        let path = root.join("tool");
+        file(&path, "", 0o644);
+        let check = |uid| system_binary(&path, &root, uid);
+        let at = path.display();
+        assert_eq!(
+            why(check(uid + 1)),
+            format!(
+                "unsafe system tool {at}: UID {uid} owns it, not {}, and its mode 0644 does not \
+                 let anybody run it",
+                uid + 1
+            )
+        );
+        chmod(&path, 0o755);
+        check(uid).unwrap();
+        chmod(&root, 0o777);
+        assert_eq!(
+            why(check(uid)),
+            format!(
+                "unsafe folder of a system tool {}: its mode 0777 lets others write it",
+                root.display()
+            )
+        );
+    }
 
     fn profile() -> Profile {
         Profile {
