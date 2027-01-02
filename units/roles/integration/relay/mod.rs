@@ -116,6 +116,13 @@ pub fn send(kind: &str) -> Value {
         "about":{"repo":"demo","issue":12}}})
 }
 
+/// A writing turn reads its claimed branch first; these fixtures have no branch document.
+fn no_claimed_branch(bridge: &TcpListener) {
+    let read = Taken::next(bridge);
+    assert_eq!(read.1["read"], json!({"doc":"doc.forge.branch.demo.12"}));
+    read.answer(r#"{"ok":{"missing":true}}"#);
+}
+
 impl Fixture {
     /// Run the bound turn `req`, and `test` while its run waits.
     pub fn while_held(&self, req: &Value, test: impl FnOnce(Held)) -> Value {
@@ -172,6 +179,9 @@ impl Fixture {
             drop(TcpStream::connect(address));
             output
         });
+        if req["role"] == "implementor" {
+            no_claimed_branch(&bridge);
+        }
         first(&bridge);
         let mut line = String::new();
         BufReader::new(held).read_line(&mut line).unwrap();

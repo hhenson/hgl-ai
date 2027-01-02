@@ -2008,6 +2008,24 @@ async fn pending_cap_loss_waits_for_recovery_without_failing_sibling_runs() {
     assert!(!cap.exists());
     open.await.unwrap();
 
+    // Cross-process `DeadState::Pending`: an active worker whose in-memory `why()` is `None`
+    // waits in `check_open` instead of failing as `not-run`, and wakes `watch_host_commands`.
+    let other = Worker::new(site.lane());
+    let cross_cap = lose_cap_record(
+        &other,
+        b"{\"cap\":\"result\",\"status\":99,\"command_status\":99,\
+          \"memory_limit\":false,\"time_limit\":false,\"stopped\":false}\n",
+    );
+    let peer = Worker::new(site.lane());
+    assert_eq!(peer.lane.launcher.why(), None);
+    let cross_open = peer.check_open(site.h.as_ref(), &run, &cancel);
+    tokio::pin!(cross_open);
+    assert!(futures::poll!(&mut cross_open).is_pending());
+    assert_eq!(peer.lane.launcher.why(), Some(Why::Pending));
+    assert!(peer.none_lost(&cancel).await);
+    assert!(!cross_cap.exists());
+    cross_open.await.unwrap();
+
     // Stale `Pending` on a draining tester clears via `recheck()` inside `note_ended`.
     let draining = Worker::new(site.lane());
     let held = Some(site.former(&draining.lane).await);

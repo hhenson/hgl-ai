@@ -469,8 +469,9 @@ impl Worker {
                 Ok(project(&driven.summary))
             };
             let result = execute();
+            let fenced = lane.launcher.recheck().is_err();
             lane.clear_scratch(Some(&id));
-            if lane.launcher.recheck().is_err() {
+            if fenced {
                 let _ = dir.keep();
             }
             result

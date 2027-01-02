@@ -401,6 +401,7 @@ impl Launcher {
                     }
                 }
                 Ok(DeadState::Pending) => {
+                    self.fenced.mark_pending();
                     return Err(io::Error::other(super::Why::Pending.text()));
                 }
                 Ok(DeadState::Busy) => {
@@ -538,7 +539,10 @@ impl Launcher {
                 let clear = none_lost(&r.records, &self.fenced, cancel, &|| self.pause())?;
                 Ok(clear.is_some())
             }
-            _ => Ok(true),
+            _ => {
+                self.fenced.look(Some(false));
+                Ok(true)
+            }
         }
     }
 }

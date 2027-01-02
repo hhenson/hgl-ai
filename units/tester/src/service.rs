@@ -2260,12 +2260,13 @@ impl Worker {
         loop {
             self.check_task(h, r, cancel).await?;
             #[cfg(unix)]
-            if self.lane.launcher.why() == Some(Why::Pending) {
-                let mut changes = self.lane.launcher.fenced.changes();
-                if self.lane.launcher.recheck().is_ok() {
-                    return Ok(());
-                }
-                if self.lane.launcher.why() == Some(Why::Pending) {
+            match self.lane.launcher.recheck() {
+                Ok(()) => return Ok(()),
+                Err(_) if self.lane.launcher.why() == Some(Why::Pending) => {
+                    let mut changes = self.lane.launcher.fenced.changes();
+                    if self.lane.launcher.why() != Some(Why::Pending) {
+                        continue;
+                    }
                     let clock = h.clock();
                     tokio::select! {
                         biased;
@@ -2275,7 +2276,9 @@ impl Worker {
                     }
                     continue;
                 }
+                Err(e) => return Err(e.into()),
             }
+            #[cfg(windows)]
             return Ok(self.lane.launcher.recheck()?);
         }
     }
