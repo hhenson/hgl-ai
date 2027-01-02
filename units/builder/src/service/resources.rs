@@ -46,6 +46,7 @@ struct Following {
     refused: Value,
     unknown: Vec<String>,
     written: Option<Value>,
+    written_line: Option<queue::OfferLine>,
     /// A successor has shown its own figures.
     displaced: bool,
 }
@@ -93,6 +94,7 @@ impl Following {
             refused: Value::Null,
             unknown: Vec::new(),
             written: None,
+            written_line: None,
             displaced: false,
         }
     }
@@ -130,7 +132,10 @@ impl Following {
                     }
                 }
                 Ok(()) = waits.changed() => self.show(h).await,
-                Ok(()) = slots.changed() => self.show(h).await,
+                Ok(()) = slots.changed() => {
+                    self.show(h).await;
+                    self.show_offer(h).await;
+                }
                 Ok(()) = shows.changed() => self.show(h).await,
                 () = self.pause(h), if self.owes() => {
                     self.show(h).await;
@@ -250,12 +255,32 @@ impl Following {
         let owner = row["owner"].as_i64().unwrap_or_default();
         let name = format!("{IN_FORCE}{}", self.worker.lane.cfg.host);
         match owner::post_own(h, &name, owner, row.clone()).await {
-            Ok(()) => self.written = Some(row),
+            Ok(()) => {
+                self.written = Some(row);
+                self.write_offer(h).await;
+            }
             Err(error) if !error.is::<HubError>() => {
                 tracing::warn!(%error, "the step figures are shown no more");
                 self.displaced = true;
             }
             Err(error) => tracing::warn!(%error, "showing the step figures needs retry"),
+        }
+    }
+
+    async fn write_offer(&mut self, h: &dyn Hub) {
+        if let Some(line) = self.worker.write_offer(h).await {
+            self.written_line = Some(line);
+        }
+    }
+
+    /// Update the offer when the line changed without changing `doc.builder.resources`
+    /// (for example, priority, gate attachment, or a waiter unblocking from a checkout).
+    async fn show_offer(&mut self, h: &dyn Hub) {
+        if self.displaced || self.worker.shows.borrow().is_none() {
+            return;
+        }
+        if self.written_line.as_ref() != Some(&self.worker.offer_line(h.clock().now())) {
+            self.write_offer(h).await;
         }
     }
 
