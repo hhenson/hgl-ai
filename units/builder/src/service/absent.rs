@@ -10,7 +10,7 @@ use std::time::Duration;
 
 /// What to keep of a build that starts anew elsewhere, besides what was asked. The rest is
 /// of the former attempt.
-const KEPT: [&str; 14] = [
+const KEPT: [&str; 18] = [
     "asked_order",
     "reservation_parent",
     "reservation_ended",
@@ -25,6 +25,10 @@ const KEPT: [&str; 14] = [
     "again_of",
     "without",
     "replaces",
+    "batch",
+    "main_head",
+    "main_place",
+    "ask",
 ];
 
 /// Carry [`KEPT`] from `row` to `next`, and the rank, also of a record that has none yet.

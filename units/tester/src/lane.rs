@@ -120,6 +120,8 @@ pub struct Lane {
     pub(crate) admission: Option<Arc<driver::admission::Host>>,
     /// The last look at the step pool, as the host's row shows it. Null before the first.
     memory: tokio::sync::watch::Sender<Value>,
+    #[cfg(test)]
+    pub(crate) after_memory_sample: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     step_times: Arc<Mutex<driver::times::StepTimes>>,
     // Those that this program was built with.
     contracts: Mutex<Contracts>,
@@ -947,6 +949,8 @@ impl Lane {
             cfg,
             admission,
             memory: tokio::sync::watch::Sender::new(Value::Null),
+            #[cfg(test)]
+            after_memory_sample: Mutex::default(),
             step_times: Arc::new(Mutex::new(driver::times::StepTimes::default())),
             contracts: Mutex::new(build_contracts()?),
             packs: Default::default(),
@@ -1095,8 +1099,25 @@ impl Lane {
         let Some(pool) = &self.admission else {
             return;
         };
-        let now = match pool.memory() {
+        let rules = self.in_force_now().rules.clone();
+        let sampled = pool.memory();
+        #[cfg(test)]
+        let after = self.after_memory_sample.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(after) = after {
+            after();
+        }
+        // Keep the figures locked until the sample is published: a change during the look
+        // makes it stale, and the changed rules' own look replaces it.
+        let in_force = self.in_force_now();
+        if rules != in_force.rules {
+            return;
+        }
+        let now = match sampled {
             Ok(memory) => {
+                if memory.rules != in_force.rules {
+                    return;
+                }
                 let now = memory.report(&self.cfg.host);
                 if !memory.holders.is_empty() {
                     // Over time these say what share of the reservations is in use at once,

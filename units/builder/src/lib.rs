@@ -49,6 +49,10 @@ crate::integration_items! {
     #[cfg(all(test, feature = "integration"))]
     #[path = "../integration/engine/integration.rs"]
     mod integration;
+    #[cfg(all(test, feature = "integration", target_os = "linux"))]
+    #[allow(dead_code)]
+    #[path = "../tests/support/remote.rs"]
+    pub(crate) mod remote;
 }
 pub mod lane;
 #[cfg(test)]

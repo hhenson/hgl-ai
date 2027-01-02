@@ -191,11 +191,23 @@ impl Worker {
         let (lane, repo) = (self.lane.clone(), field(r, "repo")?.to_owned());
         // The program's health is a process: the build's end has to stop it too.
         let checks = self.blocking(self.writing(r)?, move || {
-            let installed = lane.installed_checks(&repo)?;
-            anyhow::Ok(lane.checks_choice(installed.as_ref(), &landed))
+            let installed = match lane.installed_checks(&repo) {
+                Ok(installed) => installed,
+                Err(error)
+                    if !crate::exec::build_stop().stop.is_cancelled() && !landed.is_empty() =>
+                {
+                    tracing::warn!(%repo, %error, "bypassing ready reuse: installed checks unavailable");
+                    return anyhow::Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            anyhow::Ok(Some(lane.checks_choice(installed.as_ref(), &landed)))
         });
+        let Some(checks) = checks.await?? else {
+            return Ok(None);
+        };
         let base = field(r, "base")?;
-        let Some(k) = self.lane.ready_key(b, base, &checks.await??) else {
+        let Some(k) = self.lane.ready_key(b, base, &checks) else {
             return Ok(None);
         };
         let compared = (b["unit"] == crate::unit::REPOSITORY).then_some(base);
