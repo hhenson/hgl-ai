@@ -1109,6 +1109,11 @@ async fn publish(
         intent.pass();
         let saved = hub.doc_update(&key, json!(intent), *revision).await;
         *revision = saved.map_err(|_| hub_away())?;
+    }
+    if let Some((intent, _)) = saved.as_ref()
+        && intent.repository == full
+        && intent.issue == issue
+    {
         branch::sync(hub, name, ready.base, intent, attempt).await?;
     }
     let claim = saved.as_ref().map(|(intent, _)| intent);
@@ -1159,9 +1164,6 @@ async fn publish(
         }
         Some((mut intent, revision)) => {
             if intent.refused.contains(&work.id) {
-                if !intent.is_active() && intent.repository == full && intent.issue == issue {
-                    branch::sync(hub, name, ready.base, &intent, attempt).await?;
-                }
                 let unknown = || {
                     let why = "Ready was previously refused by the forge: send a new Ready";
                     Refusal::new(Cause::Forge, why.into())
@@ -1175,9 +1177,6 @@ async fn publish(
                     intent.tips.clear();
                     intent.told = None;
                 } else {
-                    if intent.repository == full && intent.issue == issue {
-                        branch::sync(hub, name, ready.base, &intent, attempt).await?;
-                    }
                     let closed = match intent.pr.or(intent.created) {
                         Some(pr) => record::closed(hub, name, pr)
                             .await
@@ -1754,7 +1753,7 @@ async fn publish(
         intent.pass();
         // If this is lost, the task's next Ready finds that this one was published.
         if hub.doc_update(&key, json!(intent), revision).await.is_ok() {
-            let _ = branch::sync_once(hub, name, ready.base, &intent).await;
+            branch::sync(hub, name, ready.base, &intent, attempt).await?;
         }
     }
     Ok(())

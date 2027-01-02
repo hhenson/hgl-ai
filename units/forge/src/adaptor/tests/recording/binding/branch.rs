@@ -538,3 +538,129 @@ async fn wrong_branch_refusal_ensures_branch_document_stands_before_event() {
     assert_eq!(refused[0].body["to"], "operator");
     assert!(refused[0].body.get("expected_branch").is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn retry_repairs_branch_doc_after_cut_following_pr_verification() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        delay_commit: true,
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    let hub = ingress.hub.as_ref();
+
+    // First attempt spends the claim with a lost create reply: branch doc has no `pr`.
+    let first = ready(&ingress, "first", 12, BRANCH, "host-a");
+    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+    assert_eq!(
+        branch_doc(hub, "demo", 12).await,
+        Some(json!({
+            "repo": "demo",
+            "issue": 12,
+            "branch": BRANCH,
+            "life": 0
+        }))
+    );
+
+    // PR #40 appears, `intent.pr = Some(40)` commits, and the branch-doc update is cut.
+    {
+        let mut f = state.lock().unwrap();
+        let made = f.in_flight.take().unwrap();
+        f.pulls.push(made);
+        f.delay_commit = false;
+    }
+    bus.cut("doc.forge.branch.demo.12", 0);
+    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+    assert_eq!(
+        branch_doc(hub, "demo", 12).await,
+        Some(json!({
+            "repo": "demo",
+            "issue": 12,
+            "branch": BRANCH,
+            "life": 0
+        }))
+    );
+
+    // Retry without restart reconciles `pr: 40` from the saved binding before finishing.
+    assert_eq!(apply(&ingress, &first).await, Handled::Done);
+    assert_eq!(
+        branch_doc(hub, "demo", 12).await,
+        Some(json!({
+            "repo": "demo",
+            "issue": 12,
+            "branch": BRANCH,
+            "pr": 40,
+            "life": 0
+        }))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_repairs_branch_doc_after_cut_following_life_pass() {
+    let (bus, state, ingress) = super::transitions::opened().await;
+    let hub = ingress.hub.as_ref();
+    reopen(&bus, "host-b").await;
+
+    // Cut the branch-doc update right after `intent.pass()` advances `life` to 500.
+    bus.cut("doc.forge.branch.demo.12", 0);
+    let same = later(&ingress, "same", BRANCH, "host-b");
+    assert!(matches!(apply(&ingress, &same).await, Handled::Stuck(_)));
+    assert_eq!(
+        branch_doc(hub, "demo", 12).await,
+        Some(json!({
+            "repo": "demo",
+            "issue": 12,
+            "branch": BRANCH,
+            "pr": 40,
+            "life": 0
+        }))
+    );
+
+    // Retrying the same Ready without restart updates `life` to 500 before `record::completed`.
+    assert_eq!(apply(&ingress, &same).await, Handled::Done);
+    assert_eq!(
+        branch_doc(hub, "demo", 12).await,
+        Some(json!({
+            "repo": "demo",
+            "issue": 12,
+            "branch": BRANCH,
+            "pr": 40,
+            "life": 500
+        }))
+    );
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_refusal_restore_cleans_up_stale_branch_doc_on_next_ready() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        rejected: Some(Ok(Reply::new(429, r#"{"message":"busy"}"#))),
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    let hub = ingress.hub.as_ref();
+
+    // 0 = create succeeds before open; 1 = delete fails after non-refusal restore (HTTP 429).
+    bus.cut("doc.forge.branch.demo.12", 1);
+    let first = ready(&ingress, "first", 12, BRANCH, "host-a");
+    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+    assert_eq!(
+        branch_doc(hub, "demo", 12).await,
+        Some(json!({
+            "repo": "demo",
+            "issue": 12,
+            "branch": BRANCH,
+            "life": 0
+        }))
+    );
+
+    // A later Ready that is refused before create still prunes the stale branch doc.
+    state.lock().unwrap().issue["labels"] = json!([]);
+    let second = ready(&ingress, "second", 12, BRANCH, "host-a");
+    assert!(matches!(
+        apply(&ingress, &second).await,
+        Handled::Refused(_)
+    ));
+    assert_eq!(branch_doc(hub, "demo", 12).await, None);
+}
