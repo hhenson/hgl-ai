@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "stall-disk-host-a-1",
+    "kind": "evt.watcher.stall",
+    "v": 10,
+    "time": "20261230T090100Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "disk",
+    "host": "host-a",
+    "level": "low",
+    "free_gb": 31,
+    "min_free_gb": 20,
+    "since": "20261230T090000Z",
+    "limit": {
+      "name": "min_free_gb"
+    },
+    "key": "disk:host-a"
+  }
+}

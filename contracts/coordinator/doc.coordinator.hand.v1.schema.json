@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.coordinator.hand: one document whose name is its key, holding the fleet's tasks-in-hand conclusion (hgl-ai#8944). New in v3. Level: the task's. Written by the coordinator from its own `in_hand` and `waits_for_owner` rules (`units/coordinator/src/cap.rs`), so readers do not recompute the count from seat documents. `in_hand` and `waiting_for_owner` are each sorted by `(repo, issue)`, name each task at most once, and are disjoint (reader checks). `in_hand` may temporarily exceed `limit` when a task resumes from waiting for the owner or `tasks_in_hand` is lowered.",
+  "properties": {
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the coordinator wrote this document, UTC. Written only when `limit`, `in_hand` or `waiting_for_owner` changes, so an older time is no fault."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The fleet cap `tasks_in_hand` from `doc.rules.v2` in force at `at`. 0 pauses new assignments. Absent when `tasks_in_hand` is unset in `doc.rules.v2` (no task is started)."
+    },
+    "in_hand": {
+      "type": "array",
+      "description": "The tasks currently holding a place of `tasks_in_hand`, sorted by `(repo, issue)` with each task once (reader check).",
+      "items": {
+        "type": "object",
+        "description": "A task: its repository and issue number.",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+            "description": "The repository's name."
+          },
+          "issue": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The task's issue number."
+          }
+        },
+        "required": [
+          "repo",
+          "issue"
+        ]
+      }
+    },
+    "waiting_for_owner": {
+      "type": "array",
+      "description": "The staffed tasks that have given up their place of `tasks_in_hand` while waiting for the owner's answer, sorted by `(repo, issue)` with each task once and disjoint from `in_hand` (reader check).",
+      "items": {
+        "$ref": "#/properties/in_hand/items"
+      }
+    }
+  },
+  "required": [
+    "at",
+    "in_hand",
+    "waiting_for_owner"
+  ]
+}

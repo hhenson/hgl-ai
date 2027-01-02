@@ -1,0 +1,210 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.deploy.unit.<unit>: the deploy service's rollout conclusion for one unit across its hosts (hgl-ai#8944). New in v3. Key: `<unit>` in `key-token.v1` form, matching `unit`. Only the deploy service writes it; readers read it fresh instead of recomputing rollout state from `doc.deploy.set` and `doc.deploy.host.*`. `state` summarizes the unit (`rolled`, `rolling`, `waiting`, `stalled`, `blocked`), with `reason`, `way` and `order` where applicable, and `hosts` carries the same conclusion per target host.",
+  "properties": {
+    "unit": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "description": "The unit's name, matching the document's key."
+    },
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the deploy service wrote this conclusion, UTC."
+    },
+    "wanted": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "The version of the unit that deploy currently wants installed (the commit of `main` that last changed it, or the target of an active roll request). Absent when no version is wanted yet."
+    },
+    "state": {
+      "type": "string",
+      "enum": [
+        "rolled",
+        "rolling",
+        "waiting",
+        "stalled",
+        "blocked"
+      ],
+      "description": "The unit's overall rollout state across its target hosts: `rolled` (all hosts on `wanted` with no open order), `rolling` (at least one order in flight), `waiting` (awaiting build/test proof, a host or its turn), `stalled` (admission failed or roll stuck), or `blocked` (broken host/flight or unrecoverable fault requiring operator action)."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 400,
+      "pattern": "^[^\\r\\n]+$",
+      "description": "One-line human-readable explanation of what holds or delays the unit. Required when `state` is `stalled` or `blocked`; absent when `state` is `rolled`."
+    },
+    "way": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000,
+      "pattern": "^[^\\r\\n]+$",
+      "description": "The operator command that gets past what holds the unit, shown as it is and never run by a reader. Absent when `state` is `rolled` or when no command applies."
+    },
+    "order": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The id of the active deploy order for this unit, where one order is in flight. Absent when `state` is `rolled` or when no single order applies at the unit level."
+    },
+    "hosts": {
+      "type": "object",
+      "description": "By host name (matching `^[a-z0-9][a-z0-9-]{0,31}$`, reader check): the rollout conclusion for this unit on each host that runs it.",
+      "additionalProperties": {
+        "type": "object",
+        "description": "The rollout conclusion for this unit on one host.",
+        "properties": {
+          "installed": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "The version currently installed on this host, if known."
+          },
+          "wanted": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "The version wanted on this host, if any."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "rolled",
+              "rolling",
+              "waiting",
+              "stalled",
+              "blocked"
+            ],
+            "description": "The rollout state of this unit on this host."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 400,
+            "pattern": "^[^\\r\\n]+$",
+            "description": "One-line explanation of what holds or delays this host. Required when `state` is `stalled` or `blocked`; absent when `state` is `rolled`."
+          },
+          "way": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000,
+            "pattern": "^[^\\r\\n]+$",
+            "description": "The operator command that gets this host past what holds it. Absent when `state` is `rolled` or when no command applies."
+          },
+          "order": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The id of the deploy order on this host. Required when `state` is `rolling`; absent when `state` is `rolled`."
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "oneOf": [
+          {
+            "description": "Rolled: on the wanted version with no open order, reason or way.",
+            "properties": {
+              "state": {
+                "const": "rolled"
+              },
+              "reason": {
+                "enum": []
+              },
+              "way": {
+                "enum": []
+              },
+              "order": {
+                "enum": []
+              }
+            }
+          },
+          {
+            "description": "Rolling: an order is in flight on this host.",
+            "properties": {
+              "state": {
+                "const": "rolling"
+              }
+            },
+            "required": [
+              "order"
+            ]
+          },
+          {
+            "description": "Waiting: awaiting proof, a host or its turn.",
+            "properties": {
+              "state": {
+                "const": "waiting"
+              }
+            }
+          },
+          {
+            "description": "Stalled or blocked: requires a reason explaining what holds this host.",
+            "properties": {
+              "state": {
+                "enum": [
+                  "stalled",
+                  "blocked"
+                ]
+              }
+            },
+            "required": [
+              "reason"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "required": [
+    "unit",
+    "at",
+    "state",
+    "hosts"
+  ],
+  "oneOf": [
+    {
+      "description": "Rolled: every target host is on the wanted version with no open order, reason or way.",
+      "properties": {
+        "state": {
+          "const": "rolled"
+        },
+        "reason": {
+          "enum": []
+        },
+        "way": {
+          "enum": []
+        },
+        "order": {
+          "enum": []
+        }
+      },
+      "required": [
+        "wanted"
+      ]
+    },
+    {
+      "description": "Rolling or waiting: in progress or awaiting proof, a host or its turn.",
+      "properties": {
+        "state": {
+          "enum": [
+            "rolling",
+            "waiting"
+          ]
+        }
+      }
+    },
+    {
+      "description": "Stalled or blocked: requires a reason explaining what holds the unit.",
+      "properties": {
+        "state": {
+          "enum": [
+            "stalled",
+            "blocked"
+          ]
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    }
+  ]
+}

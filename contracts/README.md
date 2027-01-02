@@ -2516,3 +2516,58 @@ support writing `publish_bound` and `doc.builder.compile-receipt.v1`
 changes before enabling `landing-attempt.v8` writers and `compile` rules
 on affected hubs. Refuse unsupported versions, unproved positions and
 missing evidence. Never fall back to a weaker gate.
+
+## Stall keys, overdue waits and cleared events
+
+`evt.watcher.stall.v10` stands alone with no reference to earlier versions (hgl-ai#8944). It
+keeps every kind of v9 unchanged, requires `key` on every stall so a reader can correlate
+repeats and endings, and adds `wait_overdue` for overdue `wait.v1` records (`Overdue` and
+`Wait` in `kit/src/wait.rs`).
+
+- **`wait_overdue`:** key `wait:<unit>:<item>`, where `<unit>` matches `unit` and `<item>` is
+  the item part of `doc.<unit>.wait.<item>` (`task.<repo>.<issue>`, `pull.<repo>.<pr>`,
+  `message.<id>`, `pass.<repo>`). Three causes: `unnamed` (no wait record past
+  `stall_limits.wait.unnamed`; `on`, `says`, `owed_by`, `until` and `way` absent), `late`
+  (`until` passed by more than `stall_limits.wait.grace`), and `old` (`now - since` past
+  `stall_limits.wait.oldest`). `late` and `old` require `on`, `owed_by` and `until`, and take
+  optional `says` and `way` from the wait record.
+- **`evt.watcher.cleared.v1`:** published by the watcher when a stall's `key` leaves its
+  active ledger. Carries `key`, `event` (the `env.id` of the last stall event for that key)
+  and `at` (UTC). No hub rights change is needed (`watcher` publishes `evt.watcher.>`).
+
+**Rollout.** `evt.watcher.stall.v9` already has readers (`state`, `notifier`) and its writer
+(`watcher`), and `evt.watcher.stall` stands under the four-version exception of hgl-ai#8414
+(hgl-ai#8518). Follow [When a version goes](#when-a-version-goes): readers take v10 and
+`evt.watcher.cleared.v1` before the watcher writes them, and old stall versions drop once the
+hub holds none (or under an explicit ruling before adding a fifth version to `unit.toml`).
+
+## Coordinator's hand
+
+`doc.coordinator.hand.v1` is one document (`doc.coordinator.hand`) written by the coordinator
+from its own `in_hand` and `waits_for_owner` rules (`units/coordinator/src/cap.rs`,
+hgl-ai#8944). Readers read it fresh instead of recomputing tasks in hand from seat documents.
+
+- Fields: `at` (UTC), optional `limit` (`tasks_in_hand` in force; `0` pauses new assignments;
+  absent when unset), `in_hand` and `waiting_for_owner`.
+- Both task lists are sorted by `(repo, issue)`, name each task at most once and are disjoint
+  (reader checks). `in_hand` may temporarily exceed `limit` when a task resumes from waiting
+  for the owner or when `tasks_in_hand` is lowered.
+- No hub rights change is needed (`coordinator` writes `doc.coordinator.>`).
+
+## Deploy's unit conclusion
+
+`doc.deploy.unit.v1` (key `doc.deploy.unit.<unit>`, `<unit>` in `key-token.v1` form) is the
+deploy service's rollout conclusion for one unit across its target hosts (hgl-ai#8944).
+Readers read it fresh instead of recomputing rollout state from `doc.deploy.set` and
+`doc.deploy.host.*`.
+
+- Fields: `unit` (matches key), `at` (UTC), optional `wanted` (commit SHA), `state`
+  (`rolled`, `rolling`, `waiting`, `stalled`, `blocked`), optional `reason`, `way` and
+  `order`, and `hosts` (by host name, carrying `installed`, `wanted`, `state`, `reason`,
+  `way` and `order`).
+- `rolled` requires `wanted` at the unit level and forbids `reason`, `way` and `order` at
+  both unit and host level; `stalled` and `blocked` require `reason`; a `rolling` host
+  requires `order`.
+- No hub rights change is needed (`deploy` writes `doc.deploy.>`). `units/deploy/src/unit_plan.rs`
+  currently uses the same `doc.deploy.unit.` prefix for internal plan storage; the deploy
+  writer task reconciles the two before publishing `doc.deploy.unit.v1`.

@@ -1,0 +1,20 @@
+{
+  "at": "20270102T120000Z",
+  "limit": "6",
+  "in_hand": [
+    {
+      "repo": "demo",
+      "issue": 12
+    },
+    {
+      "repo": "demo",
+      "issue": 18
+    }
+  ],
+  "waiting_for_owner": [
+    {
+      "repo": "demo",
+      "issue": 21
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "stall-test-queue-idle-host-b-20261230-101500",
+    "kind": "evt.watcher.stall",
+    "v": 10,
+    "time": "20261230T101801Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "test_queue_idle",
+    "host": "host-b",
+    "waiting": 12,
+    "free": 3,
+    "since": "20261230T101500Z",
+    "limit": {
+      "name": "queue_stall_seconds",
+      "seconds": 180
+    },
+    "key": "test-queue-idle:host-b:20261230T101500Z"
+  }
+}

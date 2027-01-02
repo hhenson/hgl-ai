@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "stall-wait-overdue-message-operator",
+    "kind": "evt.watcher.stall",
+    "v": 10,
+    "time": "20270102T120000Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "wait_overdue",
+    "key": "wait:lander:message.evt-0022-7c1e",
+    "unit": "lander",
+    "item": {
+      "message": {
+        "id": "evt-0022-7c1e"
+      }
+    },
+    "cause": "old",
+    "on": "unnamed",
+    "says": "The lander cannot finish message evt-0022-7c1e and holds what comes after it.",
+    "owed_by": {
+      "operator": {}
+    },
+    "since": "20270101T090000Z",
+    "until": "20270102T130000Z",
+    "way": "hgl-ai land override skip evt-0022-7c1e --reason TEXT"
+  }
+}

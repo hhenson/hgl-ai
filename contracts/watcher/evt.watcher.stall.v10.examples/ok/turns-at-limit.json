@@ -1,0 +1,32 @@
+{
+  "env": {
+    "id": "stall-turns-at-limit-7c1e40d2a9b3",
+    "kind": "evt.watcher.stall",
+    "v": 10,
+    "time": "20261231T104510Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "turns_at_limit",
+    "host": "host-a",
+    "turns": 3,
+    "tasks": [
+      {
+        "repo": "demo",
+        "issue": 12
+      },
+      {
+        "repo": "demo",
+        "issue": 15
+      }
+    ],
+    "turn": "20261231T084500Z-host-a-impl-demo-15-1-1",
+    "since": "20261231T104500Z",
+    "limit": {
+      "name": "turns_at_limit",
+      "seconds": 14400,
+      "turns": 3
+    },
+    "key": "turns-at-limit:host-a:20261231T084500Z-host-a-impl-demo-15-1-1"
+  }
+}

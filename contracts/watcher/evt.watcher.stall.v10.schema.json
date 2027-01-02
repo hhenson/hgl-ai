@@ -1,0 +1,3028 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "evt.watcher.stall: one thing past its limit. Version 10 (hgl-ai#8944) stands alone: it has each kind of v9 with the same fields and meaning, requires `key` on every stall so `evt.watcher.cleared.v1` can close it by key, and adds `wait_overdue` for overdue `wait.v1` records (`Overdue` and `Wait` in `kit/src/wait.rs`). Sources of the kinds: v2's fleet-health Finding (crates/build-client/src/fleet_health.rs), the disk watcher's level (crates/watchers/src/host_disk.rs), the Ready watchdog (crates/gh/src/routing/watchdog.rs), `wait.v1` records (`kit/src/wait.rs`), and the watcher's card for those marked added. `limit` names the limit that was passed. A timed kind, a wait past a limit, requires `since` and `limit` (except `wait_overdue`, whose `limit` is optional). Kinds with no time keep both optional: missing_bridge, unreachable_builder, non_active_builder, builder_restarts, shutdown_requeues, priority_evidence_unavailable and disk. overdue_build requires `since`, its limit being the recipe's run time-out in timeout_secs. not_run_wait identifies the work by `target`: a build, a test run or a gate, and carries no other target's fields. One of a build or a run has `seat` or `parts`, never both, and one of a gate has neither. It reports a stall only: the coordinator schedules retries by `not_run_wait` and `not_run_tries` in doc.rules. Level: the task's.",
+  "properties": {
+    "key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^\\S([^\\r\\n]*\\S)?$",
+      "description": "The watcher's stable incident key for this stall (for example, `hub-store:file:high` or `wait:coordinator:task.demo.12`). Matched by `evt.watcher.cleared.v1` when the stall ends. Single-line, non-empty, with no leading or trailing whitespace."
+    }
+  },
+  "required": [
+    "key"
+  ],
+  "oneOf": [
+    {
+      "type": "object",
+      "description": "v2: the nightly build did not run or failed.",
+      "properties": {
+        "kind": {
+          "const": "nightly"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "due": {
+          "type": "integer"
+        },
+        "platform": {
+          "type": "string",
+          "enum": [
+            "linux",
+            "macos",
+            "windows"
+          ]
+        },
+        "head": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full 40-character commit."
+        },
+        "build_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "A build id: v2's check_build_id (crates/proto/src/build.rs), as req.builder.again's id (#2428)."
+        },
+        "problem": {
+          "type": "string",
+          "enum": [
+            "failed",
+            "not-run",
+            "missing-start",
+            "missing-result"
+          ]
+        },
+        "refusal": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "repo",
+        "due",
+        "platform",
+        "problem",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's finding of this kind.",
+      "properties": {
+        "kind": {
+          "const": "missing_bridge"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "unserved_seats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          }
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "unserved_seats"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2: HEARTBEAT_LIMIT.",
+      "properties": {
+        "kind": {
+          "const": "stale_bridge"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "last_heartbeat": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "v2's DateTime<Utc>: RFC 3339, as chrono writes it."
+        },
+        "unserved_seats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          }
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "last_heartbeat",
+        "unserved_seats",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2: DRAIN_LIMIT.",
+      "properties": {
+        "kind": {
+          "const": "stuck_bridge"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "instance": {
+          "type": "string"
+        },
+        "upgrading": {
+          "type": "boolean"
+        },
+        "since": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "v2's StuckBridge.since, a DateTime<Utc>: since when the bridge drains. RFC 3339, as chrono writes it, as last_heartbeat is. Not an added field."
+        },
+        "last_heartbeat": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "v2's DateTime<Utc>: RFC 3339, as chrono writes it."
+        },
+        "unserved_seats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          }
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "instance",
+        "upgrading",
+        "last_heartbeat",
+        "unserved_seats",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's finding of this kind.",
+      "properties": {
+        "kind": {
+          "const": "unreachable_builder"
+        },
+        "builder": {
+          "type": "string"
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "builder"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's finding of this kind.",
+      "properties": {
+        "kind": {
+          "const": "non_active_builder"
+        },
+        "builder": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "builder",
+        "state"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's finding of this kind.",
+      "properties": {
+        "kind": {
+          "const": "builder_restarts"
+        },
+        "builder": {
+          "type": "string"
+        },
+        "evidence": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "manager": {
+                  "const": "systemd"
+                },
+                "unit": {
+                  "type": "string"
+                },
+                "nrestarts": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "manager",
+                "unit",
+                "nrestarts"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "manager": {
+                  "const": "launchd"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "runs": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "manager",
+                "label",
+                "runs"
+              ]
+            }
+          ],
+          "description": "v2's BuilderRestarts."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "builder",
+        "evidence"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2: REQUEUE_WINDOW.",
+      "properties": {
+        "kind": {
+          "const": "shutdown_requeues"
+        },
+        "builder": {
+          "type": "string"
+        },
+        "build_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+            "description": "A build id: v2's check_build_id (crates/proto/src/build.rs), as req.builder.again's id (#2428)."
+          }
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "builder",
+        "build_ids"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2: QUEUE_LIMIT.",
+      "properties": {
+        "kind": {
+          "const": "queued_build"
+        },
+        "builder": {
+          "type": "string"
+        },
+        "build_id": {
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "A build id: v2's check_build_id (crates/proto/src/build.rs), as req.builder.again's id (#2428)."
+        },
+        "elapsed_secs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "builder",
+        "build_id",
+        "elapsed_secs",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2: the recipe's run time-out.",
+      "properties": {
+        "kind": {
+          "const": "overdue_build"
+        },
+        "builder": {
+          "type": "string"
+        },
+        "build_id": {
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "A build id: v2's check_build_id (crates/proto/src/build.rs), as req.builder.again's id (#2428)."
+        },
+        "elapsed_secs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "builder",
+        "build_id",
+        "elapsed_secs",
+        "timeout_secs",
+        "since"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2: an assigned seat holding an open owner-priority task with no turn (priority_idle_minutes, fleet_health).",
+      "properties": {
+        "kind": {
+          "const": "idle_priority_seat"
+        },
+        "incident": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "v2's incident key, one line cut at 300 (single_line in crates/build-client/src/fleet_health.rs)."
+        },
+        "task": {
+          "type": "object",
+          "description": "A task: its repository and issue.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "An issue or pull request number."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "priority": {
+          "type": "string"
+        },
+        "assigned_at": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "v2's DateTime<Utc>: RFC 3339, as chrono writes it."
+        },
+        "last_turn_ended_at": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "v2's DateTime<Utc>: RFC 3339, as chrono writes it."
+        },
+        "idle_since": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "v2's DateTime<Utc>: RFC 3339, as chrono writes it."
+        },
+        "elapsed_secs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "threshold_secs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "waits": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "priority_idle_minutes",
+              "description": "The limit's row: doc.rules fleet priority_idle_minutes, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "incident",
+        "task",
+        "seat",
+        "host",
+        "priority",
+        "assigned_at",
+        "idle_since",
+        "elapsed_secs",
+        "threshold_secs",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's dispatch idle alert (crates/gh/src/coord/idle.rs, the coordinator's Idle): a seat with no task beside open unassigned issues, the card's idle seat beside ready work. The limit is idle_intake_controller (v2's CONTROLLER_AFTER, to the controller) or idle_intake_owner (OWNER_AFTER, to the owner).",
+      "properties": {
+        "kind": {
+          "const": "dispatch_idle"
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "v2's Idle.since: since when the seat has had no task. Not an added field."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "seat",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's finding of this kind.",
+      "properties": {
+        "kind": {
+          "const": "priority_activity_unknown"
+        },
+        "incident": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "v2's incident key, one line cut at 300 (single_line in crates/build-client/src/fleet_health.rs)."
+        },
+        "task": {
+          "type": "object",
+          "description": "A task: its repository and issue.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "An issue or pull request number."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "priority": {
+          "type": "string"
+        },
+        "assigned_at": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "v2's DateTime<Utc>: RFC 3339, as chrono writes it."
+        },
+        "elapsed_secs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "threshold_secs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string"
+        },
+        "waits": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "incident",
+        "task",
+        "seat",
+        "host",
+        "priority",
+        "assigned_at",
+        "elapsed_secs",
+        "threshold_secs",
+        "reason",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's finding of this kind.",
+      "properties": {
+        "kind": {
+          "const": "priority_evidence_unavailable"
+        },
+        "reference": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "reference",
+        "detail"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's DiskWatcher level: critical under min_free_gb, low under twice it. The trees behind it are optional: a reader that finds none says only how much is free.",
+      "properties": {
+        "kind": {
+          "const": "disk"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "level": {
+          "type": "string",
+          "enum": [
+            "low",
+            "critical"
+          ]
+        },
+        "free_gb": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "min_free_gb": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "min_free_gb",
+              "description": "The limit's row: doc.rules stall_limits min_free_gb, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        },
+        "largest": {
+          "type": "array",
+          "description": "The largest trees of the host by whole size, largest first. The watcher cuts the list. Absent: not known.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "tree": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "pattern": "^[^/\\\\]+$",
+                "description": "Which tree: its `key` in doc.state.host.v2 trees, or for a v2 row without a key `<repo>#<issue> (<seat>)`, or `<repo>#<issue> (<seat>, review)` where its `review` is true. Never its path."
+              },
+              "size_bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The whole tree: size_bytes of its row. It does not count toward the budget."
+              }
+            },
+            "required": [
+              "tree",
+              "size_bytes"
+            ]
+          }
+        },
+        "over_budget": {
+          "type": "array",
+          "description": "The trees whose build directory is over target_budget_gb, largest first. The watcher cuts the list. Empty: none is over. Absent: not known. A row whose build_bytes is null is never here.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "tree": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "pattern": "^[^/\\\\]+$",
+                "description": "Which tree: its `key` in doc.state.host.v2 trees, or for a v2 row without a key `<repo>#<issue> (<seat>)`, or `<repo>#<issue> (<seat>, review)` where its `review` is true. Never its path."
+              },
+              "build_bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The build directory alone: build_bytes of the tree's row, more than target_budget_gb decimal GB (reader check)."
+              }
+            },
+            "required": [
+              "tree",
+              "build_bytes"
+            ]
+          }
+        },
+        "target_budget_gb": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The budget that over_budget was judged by: doc.rules stall_limits target_budget_gb, in decimal GB. Only build_bytes counts toward it. A budget of 0 there turns the check off, and then both fields are absent."
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "level"
+      ],
+      "oneOf": [
+        {
+          "description": "The budget was not judged: neither field.",
+          "properties": {
+            "over_budget": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            },
+            "target_budget_gb": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            }
+          }
+        },
+        {
+          "description": "The budget was judged: both fields.",
+          "required": [
+            "over_budget",
+            "target_budget_gb"
+          ]
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "description": "A pull request that waits, for a review or for a landing that was asked. Two v2 sources: the Ready watchdog (crates/gh/src/routing/watchdog.rs, READY_ALERT_AFTER), with the limit ready_stalled; and the operator alert (OperatorAlert, OperatorInbox and SILENT_AFTER in crates/gh/src/coord/operator.rs; #2399 moves it to the watcher), with the limit operator_silent.",
+      "properties": {
+        "kind": {
+          "const": "ready_stalled"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "An issue or pull request number."
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full 40-character commit."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        },
+        "on": {
+          "type": "string",
+          "enum": [
+            "review",
+            "landing"
+          ],
+          "description": "Added (the designer's review 10879, follow-up 1): what the pull request waits for, in the words of doc.state.pr's waits.on. Absent: review."
+        }
+      },
+      "required": [
+        "kind",
+        "repo",
+        "pr",
+        "head",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the card). Its limit is controller_inbox_overdue (v2's [github] row).",
+      "properties": {
+        "kind": {
+          "const": "unread_inbox"
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "notes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "controller_inbox_overdue",
+              "description": "The limit's row: doc.rules stall_limits controller_inbox_overdue, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "seat",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the card): a schedule that did not run.",
+      "properties": {
+        "kind": {
+          "const": "schedule_missed"
+        },
+        "schedule": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_=-]{0,63}$",
+          "description": "A schedule's name: v2's TimerName."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "schedule",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's stale scheduler heartbeat (HB_STALE, crates/proto/src/timer/wire.rs; checked by doctor, scheduler_check_at in crates/install/src/doctor.rs), which #2399 moves to the watcher. Its limit is scheduler_stale. The signal is the scheduler's heartbeat document, doc.scheduler.heartbeat (v2's Hb at HGL_TIMERS/hb, written every HB_EVERY, 30 s, while it holds the lease). Stale: the check's time less the heartbeat's at is over the limit, or there is no valid heartbeat and the time since the watcher first missed it is over the limit. Absence alone is not stale. Trigger: a stopped scheduler sends no tick, so beside the check on each tick the watcher keeps a deadline of its own on the hub's clock, at the first whole second past the limit. It counts from the heartbeat's at or, with no valid heartbeat, from when the watcher first missed it. Each revision of doc.scheduler.heartbeat or doc.rules arms it again. No tick and no write of another unit is needed: with a heartbeat at 12:00:00 and a limit of 120 s, the watcher reports at 12:02:01. The deadline is a time-out inside the watcher and no timed job (hgl-ai#999, Q3).",
+      "properties": {
+        "kind": {
+          "const": "scheduler_stale"
+        },
+        "instance": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "v2 Hb.instance, <host>:<pid>, cut at 128 as the console shows it (crates/console/src/schedules.rs)."
+        },
+        "lease": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "v2 Hb.lease: the token of the lease the scheduler holds."
+        },
+        "last_heartbeat": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "v2 Hb.at, as a stamp: when the last heartbeat was written."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when): last_heartbeat; with no heartbeat, the first check that found none."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "scheduler_stale",
+              "description": "The limit's row: doc.rules stall_limits scheduler_stale, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "instance",
+        "lease",
+        "last_heartbeat",
+        "since",
+        "limit"
+      ],
+      "oneOf": [
+        {
+          "description": "A heartbeat is recorded and is older than the limit.",
+          "properties": {
+            "instance": {
+              "type": "string"
+            },
+            "lease": {
+              "type": "integer"
+            },
+            "last_heartbeat": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "description": "No heartbeat is recorded (v2: `no scheduler heartbeat recorded`): instance, lease and last_heartbeat are null.",
+          "properties": {
+            "instance": {
+              "const": null
+            },
+            "lease": {
+              "const": null
+            },
+            "last_heartbeat": {
+              "const": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the card): a restart hold that was not cleared.",
+      "properties": {
+        "kind": {
+          "const": "restart_hold"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "hold": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "hold",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the card): a host stopped for a reboot and not rebooted.",
+      "properties": {
+        "kind": {
+          "const": "reboot_pending"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "boot": {
+          "type": "string",
+          "minLength": 1
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the card): a seat that waits on a role's build that was not run. Source: doc.state.seat waits with on build and result not-run; build_id is its build_id, since its since, task the seat's task. The key is seat, build_id and since: a not-run again of the same build after req.builder.again has a new since (doc.state.seat: the event's env.time), so it is reported again. The other targets' fields are absent. It has no top-level `repo`, which is the gate's field.",
+      "properties": {
+        "kind": {
+          "const": "not_run_wait"
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "task": {
+          "type": "object",
+          "description": "A task: its repository and issue.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "An issue or pull request number."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "not_run_wait",
+              "description": "The limit's row: doc.rules stall_limits not_run_wait, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        },
+        "build_id": {
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "A build id: v2's check_build_id (crates/proto/src/build.rs), as req.builder.again's id (#2428)."
+        },
+        "target": {
+          "const": "build",
+          "description": "Added: which work is retried, so that one stall names one target: build (req.builder.again), run (req.tester.again) or gate (a new req.lander.land)."
+        },
+        "run_id": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "pr": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "head": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "main": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "platforms": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "ids": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "parts": {
+          "enum": [],
+          "description": "Absent: this seat is named by `seat` (no value passes an empty enum)."
+        },
+        "repo": {
+          "enum": [],
+          "description": "Absent: the gate's field (no value passes an empty enum). The repository of this wait is in `task`."
+        }
+      },
+      "required": [
+        "kind",
+        "seat",
+        "build_id",
+        "since",
+        "limit",
+        "target"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the card): a seat that waits on a role's test run that was not run. Source: doc.state.seat waits with on test and result not-run; run_id is its run_id, since its since. The key is seat, run_id and since: a not-run again of the same run after req.tester.again has a new since (doc.state.seat: the event's env.time), so it is reported again. The other targets' fields are absent. It has no top-level `repo`, which is the gate's field.",
+      "properties": {
+        "kind": {
+          "const": "not_run_wait"
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "task": {
+          "type": "object",
+          "description": "A task: its repository and issue.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "An issue or pull request number."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "not_run_wait",
+              "description": "The limit's row: doc.rules stall_limits not_run_wait, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "A test run id: v2's check_build_id (crates/proto/src/build.rs), as req.tester.again's id (#2428)."
+        },
+        "target": {
+          "const": "run",
+          "description": "Added: which work is retried, so that one stall names one target: build (req.builder.again), run (req.tester.again) or gate (a new req.lander.land)."
+        },
+        "build_id": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "pr": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "head": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "main": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "platforms": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "ids": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "parts": {
+          "enum": [],
+          "description": "Absent: this seat is named by `seat` (no value passes an empty enum)."
+        },
+        "repo": {
+          "enum": [],
+          "description": "Absent: the gate's field (no value passes an empty enum). The repository of this wait is in `task`."
+        }
+      },
+      "required": [
+        "kind",
+        "seat",
+        "run_id",
+        "since",
+        "limit",
+        "target"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "New in evt.watcher.stall.v2 (hgl-ai#3733): a v3 seat, named by its parts, that waits on a build of its own that was not run. Source: a doc.state.seat that has `parts` and no `seat`, whose waits has on build and result not-run; parts is copied from it, build_id is the wait's build_id, since its since, task the seat's task. The key is parts, build_id and since: a not-run again of the same build after req.builder.again has a new since, so it is reported again. `seat` and the other targets' fields are absent. It has no top-level `repo`, which is the gate's field.",
+      "properties": {
+        "kind": {
+          "const": "not_run_wait"
+        },
+        "parts": {
+          "$ref": "../bridge/seat-parts.v1.schema.json",
+          "description": "The seat that waits, by its parts, as doc.state.seat has them: a worker, a control seat or a control seat's topic."
+        },
+        "seat": {
+          "enum": [],
+          "description": "Absent: this seat is named by `parts` (no value passes an empty enum)."
+        },
+        "task": {
+          "type": "object",
+          "description": "A task: its repository and issue.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "An issue or pull request number."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "not_run_wait",
+              "description": "The limit's row: doc.rules stall_limits not_run_wait, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        },
+        "build_id": {
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "A build id: v2's check_build_id (crates/proto/src/build.rs), as req.builder.again's id (#2428)."
+        },
+        "target": {
+          "const": "build",
+          "description": "Added: which work is retried, so that one stall names one target: build (req.builder.again), run (req.tester.again) or gate (a new req.lander.land)."
+        },
+        "run_id": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "pr": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "head": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "main": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "platforms": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "ids": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "repo": {
+          "enum": [],
+          "description": "Absent: the gate's field (no value passes an empty enum). The repository of this wait is in `task` and `parts`."
+        }
+      },
+      "required": [
+        "kind",
+        "parts",
+        "build_id",
+        "since",
+        "limit",
+        "target"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "New in evt.watcher.stall.v2 (hgl-ai#3733): a v3 seat, named by its parts, that waits on a test run of its own that was not run. Source: a doc.state.seat that has `parts` and no `seat`, whose waits has on test and result not-run; parts is copied from it, run_id is the wait's run_id, since its since, task the seat's task. The key is parts, run_id and since: a not-run again of the same test run after req.tester.again has a new since, so it is reported again. `seat` and the other targets' fields are absent. It has no top-level `repo`, which is the gate's field.",
+      "properties": {
+        "kind": {
+          "const": "not_run_wait"
+        },
+        "parts": {
+          "$ref": "../bridge/seat-parts.v1.schema.json",
+          "description": "The seat that waits, by its parts, as doc.state.seat has them: a worker, a control seat or a control seat's topic."
+        },
+        "seat": {
+          "enum": [],
+          "description": "Absent: this seat is named by `parts` (no value passes an empty enum)."
+        },
+        "task": {
+          "type": "object",
+          "description": "A task: its repository and issue.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "An issue or pull request number."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "not_run_wait",
+              "description": "The limit's row: doc.rules stall_limits not_run_wait, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "A test run id: v2's check_build_id (crates/proto/src/build.rs), as req.tester.again's id (#2428)."
+        },
+        "target": {
+          "const": "run",
+          "description": "Added: which work is retried, so that one stall names one target: build (req.builder.again), run (req.tester.again) or gate (a new req.lander.land)."
+        },
+        "build_id": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "pr": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "head": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "main": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "platforms": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "ids": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "repo": {
+          "enum": [],
+          "description": "Absent: the gate's field (no value passes an empty enum). The repository of this wait is in `task` and `parts`."
+        }
+      },
+      "required": [
+        "kind",
+        "parts",
+        "run_id",
+        "since",
+        "limit",
+        "target"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the card): a gate whose build or tests were not run, which the lander waits on. Source: doc.state.pr waits with on gate and result not-run (a pull request's, not a seat's: the gate is asked by repository, pull request and head); repo and pr are the row's repo and number, head its head, main the wait's main, platforms the wait's platforms by name, since the wait's since, task the row's task where it has one. One stall for each attempt and each new work not run. As v2's ledger (crates/gh/src/coord/fleet_health.rs round), a stall is recorded under its key with its env.id before it is published, so a crash resends that id, and a key is dropped when a tick does not find it. The key is repo, pr, head and main, recorded with the ids its stalls named: a tick that finds the wait holding an id not yet named (new work not run, such as the test of the build that a new land ask built) reports again, past the limit, though no tick saw the wait end; one that finds only named ids (an item settled, or a replay: doc.state.pr folded again, the watcher restarted) does not. The coordinator can send a fresh req.lander.land after build_not_run (evt.lander.refused.v1). The lander then gates on the main it reads. It names no seat, build or run: seat, parts, build_id and run_id are absent.",
+      "properties": {
+        "kind": {
+          "const": "not_run_wait"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo. The pull request's."
+        },
+        "seat": {
+          "enum": [],
+          "description": "Absent: the gate is no seat's wait (no value passes an empty enum)."
+        },
+        "task": {
+          "type": "object",
+          "description": "A task: its repository and issue.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "An issue or pull request number."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "not_run_wait",
+              "description": "The limit's row: doc.rules stall_limits not_run_wait, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The pull request whose gate was not run."
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The head the gate was for: a full commit."
+        },
+        "target": {
+          "const": "gate",
+          "description": "Added: which work is retried, so that one stall names one target: build (req.builder.again), run (req.tester.again) or gate (a new req.lander.land)."
+        },
+        "build_id": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "run_id": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "main": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The gate attempt: the main the head was merged onto, doc.state.pr waits main."
+        },
+        "platforms": {
+          "type": "array",
+          "description": "The platforms of the attempt not run: doc.state.pr waits platforms, all of waits.main, the active attempt; doc.state.pr gate_held, work of another main, is never a source. Never empty (oneOf).",
+          "oneOf": [
+            {
+              "const": [],
+              "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf. A gate stall names at least one platform not run; one with none identifies no stalled work."
+            },
+            {
+              "type": "array",
+              "description": "A list with at least one item."
+            }
+          ],
+          "items": {
+            "type": "string",
+            "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+            "description": "A platform as file.unit.v1 names it."
+          }
+        },
+        "ids": {
+          "type": "array",
+          "description": "Added (#2399: distinct work reopens reporting): the work not run, doc.state.pr waits platforms' id, a build's or a test run's, one for each item in its order. A tick reports again when it finds one its key's stalls have not named. Never empty (oneOf).",
+          "oneOf": [
+            {
+              "const": [],
+              "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf."
+            },
+            {
+              "type": "array",
+              "description": "A list with at least one item."
+            }
+          ],
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+            "description": "A build or test run id: v2's check_build_id (crates/proto/src/build.rs)."
+          }
+        },
+        "parts": {
+          "enum": [],
+          "description": "Absent: the gate is no seat's wait (no value passes an empty enum)."
+        }
+      },
+      "required": [
+        "kind",
+        "repo",
+        "pr",
+        "head",
+        "main",
+        "platforms",
+        "ids",
+        "since",
+        "limit",
+        "target"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the card): a record that the forge adaptor set aside and has not written.",
+      "properties": {
+        "kind": {
+          "const": "forge_aside"
+        },
+        "message": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "message",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the watcher card; #2445): ready work that has no worker though the count N and the limits have room: a task, or a step of one, that waits for a worker of a role.",
+      "properties": {
+        "kind": {
+          "const": "unbound_work"
+        },
+        "task": {
+          "type": "object",
+          "description": "A task: its repository and issue.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The task's issue."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "role": {
+          "type": "string",
+          "pattern": "^(impl|review|debug|test|pin|review-[a-z][a-z0-9-]{0,30})$",
+          "description": "The worker's role that it waits for, as seat-parts.v1 names it."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "unbound_work",
+              "description": "The limit's row: doc.rules stall_limits unbound_work, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "task",
+        "role",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the watcher card; #2445): a worker that is still bound after its task is over, or whose clearing is not over: `pending` names the copies of its session still to release (doc.state.seat).",
+      "properties": {
+        "kind": {
+          "const": "bound_after_task"
+        },
+        "worker": {
+          "$ref": "../bridge/seat-parts.v1.schema.json",
+          "description": "The worker, by its parts."
+        },
+        "done_at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When its task was over: the hub's time."
+        },
+        "pending": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "number": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "host": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+              }
+            },
+            "required": [
+              "number",
+              "host"
+            ]
+          },
+          "description": "The bindings still to release, each with its host. Absent: it was never cleared."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "bound_after_task",
+              "description": "The limit's row: doc.rules stall_limits bound_after_task, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "worker",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the watcher card; #2445): a handover of a worker's state that is not over: the binding is written and the worker is not yet bound under it (evt.bridge.seat bound).",
+      "properties": {
+        "kind": {
+          "const": "handover_open"
+        },
+        "worker": {
+          "$ref": "../bridge/seat-parts.v1.schema.json",
+          "description": "The worker, by its parts."
+        },
+        "from": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The number of the binding before."
+        },
+        "to": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The number of the new binding."
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "The new binding's host."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "handover",
+              "description": "The limit's row: doc.rules stall_limits handover, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "worker",
+        "to",
+        "host",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the watcher card; #2445): a round end that is owed (evt.bridge.turn): a turn's work that is not yet committed and pushed, on the host that owes it.",
+      "properties": {
+        "kind": {
+          "const": "round_end_owed"
+        },
+        "worker": {
+          "$ref": "../bridge/seat-parts.v1.schema.json",
+          "description": "The worker, by its parts."
+        },
+        "binding": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The number of the binding whose turn owes it."
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "The host that owes it."
+        },
+        "turn": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The id of the turn that owes it."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "round_end_owed",
+              "description": "The limit's row: doc.rules stall_limits round_end_owed, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "worker",
+        "binding",
+        "host",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "places_empty"
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+        },
+        "limit": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "const": "places_empty"
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        },
+        "free": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "kind",
+        "since",
+        "limit",
+        "free"
+      ],
+      "description": "Free task places while an account is behind for longer than doc.rules stall_limits.places_empty. Take since and free from doc.coordinator.refill."
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "reader_stopped"
+        },
+        "service": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stream": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reader": {
+          "type": "string",
+          "minLength": 1
+        },
+        "waiting": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Count of unsettled events for this reader, including undelivered events and delivered events still being retried."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes).",
+              "const": "reader_stopped"
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "service",
+        "waiting",
+        "since",
+        "limit"
+      ],
+      "description": "A service's durable reader has made no progress since the start of the wait."
+    },
+    {
+      "type": "object",
+      "description": "Added in version 5 (hgl-ai#7243): hosts that are present run different versions of one unit for longer than the limit. Source: the unit's row in `units` of each doc.state.host.v2. A host that is asleep, whose heartbeat is stale or that has no row for the unit is not present and is not listed. So is one whose entry for the unit is not of the host's present boot: the entry counts only where it and the row both have `boot` and the two are equal. State drops the entries of an earlier boot when it takes the first up of a new one, and the watcher checks all the same. Where either `boot` is missing, the version is not known. The key is unit and since. The wait ends when all present hosts run one version. A roll that leaves them different does not start it again, so a host that is left behind is reported however often the others move.",
+      "properties": {
+        "kind": {
+          "const": "version_drift"
+        },
+        "unit": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "description": "The unit whose versions differ, such as `bridge`."
+        },
+        "hosts": {
+          "type": "array",
+          "description": "Every present host with the version it runs, by host name. At least two hosts and two versions, and each host once (reader check).",
+          "oneOf": [
+            {
+              "const": [],
+              "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf."
+            },
+            {
+              "type": "array",
+              "description": "A list with at least one item."
+            }
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "host": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+                "description": "`host` of the row."
+              },
+              "version": {
+                "type": "string",
+                "minLength": 1,
+                "description": "`version` of the unit's entry in the row."
+              }
+            },
+            "required": [
+              "host",
+              "version"
+            ]
+          }
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When the watcher first saw in these rows that the versions differ."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: doc.rules stall_limits version_drift, the one row of this kind. `seconds` is its value at the report, and is required. A row of zero turns the check off, so none is reported.",
+              "const": "version_drift"
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name",
+            "seconds"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "unit",
+        "hosts",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added in version 5 (hgl-ai#6292): test runs wait on a host that has free slots, and no step has started for longer than the limit. Source: doc.tester.resources.v1 of the host. The key is host and since. A step start, an empty queue or a full host ends the wait.",
+      "properties": {
+        "kind": {
+          "const": "test_queue_idle"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "`host` of the row: the tester's."
+        },
+        "waiting": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "`waiting` of the row: the runs that wait."
+        },
+        "free": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The slots in force less `used` of the row."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "`idle_since` of the row: since when runs wait beside a free slot with no step start."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's name: queue_stall_seconds of the row, the tester's effective value: `tester.queue_stall_seconds` of doc.rules for the host where set, else the host file's `[tester]` `queue_stall_seconds`, else 180. Zero turns the alert off, so none is reported. It is no row of stall_limits, so `seconds` is required.",
+              "const": "queue_stall_seconds"
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name",
+            "seconds"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "waiting",
+        "free",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added in version 6 (hgl-ai#7400): as many turns of one host as the limit names ended at their time limit within its period. Source: evt.bridge.turn (v2 and v3) of phase `ended` or `failed`, with `ending.kind` `limit` and `ending.limit` `time`. No other phase counts, whatever its `ending`, and neither does an end at the memory limit. A turn counts once by its `id`, at the time at which the hub first took its end; no host's clock decides. The watcher keeps the `id` of each such end at least for the period and for as long as the hub keeps the event, also while the check is off, and another end under an `id` on record adds nothing. A turn whose first report is no longer on record may be counted again when its host reports it a second time (ruling on hgl-ai#7400). The key is host and turn. It is reported once, and again only after the count was below the number.",
+      "properties": {
+        "kind": {
+          "const": "turns_at_limit"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "`host` of the turns: the host of the bridge that ran them. evt.bridge.turn holds it loosely, but a bridge's host has this form in binding.v1 and in its hub identity `bridge.<host>`. A record with any other names no host and does not count."
+        },
+        "turns": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The count: the turns of the host that ended at the time limit within the period. At least `limit.turns` (reader check)."
+        },
+        "tasks": {
+          "type": "array",
+          "description": "The tasks of the counted turns, each once (reader check), by repository and issue. A turn without a task, such as a control seat's, adds none, so the list may be empty and may be shorter than `turns`.",
+          "items": {
+            "type": "object",
+            "description": "A task: its repository and issue.",
+            "properties": {
+              "repo": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                "description": "A repository name: v2's check_repo."
+              },
+              "issue": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The task's issue."
+              }
+            },
+            "required": [
+              "repo",
+              "issue"
+            ]
+          }
+        },
+        "turn": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+          "description": "The `id` of the turn whose end brought the count to the number. It stays the same until the count was below the number, and a later crossing has another."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "The time at which the hub took the end of `turn`. It is for the reader to show, and no key: two crossings can fall in one second."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: doc.rules stall_limits turns_at_limit, the one row of this kind. `seconds` is the period, the row turns_at_limit_period, and is required.",
+              "const": "turns_at_limit"
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "turns": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The number of turns: the value of turns_at_limit at the report."
+            }
+          },
+          "required": [
+            "name",
+            "seconds",
+            "turns"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "turns",
+        "tasks",
+        "turn",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added in version 7 (hgl-ai#8013): a train that figures.red_builds holds back. Source: doc.lander.held.v1, whose values it repeats. It is reported at the first tick that finds the document, without a wait. The key is repo, since, spent, next and figure, so a change of a figure is reported once and a change of `members` or `command` alone is not. The stall is over when the document is gone or has another `since`, `spent`, `next` or `figure`: the later report takes its place. A reminder takes `members` and `command` from the document as it is then. A read that fails ends nothing.",
+      "properties": {
+        "kind": {
+          "const": "train_held"
+        },
+        "repo": {
+          "$ref": "../lander/doc.lander.held.v1.schema.json#/properties/repo"
+        },
+        "members": {
+          "$ref": "../lander/doc.lander.held.v1.schema.json#/properties/members"
+        },
+        "since": {
+          "$ref": "../lander/doc.lander.held.v1.schema.json#/properties/since"
+        },
+        "spent": {
+          "$ref": "../lander/doc.lander.held.v1.schema.json#/properties/spent"
+        },
+        "next": {
+          "$ref": "../lander/doc.lander.held.v1.schema.json#/properties/next"
+        },
+        "figure": {
+          "$ref": "../lander/doc.lander.held.v1.schema.json#/properties/figure"
+        },
+        "command": {
+          "$ref": "../lander/doc.lander.held.v1.schema.json#/properties/command"
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's name: lander.figures.red_builds of doc.rules, or the lander's own setting where that is absent. It is no row of stall_limits. Its value is `figure`.",
+              "const": "red_builds"
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "enum": [],
+              "description": "Absent: there is no wait before the report (no value passes an empty enum)."
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "repo",
+        "members",
+        "since",
+        "spent",
+        "next",
+        "figure",
+        "command",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added in version 8 (hgl-ai#8072): a unit's bucket is past one of its two limits. Source: the hub's own state of the stream KV_doc_<unit>. The key is unit and limit.name: a bucket past both limits is two stalls, and each ends when the bucket is no longer past its own limit. While it holds it is reported again after doc.rules stall_limits bucket_alert_every. A bucket that cannot be read is not known: it gives no stall and ends none.",
+      "properties": {
+        "kind": {
+          "const": "bucket_size"
+        },
+        "unit": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "description": "The unit whose bucket it is, such as `forge` for doc_forge."
+        },
+        "keys": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The keys of the bucket. A deleted key counts for as long as the hub keeps its marker. More than `limit.keys` where the limit is bucket_keys (reader check)."
+        },
+        "messages": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The messages that the bucket's stream holds: each key's kept revisions and the markers. At least `keys` (reader check)."
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The bytes that the hub gives for the stream. More than `limit.gb` decimal GB where the limit is bucket_gb (reader check)."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When the watcher first saw the bucket past this limit. It stays the same in each repeat."
+        },
+        "limit": {
+          "type": "object",
+          "description": "The limit that was passed, with its value for this unit at the report.",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "oneOf": [
+            {
+              "description": "Too many keys.",
+              "properties": {
+                "name": {
+                  "const": "bucket_keys",
+                  "description": "The limit's row: doc.rules stall_limits bucket_keys."
+                },
+                "keys": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "The most keys that this unit's bucket may have."
+                }
+              },
+              "required": [
+                "name",
+                "keys"
+              ]
+            },
+            {
+              "description": "Too many bytes.",
+              "properties": {
+                "name": {
+                  "const": "bucket_gb",
+                  "description": "The limit's row: doc.rules stall_limits bucket_gb."
+                },
+                "gb": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "The most decimal GB that this unit's bucket may have."
+                }
+              },
+              "required": [
+                "name",
+                "gb"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "unit",
+        "keys",
+        "messages",
+        "bytes",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added in version 9 (hgl-ai#8414): the hub's file store or memory store as a whole is past a share of its limit, or is full soon at its present growth. Source: `/jsz` on the hub's monitor port. The key is store and level, so a store has at most two incidents. Each is reported once and not repeated while it holds, also where its figures or the row in `limit` change. `high` is over when the store is below hub_store_percent. `critical` is over when it is below hub_store_critical_percent and no longer full within hub_store_full_within. Figures that cannot be read end nothing.",
+      "properties": {
+        "kind": {
+          "const": "hub_store"
+        },
+        "store": {
+          "enum": [
+            "file",
+            "memory"
+          ],
+          "description": "Which store of the hub."
+        },
+        "level": {
+          "enum": [
+            "high",
+            "critical"
+          ],
+          "description": "`high`: at hub_store_percent or more. `critical`: at hub_store_critical_percent or more, or full in less than hub_store_full_within. `critical` can come without `high`, where a store below the first share grows fast."
+        },
+        "used_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "What the store holds. It can be more than limit_bytes, where the limit was made smaller."
+        },
+        "limit_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The store's limit in the hub's configuration. A store without one is not judged."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When the watcher first saw the store at this level."
+        },
+        "growth_bytes_per_hour": {
+          "type": "integer",
+          "description": "The change of used_bytes over the last hub_store_growth_over, as bytes in an hour, rounded up to a whole byte: a store that grows has at least 1. Negative: the store shrinks. Absent: not measured yet."
+        },
+        "hours_left": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Whole hours, rounded down, until the store is full at its growth before that is rounded. 0: less than one hour, or full. Only where the store grows."
+        },
+        "largest": {
+          "type": "array",
+          "description": "The largest streams of this store, largest first, at most three (reader check). Empty: none is known.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "stream": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255,
+                "pattern": "^[^\\s.*>/\\\\]+$",
+                "description": "The stream's name on the hub. A bucket is the stream `KV_<bucket>`."
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "What the stream holds in the store."
+              }
+            },
+            "required": [
+              "stream",
+              "bytes"
+            ]
+          }
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The row of stall_limits that was passed, also where its default holds. Where both rows of `critical` are passed: hub_store_critical_percent.",
+              "enum": [
+                "hub_store_percent",
+                "hub_store_critical_percent",
+                "hub_store_full_within"
+              ]
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "enum": [],
+              "description": "Absent: there is no wait before the report (no value passes an empty enum)."
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "store",
+        "level",
+        "used_bytes",
+        "limit_bytes",
+        "since",
+        "largest",
+        "limit"
+      ],
+      "oneOf": [
+        {
+          "description": "`high`: the first share, with or without the hours.",
+          "properties": {
+            "level": {
+              "const": "high"
+            },
+            "limit": {
+              "properties": {
+                "name": {
+                  "enum": [
+                    "hub_store_percent"
+                  ]
+                }
+              }
+            }
+          },
+          "oneOf": [
+            {
+              "description": "The hours are not given.",
+              "properties": {
+                "hours_left": {
+                  "enum": [],
+                  "description": "Absent (no value passes an empty enum)."
+                }
+              }
+            },
+            {
+              "description": "The hours are given, so the store grows.",
+              "properties": {
+                "growth_bytes_per_hour": {
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "growth_bytes_per_hour",
+                "hours_left"
+              ]
+            }
+          ]
+        },
+        {
+          "description": "`critical`: the second share, with or without the hours, or the time left, always with them.",
+          "properties": {
+            "level": {
+              "const": "critical"
+            }
+          },
+          "oneOf": [
+            {
+              "$ref": "#/oneOf/38/oneOf/0/oneOf/0",
+              "properties": {
+                "limit": {
+                  "properties": {
+                    "name": {
+                      "enum": [
+                        "hub_store_critical_percent"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "$ref": "#/oneOf/38/oneOf/0/oneOf/1",
+              "properties": {
+                "limit": {
+                  "properties": {
+                    "name": {
+                      "enum": [
+                        "hub_store_critical_percent",
+                        "hub_store_full_within"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added in version 10 (hgl-ai#8944): an open item's wait is overdue (`Overdue` and `Wait` in `kit/src/wait.rs`). Source: `doc.<unit>.wait.<item>` (`wait.v1`) and the unit's open items. The key is `wait:<unit>:<item>`, where `<item>` is the item key token (`task.<repo>.<issue>`, `pull.<repo>.<pr>`, `message.<id>`, `pass.<repo>`). Three causes: `unnamed` (an open item with no `wait.v1` record past `stall_limits.wait.unnamed`), `late` (`until` passed by more than `stall_limits.wait.grace`), and `old` (`now - since` exceeds `stall_limits.wait.oldest` for `on` or `default`). `unnamed` has no `wait.v1` record, so `on`, `says`, `owed_by`, `until` and `way` are absent; `late` and `old` carry `on`, `owed_by`, `since`, `until` and optional `says` and `way` from the record.",
+      "properties": {
+        "kind": {
+          "const": "wait_overdue"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^wait:[a-z][a-z0-9-]{0,31}:[^\\s\\r\\n]+$",
+          "description": "Incident key `wait:<unit>:<item>`, where `<unit>` matches `unit` and `<item>` is the item part of `doc.<unit>.wait.<item>` (reader check)."
+        },
+        "unit": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "description": "The unit that holds the open item (for example, `coordinator`, `lander` or `forge`)."
+        },
+        "item": {
+          "$ref": "../common/wait.v1.schema.json#/properties/item",
+          "description": "What waits, in the form of `wait.v1` `item` (an object with one key; reader check)."
+        },
+        "cause": {
+          "type": "string",
+          "enum": [
+            "unnamed",
+            "late",
+            "old"
+          ],
+          "description": "Why the wait is overdue: `unnamed` (no wait record past the unnamed limit), `late` (`until` passed by more than grace), or `old` (age past `oldest`)."
+        },
+        "on": {
+          "$ref": "../common/wait.v1.schema.json#/properties/on",
+          "description": "What it waits for, from `wait.v1` `on`. Required for `late` and `old`; absent for `unnamed`."
+        },
+        "says": {
+          "$ref": "../common/wait.v1.schema.json#/properties/says",
+          "description": "Optional one-line description from `wait.v1` `says`. Absent for `unnamed`."
+        },
+        "owed_by": {
+          "$ref": "../common/wait.v1.schema.json#/properties/owed_by",
+          "description": "Who must move next, from `wait.v1` `owed_by` (an object with one key; reader check). Required for `late` and `old`; absent for `unnamed`."
+        },
+        "since": {
+          "$ref": "../common/wait.v1.schema.json#/properties/since",
+          "description": "When the wait began (from `wait.v1` `since`), or when the open item was first seen unnamed (`unnamed`), UTC."
+        },
+        "until": {
+          "$ref": "../common/wait.v1.schema.json#/properties/until",
+          "description": "The wait's deadline from `wait.v1` `until`, UTC. Required for `late` and `old`; absent for `unnamed`."
+        },
+        "way": {
+          "$ref": "../common/wait.v1.schema.json#/properties/way",
+          "description": "The command that gets past the wait, from `wait.v1` `way`. Optional for `late` and `old`; absent for `unnamed`."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Optional limit that was passed (`stall_limits.wait` row and its duration in seconds).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_.-]{0,63}$",
+              "description": "The limit row name (for example, `wait.grace`, `wait.unnamed` or `wait.oldest`)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "unit",
+        "item",
+        "cause",
+        "since"
+      ],
+      "oneOf": [
+        {
+          "description": "An open item has no `wait.v1` record past the unnamed limit.",
+          "properties": {
+            "cause": {
+              "const": "unnamed"
+            },
+            "on": {
+              "enum": []
+            },
+            "says": {
+              "enum": []
+            },
+            "owed_by": {
+              "enum": []
+            },
+            "until": {
+              "enum": []
+            },
+            "way": {
+              "enum": []
+            }
+          }
+        },
+        {
+          "description": "A `wait.v1` record is past `until` plus grace (`late`) or older than `oldest` (`old`).",
+          "properties": {
+            "cause": {
+              "enum": [
+                "late",
+                "old"
+              ]
+            }
+          },
+          "required": [
+            "on",
+            "owed_by",
+            "until"
+          ]
+        }
+      ]
+    }
+  ]
+}
