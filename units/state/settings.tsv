@@ -1,7 +1,7 @@
 # unit	name	default	source	live	reason	reader
 state	answer_for	60s	service	no	hub: wait for one answer	state/program:Settings
 state	host_version	1	service	no	hub: each reader takes v2 before the service writes it	state/program:Settings
-state	state.beside_reads_per_second	250	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.beside_reads_per_second
+state	state.beside_reads_per_second	1000	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.beside_reads_per_second
 state	state.day_bytes	524288	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.day_bytes
 state	state.day_lines	2000	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.day_lines
 state	state.event_keep_days	14	rules	yes	rules: doc.rules.v2	doc.rules.v2#state.event_keep_days

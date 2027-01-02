@@ -3,20 +3,29 @@
 use super::*;
 use chrono::Duration;
 use futures::{Stream, StreamExt, TryStreamExt};
-use hgl_ai_kit::{Clock, Lease, LeaseError, Running, hub::new_id, lock_acquire, lock_get};
+use hgl_ai_kit::{
+    Clock, Lease, LeaseError, Revisions, Running, hub::new_id, lock_acquire, lock_get,
+};
 
 const OWNER: &str = "doc.state.service";
 const HANDOFF: &str = "doc.state.handoff";
+/// How far the standby is, for the writer that waits for it.
+const PROGRESS: &str = "doc.state.handoff.progress";
 const TTL: Duration = Duration::seconds(120);
+/// Without a limit: how long the writer waits for a standby that gets no further. Also for
+/// one of a version that tells no progress.
+const STALLED: Duration = Duration::hours(2);
 
 /// Run until a stop with no replacement, or a successful handoff.
 /// A failed handoff leaves this instance serving until another stop.
+/// Without a limit it waits as long as the standby gets on with its reading.
 pub async fn serve(
     hub: Arc<dyn Hub>,
     projector: Projector,
-    limit: Duration,
+    limit: impl Into<Option<Duration>>,
     stops: impl Stream<Item = ()>,
 ) -> Result<()> {
+    let limit = limit.into();
     let mut stops = Box::pin(stops.fuse());
     let id = new_id();
     let (mut lease, listener) = match lock_acquire(hub.clone(), OWNER, &id, TTL).await {
@@ -56,7 +65,7 @@ pub async fn serve(
 async fn own(
     hub: Arc<dyn Hub>,
     projector: Projector,
-    limit: Duration,
+    limit: Option<Duration>,
     stops: &mut (impl Stream<Item = ()> + Unpin),
     lease: &mut Lease,
     listener: Option<(Running, reading::Gate)>,
@@ -175,13 +184,24 @@ async fn register(hub: &dyn Hub, id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn handoff(hub: &dyn Hub, token: &str, limit: Duration) -> Result<()> {
+async fn handoff(hub: &dyn Hub, token: &str, limit: Option<Duration>) -> Result<()> {
     let clock = hub.clock();
-    let until = clock.now() + limit;
-    let reply = tokio::select! {
-        biased;
-        () = clock.until(until) => anyhow::bail!("standby did not catch up in time"),
-        r = ask(hub,token) => r?,
+    let mut until = clock.now() + limit.unwrap_or(STALLED);
+    let request = new_id();
+    let (mut progress, mut furthest) = (None, reading::Furthest::default());
+    let reply = {
+        let asked = ask(hub, token, &request);
+        tokio::pin!(asked);
+        loop {
+            tokio::select! {
+                biased;
+                () = clock.until(until) => anyhow::bail!("standby did not catch up in time"),
+                r = &mut asked => break r?,
+                () = moved(hub, &request, &mut furthest, &mut progress), if limit.is_none() => {
+                    until = clock.now() + STALLED;
+                }
+            }
+        }
     };
     // The deadline bounds the wait, never cancels a commit in flight.
     if let Some(mut ticket) = reply {
@@ -205,7 +225,80 @@ async fn handoff(hub: &dyn Hub, token: &str, limit: Duration) -> Result<()> {
     Ok(())
 }
 
-async fn ask(hub: &dyn Hub, token: &str) -> Result<Option<Doc>> {
+/// Once the standby has told for `request` that it is further than each time before. A watch
+/// that is opened again gives the last word once more, which then counts for nothing.
+async fn moved(
+    hub: &dyn Hub,
+    request: &str,
+    furthest: &mut reading::Furthest,
+    progress: &mut Option<Revisions>,
+) {
+    let clock = hub.clock();
+    loop {
+        let told = match progress {
+            Some(told) => told.try_next().await.and_then(|told| {
+                told.ok_or_else(|| HubError::Invalid("the watch of the progress ended".into()))
+            }),
+            None => match hub.doc_watch(PROGRESS).await {
+                Ok(told) => {
+                    *progress = Some(told);
+                    continue;
+                }
+                Err(e) => Err(e),
+            },
+        };
+        match told {
+            Ok(told) => {
+                // The word for another request is of another wait, or of another standby.
+                if told.value["request"] == request
+                    && let Ok(told) = serde_json::from_value(told.value["progress"].clone())
+                    && furthest.take(told)
+                {
+                    return;
+                }
+                continue;
+            }
+            Err(e) => tracing::warn!(%e, "cannot see how far the standby is"),
+        }
+        *progress = None;
+        clock.until(clock.now() + Duration::seconds(1)).await;
+    }
+}
+
+/// Take each minute the pace that the rules have by then, as a first round can be long. Tell
+/// a writer that waits how far the round is, if that has changed.
+async fn tell(hub: &dyn Hub, id: &str, projector: &Projector) -> std::convert::Infallible {
+    let clock = hub.clock();
+    let mut told = Value::Null;
+    loop {
+        clock.until(clock.now() + Duration::minutes(1)).await;
+        let Some(progress) = projector.progress(hub).await else {
+            continue;
+        };
+        let written = async {
+            let ticket = hub.doc_get(HANDOFF).await?.map(|d| d.value);
+            let Some(ticket) = ticket.filter(|t| t["next"] == id && t["request"].is_string())
+            else {
+                return Ok(());
+            };
+            let value = json!({"next":id,"request":ticket["request"],"progress":progress});
+            if value == told {
+                return Ok(());
+            }
+            match hub.doc_get(PROGRESS).await? {
+                Some(d) => hub.doc_update(PROGRESS, value.clone(), d.revision).await?,
+                None => hub.doc_create(PROGRESS, value.clone()).await?,
+            };
+            told = value;
+            Ok::<_, HubError>(())
+        };
+        if let Err(e) = written.await {
+            tracing::warn!(%e, "cannot tell the progress of the standby");
+        }
+    }
+}
+
+async fn ask(hub: &dyn Hub, token: &str, request: &str) -> Result<Option<Doc>> {
     let Some(mut ticket) = hub.doc_get(HANDOFF).await? else {
         return Ok(None);
     };
@@ -213,7 +306,6 @@ async fn ask(hub: &dyn Hub, token: &str) -> Result<Option<Doc>> {
     if ticket.value["owner"] != token || ticket.value["accepted"] == true {
         return Ok(None);
     }
-    let request = new_id();
     ticket.value["request"] = json!(request);
     hub.doc_update(HANDOFF, ticket.value, ticket.revision)
         .await?;
@@ -269,6 +361,7 @@ async fn wait_turn(
             _ = stops.next(), if !committed => Some(Ok(())),
             () = &mut released => return Ok(Some(listener)),
             r = answer(hub.as_ref(),id,projector), if !committed => Some(r),
+            never = tell(hub.as_ref(),id,projector), if !committed => match never {},
         };
         while !committed {
             match withdraw(hub.as_ref(), id).await {
