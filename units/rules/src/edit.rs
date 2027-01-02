@@ -377,12 +377,19 @@ fn write(
         "use waivers.ID"
     );
     if section == "lander" {
+        let Some(sub) = sub else {
+            replace(doc, section, value);
+            return Ok(());
+        };
         let (field, name) = sub
-            .and_then(|s| s.split_once('.'))
-            .filter(|(field, _)| matches!(*field, "batch" | "group_conflict" | "figures"))
-            .context(
-                "use lander.batch.REPO or lander.group_conflict.REPO, or lander.figures.FIELD",
-            )?;
+            .split_once('.')
+            .filter(|(field, _)| {
+                matches!(
+                    *field,
+                    "batch" | "group_conflict" | "review_wait" | "figures"
+                )
+            })
+            .context("use lander.batch.REPO or lander.group_conflict.REPO, or lander.review_wait.REPO; figures use lander.figures.FIELD")?;
         if field == "figures" {
             return lander_figure(doc, name, value);
         }
