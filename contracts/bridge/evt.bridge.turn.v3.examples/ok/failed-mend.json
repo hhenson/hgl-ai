@@ -43,7 +43,7 @@
     },
     "binding": 1,
     "start_head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b",
-    "can_write": true,
+    "can_write": false,
     "end_head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b",
     "forge_has": true,
     "error": "Ready mend refused: work head 7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b does not contain claimed branch v3/q16-task at head c0ea2788a5dae72f06120952a7891a478fe0bcc5.",
