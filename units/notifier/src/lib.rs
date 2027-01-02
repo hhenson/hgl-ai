@@ -17,4 +17,8 @@ pub mod stall;
 pub mod wake;
 pub mod way;
 
+#[cfg(test)]
+#[path = "../tests/support/hub.rs"]
+pub(crate) mod test_hub;
+
 include!("../../../ci/v3-unit.rs");
