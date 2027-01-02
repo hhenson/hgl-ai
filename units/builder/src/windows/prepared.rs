@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::windows::{
     identity,
-    job::{self, End},
+    job::{self, DrainInterval, End},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -153,6 +153,16 @@ pub fn serve(root: &Path, flag: &OsStr, path: &OsStr) -> Result<()> {
     Ok(())
 }
 
+/// What the hub service passes to the owner of one build.
+#[derive(Clone, Copy)]
+pub struct HubRun<'a> {
+    pub repo: &'a str,
+    pub unit: &'a str,
+    pub step_jobs: usize,
+    /// As the service has it in force. The owner cannot see a live override.
+    pub drain: DrainInterval,
+}
+
 fn start(
     program: &Path,
     root: &Path,
@@ -160,7 +170,7 @@ fn start(
     id: &str,
     step: Option<String>,
     head: Option<String>,
-    expected: Option<(&str, &str, usize)>,
+    expected: Option<HubRun<'_>>,
 ) -> Result<(Child, Value, io::BufReader<ChildStdout>)> {
     check_build_id(id)?;
     let (command, location, target) = match (source, step, head) {
@@ -182,8 +192,11 @@ fn start(
         .arg(root)
         .arg(location)
         .args([id, &target]);
-    if let Some((repo, unit, jobs)) = expected {
-        launch.args([repo, unit]).arg(jobs.to_string());
+    if let Some(run) = expected {
+        launch
+            .args([run.repo, run.unit])
+            .arg(run.step_jobs.to_string())
+            .arg(run.drain.seconds().to_string());
     }
     let mut owner = launch
         .stdin(job::service_input()?)
@@ -289,7 +302,7 @@ pub fn own(
     id: &OsStr,
     target: &OsStr,
     fetch: bool,
-    expected: Option<(&str, &str, usize)>,
+    expected: Option<HubRun<'_>>,
 ) -> Result<()> {
     let mut accepted = false;
     let mut run = || -> Result<()> {
@@ -325,7 +338,7 @@ pub fn own(
             .stdout(Stdio::null());
         let name = target.to_str().context("invalid step")?;
         let (_, outcome) = checkout.with_step(name, |held, step| {
-            execute(&mut worker, Limits::of(step), held, &stop, || {
+            execute(&mut worker, Limits::of(step), held, &stop, None, || {
                 admit(settled::ADMITTED)
             })
         })?;
@@ -359,11 +372,13 @@ impl Limits {
 }
 
 /// Run one worker to its end, a stop or its time limit. The job is empty when this returns.
+/// Without a `drain` from the service, each job reads the setting of this host.
 fn execute(
     command: &mut Command,
     limits: Limits,
     checkout: &mut Checkout,
     stop: &OwnedHandle,
+    drain: Option<DrainInterval>,
     admit: impl FnOnce() -> Result<()>,
 ) -> Result<(End, Outcome)> {
     let mut worker = command.stdin(Stdio::piped()).spawn()?;
@@ -386,7 +401,9 @@ fn execute(
             }
         })();
         // Even loss of the reply pipe must not strand the checkout.
-        job.finish()?;
+        let drain = drain.unwrap_or_else(job::resolve_drain_interval);
+        tracing::debug!("job drain looks again after {}s", drain.seconds());
+        job.finish_with_interval(drain)?;
         Ok((ended, worker.wait()?))
     })?;
     let end = ended?;

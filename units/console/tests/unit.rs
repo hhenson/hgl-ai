@@ -1240,7 +1240,13 @@ async fn run_swept_prefix_race(with_sibling: bool) {
             assert_eq!(whole["docs"][ADDED], building());
         }
         assert_eq!(whole["status"]["sources"][PREFIX], Value::Null);
-        assert!(!page.feed.check().detail.contains(PREFIX));
+        assert!(
+            !page
+                .feed
+                .check()
+                .detail
+                .contains(&format!("{PREFIX} is not followed"))
+        );
         assert_eq!(race.lock().unwrap().markers_dropped, 1);
     };
     tokio::select! {

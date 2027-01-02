@@ -1078,6 +1078,18 @@ impl Picture {
             self.through = e.msg.place.seq;
             return Ok(true);
         }
+        let folded = self.fold_new(hub, e, reading).await?;
+        if folded {
+            reading.fold_one();
+        }
+        Ok(folded)
+    }
+    async fn fold_new(
+        &mut self,
+        hub: &dyn Hub,
+        e: &mut Event<'_>,
+        reading: &Reading,
+    ) -> Result<bool> {
         self.find_comment_pr(e);
         self.keep_point(e, reading.policy.points);
         self.guesses.extend(self.guess(e));
@@ -2138,6 +2150,8 @@ struct Inner {
     /// When the last save ended, also one that failed.
     saved_at: std::sync::Mutex<Option<hgl_ai_kit::Time>>,
     policy: std::sync::Mutex<(Option<Policy>, bool)>,
+    /// Held over a read of the rules, so that an older one cannot replace a newer one.
+    refresh: Mutex<()>,
     // What came of the event that was handled before the service took it.
     ahead: std::sync::Mutex<Option<(Place, String, Handled)>>,
 }
@@ -2164,6 +2178,12 @@ impl Projector {
         let inner = Arc::get_mut(&mut self.0).expect("a new projector is not shared");
         inner.reading.policy.picture_bytes = bytes;
         self
+    }
+
+    /// How many events this instance has folded, without those that it refused or had already.
+    /// A fold of the whole history counts each again.
+    pub fn folds(&self) -> u64 {
+        self.0.reading.folds()
     }
 
     /// As [`Projector::saving_every`], for a build whose fold is named `fold`.
@@ -2213,9 +2233,9 @@ impl Projector {
     }
 
     // One snapshot for the operation, including its replay, publication and save.
-    // Call with the picture lock held so an older read cannot replace a newer one.
     async fn limits(&self, hub: &dyn Hub, refresh: bool) -> Reading {
         let mut reading = self.0.reading.clone();
+        let _one = self.0.refresh.lock().await;
         let (cached, retry) = *self
             .0
             .policy
@@ -2247,6 +2267,7 @@ impl Projector {
             reading.beside_reads = Some(policy.beside);
         }
         reading.policy = policy;
+        reading.pace(policy.beside);
         reading
     }
 
@@ -2692,7 +2713,7 @@ async fn listen(
     projector: &Projector,
     standby: bool,
 ) -> hgl_ai_kit::hub::Result<(hgl_ai_kit::Running, reading::Gate)> {
-    projector.0.reading.begin(standby);
+    projector.0.reading.begin(hub.clock(), standby);
     let (gated, gate) = reading::gate(hub, projector.clone(), standby);
     let running = Service::new("state", env!("CARGO_PKG_VERSION"), gated)
         .consume(&schema::events())
