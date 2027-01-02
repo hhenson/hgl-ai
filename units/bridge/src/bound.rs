@@ -21,6 +21,8 @@ pub(super) struct Documents {
     open: Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<Record>>>>,
     /// The claims on trees that a recovery found, for the next pass of the loop to free.
     pub left: Mutex<Vec<claims::Claim>>,
+    /// Whose trees a start asks for while no listing has told.
+    pub holders: claims::Holders,
     /// Which seats, control seats too, this process may write for.
     pub locks: lock::SeatLocks,
     /// Held by a direct reader update until the hub answers, even
@@ -1902,6 +1904,12 @@ impl Bound {
         // Under a hold a run alone waits too, also that of a turn cut short.
         let held = state.holding(&cfg, &seat::task(&self.seat)).is_some();
         if held && !passes {
+            return Ok(());
+        }
+        // A turn that no document names may have the tree: the loop asks tree for this one.
+        if let Some(key) = seat::tree(&self.seat, host)
+            && !bus.bound.holders.known(&key, &self.seat)
+        {
             return Ok(());
         }
         let rules = state.revision;

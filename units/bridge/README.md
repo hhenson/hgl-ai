@@ -423,8 +423,24 @@ has no bridge.
 ## The free room and the trees of the host
 
 `src/host.rs` publishes `evt.bridge.host` at the start and then `host_every_s`
-after each one (#3893). It has a task of its own, with one listing at a time, so a
-slow one delays no turn.
+after each one (#3893). It has a task of its own, with one listing for it at a time,
+so a slow one delays no turn.
+
+No decision of the bridge needs a tree's size: only this event has them, for the
+watcher's disk check. What the bridge itself needs is who has each tree, to free those
+of turns that were cut short. So a start first asks `tree list --local --no-size --json`,
+which walks no tree, and again at each beat of 30 s until a listing was good (#8586).
+The listing with the sizes starts after the first answer, and runs beside any retry. It
+takes minutes on a host with many trees.
+
+Even the quick listing waits for each place that another command of tree has. So until a
+listing has told, a turn that is to start has its own tree alone asked for: a `tree free`
+in the name of a turn that never was frees nothing, and its `in-use` names who is there.
+A turn there that runs no more is freed as one from the listing. Where tree does not say,
+the turn waits, the check `claims` warns, and tree is asked again at each beat until it
+says or a listing has told. An answer that comes after the listing counts for nothing.
+Where tree refuses the question itself (`bad-request`), asking again would not help: that
+is logged, and the turn starts with no warning in `claims`.
 
 - `trees` is `hgl-ai tree list --local --json`, by the front on the PATH as `roles`
   calls it, without the paths and what the event has no field for.
@@ -436,9 +452,10 @@ slow one delays no turn.
   So does an event that the hub did not confirm, under its id and with no new
   listing until it is `host_every_s` old. One that the contract or the hub refuses
   waits for `host_every_s`.
-- A listing has no limit. Health's `host` warns once it takes longer than
-  `host_every_s`, and otherwise shows the last failure and when the hub last took
-  an event.
+- A listing has no limit. Health's `host` warns once one takes longer than
+  `host_every_s`, or fails: each of the two by itself, with its own command. It also
+  shows when the hub last took an event, and when the listing that measured its sizes
+  began.
 - Not stated: `memcap_gb`, `min_free_gb` (`doc.rules` has it), `bridge`
   (`evt.bridge.up`), power and accounts.
 
