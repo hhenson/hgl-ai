@@ -1177,4 +1177,24 @@ fn libraries_and_user_list_edits_choose_primary_and_scope() {
         recipe_dir_in("demo", "recipe", OwnDir::Reviewed),
         "units/builder/plans/demo/recipe/"
     );
+    // Only areas and missing units of the judge repository fall back to a reviewed plan.
+    assert_eq!(own_dir("web", false, false, false), OwnDir::Unit);
+    assert_eq!(
+        recipe_dir_in("demo", "web", own_dir("web", false, false, false)),
+        "units/web/"
+    );
+    assert_eq!(own_dir("web", false, false, true), OwnDir::Reviewed);
+    assert_eq!(
+        recipe_dir_in("demo", "web", own_dir("web", false, false, true)),
+        "units/builder/plans/demo/web/"
+    );
+    assert_eq!(own_dir(KIT, false, false, false), OwnDir::Reviewed);
+    assert_eq!(own_dir(CONTRACTS, false, false, false), OwnDir::Reviewed);
+    assert_eq!(own_dir(REPOSITORY, false, false, true), OwnDir::Unit);
+    assert_eq!(
+        recipe_dir_in("demo", REPOSITORY, own_dir(REPOSITORY, false, false, true)),
+        ""
+    );
+    assert_eq!(own_dir("web", true, false, true), OwnDir::Unit);
+    assert_eq!(own_dir("recipe", false, true, true), OwnDir::Lib);
 }

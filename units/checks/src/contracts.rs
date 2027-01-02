@@ -641,12 +641,8 @@ fn check_with(input: &Input, diff: &Diff, windows: bool) -> Result<Report> {
             continue;
         }
         let kept = old.map(|old| own_versions(path, old)).unwrap_or_default();
-        for other in own_versions(path, schema).difference(&kept) {
-            report.push(Finding::new(
-                "own-version",
-                path,
-                format!("refers to {other}, another version of its own id: a version stands alone"),
-            ));
+        for reference in own_versions(path, schema).difference(&kept) {
+            report.push(Finding::new("own-version", path, reference.message()));
         }
     }
     for path in &added {
@@ -726,8 +722,51 @@ fn check_with(input: &Input, diff: &Diff, windows: bool) -> Result<Report> {
     Ok(report)
 }
 
-/// The other versions of its own id that the schema at `path` refers to.
-fn own_versions(path: &str, schema: &Value) -> BTreeSet<String> {
+/// One `$ref` in a schema to another version of its own id, keyed by its place in the
+/// schema, resolved target path and JSON Pointer fragment so a second reference to the
+/// same version (or a changed fragment) is never masked by an existing one.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct OwnVersionRef {
+    at: Vec<schema::RefStep>,
+    target: String,
+    other: String,
+    fragment: String,
+}
+
+impl OwnVersionRef {
+    fn message(&self) -> String {
+        let mut at = String::new();
+        for step in &self.at {
+            if !at.is_empty() {
+                at.push('.');
+            }
+            match step {
+                schema::RefStep::Property(name) => {
+                    at.push_str("properties.");
+                    at.push_str(name);
+                }
+                schema::RefStep::Items => at.push_str("items"),
+                schema::RefStep::AdditionalProperties => at.push_str("additionalProperties"),
+                schema::RefStep::OneOf(i) => at.push_str(&format!("oneOf[{i}]")),
+            }
+        }
+        let target = if self.fragment.is_empty() {
+            self.other.clone()
+        } else {
+            format!("{}#{}", self.other, self.fragment)
+        };
+        if at.is_empty() {
+            format!("refers to {target}, another version of its own id: a version stands alone")
+        } else {
+            format!(
+                "{at}: refers to {target}, another version of its own id: a version stands alone"
+            )
+        }
+    }
+}
+
+/// The `$ref`s in the schema at `path` to other versions of its own id.
+fn own_versions(path: &str, schema: &Value) -> BTreeSet<OwnVersionRef> {
     let id = |path: &str| -> Option<String> {
         let file = path.rsplit('/').next()?;
         Some(file.strip_suffix(SCHEMA)?.to_owned())
@@ -739,11 +778,16 @@ fn own_versions(path: &str, schema: &Value) -> BTreeSet<String> {
     let Some((family, version)) = versions::split(&own) else {
         return found;
     };
-    schema::referenced_files(path, schema, &mut |_, file| {
+    schema::schema_refs(schema, &mut |at, file, fragment| {
         if let Some(other) = id(file)
             && versions::split(&other).is_some_and(|(f, v)| f == family && v != version)
         {
-            found.insert(other);
+            found.insert(OwnVersionRef {
+                at: at.to_vec(),
+                target: schema::target_path(path, file),
+                other,
+                fragment: fragment.to_owned(),
+            });
         }
     });
     found
@@ -911,6 +955,105 @@ mod tests {
             let head = [v1.clone(), v2.clone(), version(3, target)];
             assert_eq!(found(&both, &head), [""; 0], "{target}");
         }
+    }
+
+    #[test]
+    fn a_schema_with_an_own_version_ref_gains_no_second_one_or_new_fragment() {
+        let third = ID.replace(".v1", ".v3");
+        let third_schema = format!("{third}{SCHEMA}");
+        let make = |v: u32, extra: &str, ok: &str| {
+            let id = ID.replace(".v1", &format!(".v{v}"));
+            let mut files = contract(&schema(extra));
+            for (path, text) in &mut files {
+                *path = path.replace(ID, &id);
+                if path.contains("/ok/") {
+                    *text = ok.to_owned();
+                }
+            }
+            files
+        };
+        let own_findings = |base: &[Vec<(String, String)>], head: &[Vec<(String, String)>]| {
+            found(head.concat(), Some(base.concat()))
+                .into_iter()
+                .filter(|(rule, _)| rule == "own-version")
+                .map(|(_, file)| file)
+                .collect::<Vec<_>>()
+        };
+        let v2 = make(2, "", r#"{"id":"a"}"#);
+        let first = r#","old":{"$ref":"evt.demo.done.v2.schema.json#/properties/id"}"#;
+        let base = [v2.clone(), make(3, first, r#"{"id":"a","old":"b"}"#)];
+
+        // Adding a second property referring to another fragment of the same version is refused.
+        let second_fragment = format!(
+            r#"{first},"status":{{"$ref":"evt.demo.done.v2.schema.json#/properties/status"}}"#
+        );
+        let head_second_fragment = [
+            v2.clone(),
+            make(3, &second_fragment, r#"{"id":"a","old":"b","status":"ok"}"#),
+        ];
+        assert_eq!(
+            own_findings(&base, &head_second_fragment),
+            [third_schema.as_str()]
+        );
+
+        // Adding a second property referring to the exact same fragment is also refused.
+        let same_fragment = format!(
+            r#"{first},"other_id":{{"$ref":"evt.demo.done.v2.schema.json#/properties/id"}}"#
+        );
+        let head_same_fragment = [
+            v2.clone(),
+            make(3, &same_fragment, r#"{"id":"a","old":"b","other_id":"c"}"#),
+        ];
+        assert_eq!(
+            own_findings(&base, &head_same_fragment),
+            [third_schema.as_str()]
+        );
+
+        // Changing the existing reference's fragment is also refused.
+        let changed_fragment =
+            r#","old":{"$ref":"evt.demo.done.v2.schema.json#/properties/status"}"#;
+        let head_changed_fragment = [
+            v2.clone(),
+            make(3, changed_fragment, r#"{"id":"a","old":"b"}"#),
+        ];
+        assert_eq!(
+            own_findings(&base, &head_changed_fragment),
+            [third_schema.as_str()]
+        );
+
+        // Keeping the existing reference and adding an ordinary property (or a literal
+        // inside `default`) passes `own-version`.
+        let plain_addition = format!(
+            r#"{first},"note":{{"type":"string","default":{{"$ref":"evt.demo.done.v2.schema.json"}}}}"#
+        );
+        let head_plain = [
+            v2.clone(),
+            make(3, &plain_addition, r#"{"id":"a","old":"b","note":"x"}"#),
+        ];
+        assert_eq!(own_findings(&base, &head_plain), [""; 0]);
+
+        // Equivalent spelling (`./`) of the same reference at the same location is not a new ref.
+        let dot_slash = r#","old":{"$ref":"./evt.demo.done.v2.schema.json#/properties/id"}"#;
+        let head_dot_slash = [v2.clone(), make(3, dot_slash, r#"{"id":"a","old":"b"}"#)];
+        assert_eq!(own_findings(&base, &head_dot_slash), [""; 0]);
+
+        // A second reference added inside `oneOf` or `items` is also caught.
+        let one_of_base_schema =
+            r#"{"type":"object","oneOf":[{"$ref":"evt.demo.done.v2.schema.json#/properties/id"}]}"#;
+        let one_of_head_schema = r#"{"type":"object","oneOf":[{"$ref":"evt.demo.done.v2.schema.json#/properties/id"},{"$ref":"evt.demo.done.v2.schema.json#/properties/id"}]}"#;
+        let raw_v3 = |sch: &str| {
+            contract(sch)
+                .into_iter()
+                .map(|(p, t)| (p.replace(ID, &third), t))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            own_findings(
+                &[v2.clone(), raw_v3(one_of_base_schema)],
+                &[v2, raw_v3(one_of_head_schema)],
+            ),
+            [third_schema.as_str()]
+        );
     }
 
     #[test]

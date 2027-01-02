@@ -55,6 +55,10 @@ pub(in crate::receiver) struct Tasks {
     /// Verified event IDs of cited compile publications for the locked scan.
     #[serde(skip)]
     pub compile_events: BTreeSet<String>,
+    /// Extra immutable KV bounds (compile receipts and replay records) to
+    /// recheck under the landing locks alongside the mark's own bounds.
+    #[serde(skip)]
+    pub compile_docs: Vec<Bound>,
 }
 
 impl Tasks {
@@ -102,6 +106,7 @@ impl Tasks {
             group_of_one: false,
             related: None,
             compile_events: BTreeSet::new(),
+            compile_docs: Vec::new(),
         })
     }
 
@@ -289,7 +294,7 @@ impl Tasks {
     }
 }
 
-fn tail(info: &Value, bounds: &[Bound], previous: u64) -> Result<u64> {
+fn tail(info: &Value, bounds: &[Bound], previous: u64, min_retained: Option<u64>) -> Result<u64> {
     let state = &info["state"];
     let last = state["last_seq"].as_u64().context("missing EVT tail")?;
     let first = state["first_seq"].as_u64().context("missing EVT start")?;
@@ -300,6 +305,7 @@ fn tail(info: &Value, bounds: &[Bound], previous: u64) -> Result<u64> {
         info.get("error").is_none()
             && info["config"]["name"] == EVENTS
             && last >= previous
+            && min_retained.is_none_or(|c| first > 0 && first <= c)
             && bounds
                 .iter()
                 .filter(|b| b.stream == EVENTS)
@@ -378,7 +384,11 @@ impl Events for Reader {
 /// fixed tail. Events that arrive meanwhile do not move it, so steady traffic
 /// cannot keep an attempt here.
 async fn scan(source: &impl Events, bounds: &[Bound], tasks: &Tasks) -> Result<()> {
-    for b in bounds.iter().filter(|b| b.stream != EVENTS) {
+    for b in bounds
+        .iter()
+        .chain(&tasks.compile_docs)
+        .filter(|b| b.stream != EVENTS)
+    {
         source.document(b).await?;
     }
     let after = bounds
@@ -387,7 +397,8 @@ async fn scan(source: &impl Events, bounds: &[Bound], tasks: &Tasks) -> Result<(
         .map(|b| b.after)
         .min()
         .context("missing EVT bounds")?;
-    let end = tail(&source.info().await?, bounds, after)?;
+    let min_retained = tasks.compile.as_ref().and_then(|c| c.min_compiled());
+    let end = tail(&source.info().await?, bounds, after, min_retained)?;
     let mut contracts = None;
     let mut seq = after;
     while seq < end {
@@ -399,22 +410,33 @@ async fn scan(source: &impl Events, bounds: &[Bound], tasks: &Tasks) -> Result<(
         if let Err(error) = read {
             if error.is::<Passed>() {
                 // Do not attribute a blocking place to a replacement stream.
-                tail(&source.info().await?, bounds, end)?;
+                tail(&source.info().await?, bounds, end, min_retained)?;
                 return Err(error);
             }
             return Err(error.context(format!("unreadable EVT place {seq}")));
         }
     }
-    tail(&source.info().await?, bounds, end)?;
+    tail(&source.info().await?, bounds, end, min_retained)?;
     Ok(())
 }
 
-/// Check stream identity, bound coverage, and absence of interior deletions,
-/// returning the retained floor (`first_seq.max(1)`).
-fn intact_floor(info: &Value, b: &Bound, previous: u64) -> Result<u64> {
-    let last = tail(info, std::slice::from_ref(b), previous)?;
+/// Retained EVT bounds and whether `[first_seq, last_seq]` has zero interior deletions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::receiver) struct EvtCoverage {
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub intact: bool,
+}
+
+fn evt_coverage(
+    info: &Value,
+    b: &Bound,
+    previous: u64,
+    min_retained: Option<u64>,
+) -> Result<EvtCoverage> {
+    let last_seq = tail(info, std::slice::from_ref(b), previous, min_retained)?;
     let state = &info["state"];
-    let first = state["first_seq"].as_u64().context("missing EVT start")?;
+    let first_seq = state["first_seq"].as_u64().context("missing EVT start")?;
     let messages = state["messages"]
         .as_u64()
         .context("missing EVT message count")?;
@@ -423,19 +445,38 @@ fn intact_floor(info: &Value, b: &Bound, previous: u64) -> Result<u64> {
         .map(|v| v.as_u64().context("invalid EVT deleted count"))
         .transpose()?
         .unwrap_or(0);
-    let expected = if first > 0 && last >= first {
-        last - first + 1
+    let expected = if first_seq > 0 && last_seq >= first_seq {
+        last_seq - first_seq + 1
     } else {
         0
     };
-    ensure!(
-        deleted == 0 && messages == expected,
-        "EVT has deleted sequences"
-    );
-    Ok(first.max(1))
+    Ok(EvtCoverage {
+        first_seq,
+        last_seq,
+        intact: deleted == 0 && messages == expected,
+    })
+}
+
+/// Check stream identity, bound coverage, and absence of interior deletions,
+/// returning the retained floor (`first_seq.max(1)`).
+fn intact_floor(info: &Value, b: &Bound, previous: u64) -> Result<u64> {
+    let cov = evt_coverage(info, b, previous, None)?;
+    ensure!(cov.intact, "EVT has deleted sequences");
+    Ok(cov.first_seq.max(1))
 }
 
 impl Reader {
+    /// Check EVT stream identity and coverage through `min_retained` and `b.after`,
+    /// reporting whether the retained interval has zero interior deletions.
+    pub(in crate::receiver) async fn evt_info(
+        &self,
+        b: &Bound,
+        min_retained: u64,
+    ) -> Result<EvtCoverage> {
+        let info = self.info().await?;
+        evt_coverage(&info, b, b.after, Some(min_retained))
+    }
+
     /// Check the bound, stream identity, and absence of interior deletions,
     /// returning the retained floor. The floor can advance during a scan as
     /// old events expire.
@@ -557,8 +598,8 @@ mod tests {
         let (_, mut bounds) = evidence();
         bounds.retain(|b| b.subject == TURN);
         let info = json!({"config":{"name":"EVT"},"created":bounds[0].created,"state":{"first_seq":4111,"last_seq":4110}});
-        assert_eq!(tail(&info, &bounds, 4110).unwrap(), 4110);
-        assert!(tail(&info, &bounds, 4111).is_err());
+        assert_eq!(tail(&info, &bounds, 4110, None).unwrap(), 4110);
+        assert!(tail(&info, &bounds, 4111, None).is_err());
         for (path, bad) in [
             ("/created", json!("2026-12-21T00:00:00Z")),
             ("/config/name", json!("OTHER")),
@@ -567,7 +608,7 @@ mod tests {
         ] {
             let mut changed = info.clone();
             *changed.pointer_mut(path).unwrap() = bad;
-            assert!(tail(&changed, &bounds, 4110).is_err(), "{path}");
+            assert!(tail(&changed, &bounds, 4110, None).is_err(), "{path}");
         }
     }
 

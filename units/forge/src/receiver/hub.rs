@@ -9,7 +9,7 @@
 //! the lander read, and must have lost nothing that it stored after the place.
 mod scoped;
 pub use scoped::scoped_events;
-pub(super) use scoped::{Related, Tasks, related};
+pub(super) use scoped::{EvtCoverage, Related, Tasks, related};
 
 use super::Config;
 use anyhow::{Context, Result, bail, ensure};
@@ -180,6 +180,60 @@ impl Reader {
             .await?;
         check_stream(&reply, stream)?;
         payload(reply, subject, seq)
+    }
+
+    /// Read an immutable create-only PUT KV entry under the bound stream
+    /// identity, verifying no earlier revision, no later revision or deletion,
+    /// and matching stream creation time.
+    pub(super) async fn immutable_kv(
+        &self,
+        stream: &str,
+        subject: &str,
+        created: chrono::DateTime<chrono::Utc>,
+        expected_rev: Option<u64>,
+    ) -> Result<(u64, Vec<u8>)> {
+        ensure!(
+            !stream.is_empty() && !subject.is_empty() && !subject.contains(['*', '>']),
+            "invalid immutable KV target"
+        );
+        let reply = self
+            .ask(
+                format!("{API_PREFIX}.STREAM.MSG.GET.{stream}"),
+                json!({"last_by_subj": subject}),
+            )
+            .await?;
+        check_stream(&reply, stream)?;
+        let rev = reply["message"]["seq"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .context("missing immutable KV record")?;
+        ensure!(
+            expected_rev.is_none_or(|want| rev == want),
+            "unexpected immutable KV revision"
+        );
+        let bytes = payload(reply, subject, rev)?;
+        super::unique::check(&bytes)?;
+        let first = self
+            .ask(
+                format!("{API_PREFIX}.STREAM.MSG.GET.{stream}"),
+                json!({"seq": 1, "next_by_subj": subject}),
+            )
+            .await?;
+        check_stream(&first, stream)?;
+        ensure!(
+            first.get("error").is_none()
+                && first.pointer("/message/seq").and_then(Value::as_u64) == Some(rev)
+                && first.pointer("/message/subject").and_then(Value::as_str) == Some(subject),
+            "immutable KV record has an earlier revision"
+        );
+        let b = Bound {
+            stream: stream.to_owned(),
+            subject: subject.to_owned(),
+            after: rev,
+            created,
+        };
+        self.unchanged(std::slice::from_ref(&b)).await?;
+        Ok((rev, bytes))
     }
 
     /// Refuse the first difference. A read that fails refuses too.
