@@ -11,8 +11,8 @@ use store::{Monitor, Port};
 use system::{Device, Here, Machine, Reading};
 use tokio::sync::watch;
 
-mod store;
-mod system;
+pub(super) mod store;
+pub(super) mod system;
 mod volumes;
 pub(super) use system::free;
 
@@ -272,6 +272,7 @@ struct State {
     /// When the document was last written.
     written: Option<String>,
     wrong: Option<String>,
+    offer_wrong: Option<String>,
     /// The figures in force for the hub's store, on the hub's host.
     store: Option<store::Set>,
     /// The volumes that the host file names, and why some of them have no figures.
@@ -293,6 +294,32 @@ impl State {
         }
         self.named = named.to_vec();
         self.missing = missing;
+    }
+
+    fn check(&self) -> Check {
+        let written = self.written.as_deref().unwrap_or("nothing yet");
+        let mut detail = format!("last written: {written}");
+        if let Some(store) = &self.store {
+            detail = format!("{detail}; {store}");
+        }
+        if !self.named.is_empty() {
+            detail = format!("{detail}; volumes: {}", volumes::shown(&self.named));
+        }
+        let wrong: Vec<&str> = self
+            .wrong
+            .iter()
+            .chain(self.offer_wrong.iter())
+            .chain(self.missing.iter().map(|(_, why)| why))
+            .map(|w| &**w)
+            .collect();
+        if wrong.is_empty() {
+            return Check::ok("load", detail);
+        }
+        Check::warn(
+            "load",
+            format!("{}; {detail}", wrong.join("; ")),
+            "check the hub, and [tree] work_root, [hub_store] and [load] in the host file",
+        )
     }
 }
 
@@ -318,6 +345,18 @@ impl Shown {
         });
     }
 
+    fn set_offer_error(&self, wrong: Option<String>) {
+        self.0.send_modify(|shown| {
+            if let Some(why) = wrong
+                .as_ref()
+                .filter(|why| shown.offer_wrong.as_ref() != Some(why))
+            {
+                tracing::warn!("the load of this machine: {why}");
+            }
+            shown.offer_wrong = wrong;
+        });
+    }
+
     /// Each volume that has no figures is said once in the log, until it has some.
     fn volumes(&self, named: &[volumes::Named], missing: Vec<(volumes::Named, String)>) {
         self.0.send_modify(|shown| {
@@ -328,29 +367,7 @@ impl Shown {
     }
 
     pub fn check(&self) -> Check {
-        let shown = self.0.borrow();
-        let written = shown.written.as_deref().unwrap_or("nothing yet");
-        let mut detail = format!("last written: {written}");
-        if let Some(store) = &shown.store {
-            detail = format!("{detail}; {store}");
-        }
-        if !shown.named.is_empty() {
-            detail = format!("{detail}; volumes: {}", volumes::shown(&shown.named));
-        }
-        let wrong: Vec<&str> = shown
-            .wrong
-            .iter()
-            .chain(shown.missing.iter().map(|(_, why)| why))
-            .map(|w| &**w)
-            .collect();
-        if wrong.is_empty() {
-            return Check::ok("load", detail);
-        }
-        Check::warn(
-            "load",
-            format!("{}; {detail}", wrong.join("; ")),
-            "check the hub, and [tree] work_root, [hub_store] and [load] in the host file",
-        )
+        self.0.borrow().check()
     }
 }
 
@@ -367,11 +384,26 @@ impl Drop for Load {
 }
 
 impl Load {
-    pub fn start(bus: &Bus, host: &str, file: Option<PathBuf>, tuning: &tuning::Shown) -> Self {
+    pub fn start(
+        bus: &Bus,
+        host: &str,
+        file: Option<PathBuf>,
+        tuning: &tuning::Shown,
+        offer: &offer::State,
+    ) -> Self {
         let machine = Arc::new(Here::new());
-        Self::of(bus, host, file, tuning, machine, Arc::new(Monitor))
+        Self::with_offer(
+            bus,
+            host,
+            file,
+            tuning,
+            machine,
+            Arc::new(Monitor),
+            offer.clone(),
+        )
     }
 
+    #[cfg(test)]
     fn of(
         bus: &Bus,
         host: &str,
@@ -379,6 +411,26 @@ impl Load {
         tuning: &tuning::Shown,
         machine: Arc<dyn Machine>,
         port: Arc<dyn Port>,
+    ) -> Self {
+        Self::with_offer(
+            bus,
+            host,
+            file,
+            tuning,
+            machine,
+            port,
+            offer::State::ready(offer::Snapshot::default()),
+        )
+    }
+
+    pub(super) fn with_offer(
+        bus: &Bus,
+        host: &str,
+        file: Option<PathBuf>,
+        tuning: &tuning::Shown,
+        machine: Arc<dyn Machine>,
+        port: Arc<dyn Port>,
+        offer: offer::State,
     ) -> Self {
         let shown = Shown::default();
         let keeper = Keeper {
@@ -388,6 +440,8 @@ impl Load {
             machine,
             port,
             shown: shown.clone(),
+            offer,
+            offer_written: false,
             work: None,
             store: None,
             local_store: None,
@@ -404,6 +458,16 @@ impl Load {
 
     pub fn check(&self) -> Check {
         self.shown.check()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn wait_check(&self, pred: impl Fn(&str) -> bool) -> String {
+        let mut rx = self.shown.0.subscribe();
+        let state = rx
+            .wait_for(|state| pred(&state.check().line()))
+            .await
+            .unwrap();
+        state.check().line()
     }
 }
 
@@ -432,6 +496,9 @@ struct Keeper {
     machine: Arc<dyn Machine>,
     port: Arc<dyn Port>,
     shown: Shown,
+    offer: offer::State,
+    /// True once the offer has been written at least once from a live snapshot.
+    offer_written: bool,
     /// The work root, as the host file last had it.
     work: Option<PathBuf>,
     /// The local monitor and its fallback thresholds.
@@ -451,13 +518,15 @@ struct Keeper {
 impl Keeper {
     async fn run(mut self, mut tuning: watch::Receiver<tuning::Effective>) {
         let clock = self.bus.hub.clock();
+        let mut offer = self.offer.follow();
+        let mut offer_closed = false;
         loop {
             let (set, limits) = {
                 let current = tuning.borrow_and_update();
                 (current.0, current.2)
             };
             let at = clock.now();
-            self.sample(&set, limits).await;
+            self.sample(&set, limits, &mut offer).await;
             loop {
                 let every = tuning.borrow_and_update().0.load_every_s;
                 let next = at + chrono::Duration::seconds(every.into());
@@ -467,12 +536,28 @@ impl Keeper {
                     changed = tuning.changed() => if changed.is_err() {
                         return;
                     },
+                    changed = offer.changed(), if !self.offer_written && !offer_closed => {
+                        match changed {
+                            Ok(()) => {
+                                let set = tuning.borrow_and_update().0;
+                                let now = Time::from_timestamp(clock.now().timestamp(), 0)
+                                    .unwrap_or_default();
+                                self.write_offer(now, &set, &mut offer).await;
+                            }
+                            Err(_) => offer_closed = true,
+                        }
+                    }
                 }
             }
         }
     }
 
-    async fn sample(&mut self, tuning: &Tuning, limits: tuning::Limits) {
+    async fn sample(
+        &mut self,
+        tuning: &Tuning,
+        limits: tuning::Limits,
+        offer: &mut watch::Receiver<Option<offer::Snapshot>>,
+    ) {
         // A file that cannot be read now leaves the last work root.
         if let Some(work) = self.file.as_deref().and_then(|f| work_root(f).ok()) {
             self.work = work;
@@ -554,7 +639,32 @@ impl Keeper {
                 None
             }
         };
+        self.write_offer(at, tuning, offer).await;
         self.shown.set(written, wrong, self.store.as_ref());
+    }
+
+    async fn write_offer(
+        &mut self,
+        at: Time,
+        tuning: &Tuning,
+        offer: &mut watch::Receiver<Option<offer::Snapshot>>,
+    ) {
+        let Some(snapshot) = offer.borrow_and_update().clone() else {
+            return;
+        };
+        let Some(reading) = self.last.as_ref() else {
+            return;
+        };
+        match offer::write(&*self.bus.hub, &self.host, at, tuning, reading, &snapshot).await {
+            Ok(()) => {
+                self.offer_written = true;
+                self.shown.set_offer_error(None);
+            }
+            Err(error) => {
+                self.shown
+                    .set_offer_error(Some(format!("offer not written: {error:#}")));
+            }
+        }
     }
 
     /// The machine's reading, and when it was taken.

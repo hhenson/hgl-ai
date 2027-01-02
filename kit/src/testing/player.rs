@@ -520,6 +520,8 @@ pub fn reads_of(unit: &UnitToml) -> Vec<String> {
             _ if id == ALIVE => Some("doc.*.alive.>".to_owned()),
             // Per-tick work records belong to the unit that ran the job.
             _ if id == "work-pass.v1" => Some("doc.*.pass.>".to_owned()),
+            // Open-item wait records belong to the unit that holds the next step.
+            _ if id == "wait.v1" => Some("doc.*.wait.>".to_owned()),
             "override-record" => Some("evt.*.override".to_owned()),
             // The envelope alone: notes, whose bodies it leaves to another.
             _ if id == ENVELOPE => Some("note.>".to_owned()),
@@ -1622,40 +1624,79 @@ mod tests {
         assert_eq!(given.unwrap().id.as_deref(), Some("not an id"));
     }
 
-    #[tokio::test]
-    async fn work_pass_reads_are_scoped_to_pass_documents_and_version_one() {
+    struct CommonDocScope<'a> {
+        contract: &'a str,
+        filter: &'a str,
+        producers: &'a [&'a str],
+        allowed: &'a str,
+        private: &'a str,
+        value: Value,
+        rejected: &'a [&'a str],
+    }
+
+    async fn assert_common_doc_reads_scoped(case: CommonDocScope<'_>) {
         let player = Player::new(&crate::testing::data::sample_contracts()).unwrap();
         let unit = UnitToml {
             name: "reader".into(),
-            consumes: vec!["work-pass.v1".into()],
+            consumes: vec![case.contract.into()],
             ..UnitToml::default()
         };
-        assert_eq!(reads_of(&unit), ["doc.*.pass.>"]);
+        assert_eq!(reads_of(&unit), [case.filter]);
         player.limit_reads(&unit);
         let reader = player.connect("reader");
-        for producer in ["reports", "integration"] {
-            let key = format!("doc.{producer}.pass.daily.my_2erepo.tick-1");
-            let value = json!({"repo":"my.repo","tick":"tick-1","started_at":"20261226T060000Z"});
+        for producer in case.producers {
+            let key = format!("doc.{producer}.{}", case.allowed);
             player
                 .connect(producer)
-                .doc_create(&key, value.clone())
+                .doc_create(&key, case.value.clone())
                 .await
                 .unwrap();
-            assert_eq!(reader.doc_get(&key).await.unwrap().unwrap().value, value);
+            assert_eq!(
+                reader.doc_get(&key).await.unwrap().unwrap().value,
+                case.value
+            );
             assert!(
                 reader
-                    .doc_get(&format!("doc.{producer}.private.tick-1"))
+                    .doc_get(&format!("doc.{producer}.{}", case.private))
                     .await
                     .is_err()
             );
         }
-        for id in ["work-pass.v2", "other-pass.v1"] {
+        for id in case.rejected {
             let other = UnitToml {
-                consumes: vec![id.into()],
+                consumes: vec![(*id).into()],
                 ..UnitToml::default()
             };
             assert!(reads_of(&other).is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn work_pass_reads_are_scoped_to_pass_documents_and_version_one() {
+        assert_common_doc_reads_scoped(CommonDocScope {
+            contract: "work-pass.v1",
+            filter: "doc.*.pass.>",
+            producers: &["reports", "integration"],
+            allowed: "pass.daily.my_2erepo.tick-1",
+            private: "private.tick-1",
+            value: json!({"repo":"my.repo","tick":"tick-1","started_at":"20261226T060000Z"}),
+            rejected: &["work-pass.v2", "other-pass.v1"],
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn wait_reads_are_scoped_to_wait_documents_and_version_one() {
+        assert_common_doc_reads_scoped(CommonDocScope {
+            contract: "wait.v1",
+            filter: "doc.*.wait.>",
+            producers: &["coordinator", "lander"],
+            allowed: "wait.task.hgl-ai.9016",
+            private: "private.task.1",
+            value: json!({"on": "landing"}),
+            rejected: &["wait.v2", "other-wait.v1"],
+        })
+        .await;
     }
 
     /// What a `unit.toml` consumes is what its unit may read: events by subject, documents
@@ -1674,6 +1715,7 @@ mod tests {
                 "note.review.v1",
                 "up.v1",
                 "alive.v1",
+                "wait.v1",
                 "override-record.v1",
                 "req.keeper.count.v1",
                 "file.u.limits.v1",
@@ -1687,6 +1729,7 @@ mod tests {
             reads_of(&unit),
             [
                 "doc.*.alive.>",
+                "doc.*.wait.>",
                 "doc.deploy.set",
                 "doc.deploy.set.>",
                 "doc.rules.>",

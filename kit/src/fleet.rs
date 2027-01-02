@@ -1,5 +1,6 @@
-//! Fleet offers and live host settings: what each host offers and what the owner sets
-//! in `doc.rules` `hosts`.
+//! Fleet offers, live host settings, work ranking and host placement.
+
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -8,9 +9,13 @@ use crate::contract::Open;
 use crate::hub::some;
 
 pub mod offer;
+pub mod place;
+pub mod rank;
 pub mod settings;
 
 pub use offer::{Kind, Machine, Offer, Takes};
+pub use place::{Choice, Need, NoHost};
+pub use rank::{Rank, Said};
 pub use settings::{Author, Hosts};
 
 /// The class of a waiting ask (`offer.v1` and `doc.rules.v2` `hosts.order`).
@@ -22,6 +27,25 @@ pub enum Class {
     Iterate,
     Artifact,
     Other,
+}
+
+impl Class {
+    /// The wire and rule name of this class.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gate => "gate",
+            Self::Ready => "ready",
+            Self::Iterate => "iterate",
+            Self::Artifact => "artifact",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl fmt::Display for Class {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// One ask waiting on a host for a place (`offer.v1` `waiting[]`).
