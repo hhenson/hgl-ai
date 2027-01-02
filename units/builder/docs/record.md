@@ -7,11 +7,13 @@ and the next one makes it good.
 - **Queued and waiting:** `reason` says for what, in words: the checkout, a
   place on the host, recipe activation, a build that replaces an input of a release, or the end of
   a drain. `queue_position` is its place among the waiting builds of its host.
-  Those whose checkout is free come first, in [the order of builds](../../../design/v3/hosts.md#order),
-  with the defaults and settings of today in [Until it is built](../../../design/v3/hosts.md#until-it-is-built).
+  Those whose checkout is free come first, by their `rank` in
+  [the order of builds](../../../design/v3/hosts.md#order), with the defaults and
+  settings of today in [Until it is built](../../../design/v3/hosts.md#until-it-is-built).
   Those that wait for a checkout follow: across different checkouts they keep
-  the order asked, while those waiting for the same checkout are ranked by the
-  configured order of builds. A build that starts at once states neither.
+  the order asked, while those waiting for the same checkout are ranked by their
+  `rank` in the configured order of builds. A build that starts at once states
+  neither.
 - **Running:** `steps` has a row for each step that started, ended or was left
   out, with its `selection`, `trigger_skip` or `reason`. `total_steps` counts
   only the steps that this build runs, with the packing. `usual_ms` is the

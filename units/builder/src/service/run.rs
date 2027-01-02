@@ -1140,7 +1140,7 @@ pub(super) async fn admit_while(
             {
                 // Give the leader priority before releasing the follower's place.
                 let _priority = match worker {
-                    Some(worker) if turn(r) == Turn::Gate && turn(&d.value) != Turn::Gate => {
+                    Some(worker) if is_gate(r) && !is_gate(&d.value) => {
                         Some(worker.attach_gate(field(&d.value, "id")?))
                     }
                     _ => None,

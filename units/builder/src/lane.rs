@@ -47,8 +47,7 @@ use crate::{
         local::Local,
         ssh::{Conn, Dialect, Ssh},
     },
-    request,
-    turn::Turn,
+    rank, request,
 };
 use anyhow::{Context, Result, bail, ensure};
 pub use checks::Landed;

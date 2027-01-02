@@ -726,7 +726,7 @@ impl Lane {
             git_urls: self.cfg.git_urls.clone(),
             keep_going: b["keep_going"] == true,
             admission: (self.admission.as_ref())
-                .map(|a| a.build().of(Turn::of(purpose)).for_run(id)),
+                .map(|a| a.build().ranked(rank::of_record(record), repo).for_run(id)),
             measured_as: driver::peaks::scope(record),
             artifact_limit: self.artifact_limit.clone(),
             waits: self.cfg.waits.clone(),
