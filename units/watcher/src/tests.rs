@@ -26,6 +26,7 @@ use crate::fleet_health::{
     SeatActivity, SeatHeld, SeatRecord, SeatTurn, ShutdownRequeue, Snapshot, Summary, TaskKey,
     assigned_idle_incident, check_builder, evaluate,
 };
+use crate::hub_store::Absent;
 use crate::ledger::{self, LEDGER_KEY, Ledger};
 use crate::rules::{FleetRules, Hold, Holds, Limits, Rules, ScheduleKind};
 use crate::stall::Stall;
@@ -71,7 +72,7 @@ fn check_v3_workers(
 }
 
 async fn health_checks(hub: &dyn Hub) -> Vec<Check> {
-    service::health_checks_with_placements(hub, Some(&Placements::new())).await
+    service::health_checks_with(hub, Some(&Placements::new()), Err(Absent::Unnamed)).await
 }
 
 fn default_health_limits() -> HealthLimits {
@@ -189,7 +190,7 @@ fn missing_policy_host_ignores_monitor_and_counts_seats_served_elsewhere() {
         }]
     );
     let stall = findings[0].to_stall(&default_health_limits(), now);
-    assert!(schema::accepts("evt.watcher.stall.v6", &stall.body));
+    assert!(schema::accepts("evt.watcher.stall.v9", &stall.body));
 }
 
 #[test]
@@ -211,7 +212,7 @@ fn five_minutes_is_stale_and_fresh_successor_restores_coverage() {
         }]
     );
     assert!(schema::accepts(
-        "evt.watcher.stall.v6",
+        "evt.watcher.stall.v9",
         &findings[0].to_stall(&limits, now).body
     ));
     snapshot.bridges.push(bridge_rec(
@@ -253,7 +254,7 @@ fn drain_and_upgrade_are_stuck_only_after_limit() {
             }]
         );
         assert!(schema::accepts(
-            "evt.watcher.stall.v6",
+            "evt.watcher.stall.v9",
             &findings[0].to_stall(&limits, now).body
         ));
     }
@@ -295,7 +296,7 @@ fn builder_drains_restart_window_restarts_requeues_and_builds() {
     );
     for f in &findings {
         assert!(schema::accepts(
-            "evt.watcher.stall.v6",
+            "evt.watcher.stall.v9",
             &f.to_stall(&limits, now).body
         ));
     }
@@ -345,7 +346,7 @@ fn builder_drains_restart_window_restarts_requeues_and_builds() {
     let findings = evaluate(&FleetRules::default(), &limits, &snap, now);
     assert_eq!(findings.len(), 1);
     assert!(schema::accepts(
-        "evt.watcher.stall.v6",
+        "evt.watcher.stall.v9",
         &findings[0].to_stall(&limits, now).body
     ));
 
@@ -379,7 +380,7 @@ fn builder_drains_restart_window_restarts_requeues_and_builds() {
         }]
     );
     assert!(schema::accepts(
-        "evt.watcher.stall.v6",
+        "evt.watcher.stall.v9",
         &findings[0].to_stall(&limits, now).body
     ));
 
@@ -414,7 +415,7 @@ fn builder_drains_restart_window_restarts_requeues_and_builds() {
     assert_eq!(findings.len(), 3);
     for f in &findings {
         assert!(schema::accepts(
-            "evt.watcher.stall.v6",
+            "evt.watcher.stall.v9",
             &f.to_stall(&limits, now).body
         ));
     }
@@ -470,7 +471,7 @@ fn priority_idle_threshold_clock_holds_and_missing_evidence() {
     assert_eq!(at_n.len(), 1);
     assert_eq!(at_n[0].incident_key(), "assigned-idle:w1:demo#365:note #7");
     assert!(schema::accepts(
-        "evt.watcher.stall.v6",
+        "evt.watcher.stall.v9",
         &at_n[0].to_stall(&limits, now).body
     ));
     assert!(
@@ -526,7 +527,7 @@ fn priority_idle_threshold_clock_holds_and_missing_evidence() {
         [Finding::PriorityActivityUnknown { .. }]
     ));
     assert!(schema::accepts(
-        "evt.watcher.stall.v6",
+        "evt.watcher.stall.v9",
         &unknown[0].to_stall(&limits, now).body
     ));
     assert_eq!(
@@ -552,7 +553,7 @@ fn priority_idle_threshold_clock_holds_and_missing_evidence() {
     let gaps = evaluate(&FleetRules::default(), &limits, &snap, now);
     assert_eq!(gaps.len(), 1);
     assert!(schema::accepts(
-        "evt.watcher.stall.v6",
+        "evt.watcher.stall.v9",
         &gaps[0].to_stall(&limits, now).body
     ));
 }
@@ -934,7 +935,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     assert!(
         ready
             .iter()
-            .all(|s| schema::accepts("evt.watcher.stall.v6", &s.body))
+            .all(|s| schema::accepts("evt.watcher.stall.v9", &s.body))
     );
     assert!(ready.iter().any(|s| s.body["on"] == "landing"));
     assert!(ready.iter().any(|s| s.summary.contains("the landing gate")));
@@ -976,7 +977,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     assert_eq!(not_run.len(), 3);
     for s in &not_run {
         assert!(
-            schema::accepts("evt.watcher.stall.v6", &s.body),
+            schema::accepts("evt.watcher.stall.v9", &s.body),
             "{}",
             s.body
         );
@@ -993,15 +994,15 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
         "schedules": 1, "armed": 1, "overdue": 0
     });
     let s_stale = check_scheduler_stale(Some(&stale_hb), &limits, now, &mut fs).unwrap();
-    assert!(schema::accepts("evt.watcher.stall.v6", &s_stale.body));
+    assert!(schema::accepts("evt.watcher.stall.v9", &s_stale.body));
     assert!(check_scheduler_stale(None, &limits, now, &mut fs).is_none());
     let later = now + limits.scheduler_stale.unwrap() + TimeDelta::seconds(1);
     let s_missing = check_scheduler_stale(None, &limits, later, &mut fs).unwrap();
-    assert!(schema::accepts("evt.watcher.stall.v6", &s_missing.body));
+    assert!(schema::accepts("evt.watcher.stall.v9", &s_missing.body));
     assert_eq!(s_missing.body["instance"], Value::Null);
     let missed = check_schedules_missed(&rules, &limits, &BTreeMap::new(), now);
     assert_eq!(missed.len(), 1);
-    assert!(schema::accepts("evt.watcher.stall.v6", &missed[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v9", &missed[0].body));
 
     // 4. restart_hold, reboot_pending, disk
     let hosts = vec![json!({
@@ -1018,12 +1019,12 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     assert_eq!(rr.len(), 2);
     assert!(
         rr.iter()
-            .all(|s| schema::accepts("evt.watcher.stall.v6", &s.body))
+            .all(|s| schema::accepts("evt.watcher.stall.v9", &s.body))
     );
     let disks = disk::check_hosts(&hosts, &limits, now);
     assert_eq!(disks.len(), 1);
     assert_eq!(disks[0].body["level"], "critical");
-    assert!(schema::accepts("evt.watcher.stall.v6", &disks[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v9", &disks[0].body));
 
     // 5. forge_aside
     let forge = json!({
@@ -1039,12 +1040,12 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     });
     let fa = check_forge_aside(Some(&forge), &limits, now, &mut fs);
     assert_eq!(fa.len(), 1);
-    assert!(schema::accepts("evt.watcher.stall.v6", &fa[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v9", &fa[0].body));
 
     // 6. unread_inbox
     let inbox = check_unread_inbox(&seats, &[], &rules, &limits, now);
     assert_eq!(inbox.len(), 1);
-    assert!(schema::accepts("evt.watcher.stall.v6", &inbox[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v9", &inbox[0].body));
 
     // 7. v3 workers: unbound_work, bound_after_task, handover_open, round_end_owed
     let tasks = vec![
@@ -1085,7 +1086,7 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     );
     for s in &v3 {
         assert!(
-            schema::accepts("evt.watcher.stall.v6", &s.body),
+            schema::accepts("evt.watcher.stall.v9", &s.body),
             "{}",
             s.body
         );
@@ -1235,7 +1236,7 @@ fn review_stall_uses_its_own_wait_and_waits_for_the_gate() {
         stalls[0].body["limit"],
         json!({ "name": "review_wait", "seconds": 1800 })
     );
-    assert!(schema::accepts("evt.watcher.stall.v6", &stalls[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v9", &stalls[0].body));
 
     // Without an open task the pull request's own wait is all there is.
     let alone = check(&Value::Null, "20261220T113000Z");
@@ -1457,7 +1458,7 @@ async fn landing_wait_is_reported_at_the_live_limit() {
     assert!(stalls[0].summary.contains("the author's turn"));
 
     assert_eq!(stalls[0].body["on"], "landing");
-    assert!(schema::accepts("evt.watcher.stall.v6", &stalls[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v9", &stalls[0].body));
 }
 
 /// The stalls of a pull request whose gate waits for the build work `ids`.
@@ -1770,7 +1771,11 @@ async fn service_tick_heartbeat_deadline_raised_limits_and_check_command() {
         .unwrap();
     let done = cmd::run_check(watcher_hub.as_ref()).await.unwrap();
     assert_eq!(done.value, json!([]));
-    assert_eq!(done.text, "fleet healthy\n");
+    assert_eq!(
+        done.text,
+        "fleet healthy\n\
+         the hub's store is not checked: the host file has no [hub_store] monitor\n"
+    );
 
     sched_hub
         .publish(Draft::new("evt.scheduler.tick", tick(2, clock.now())).id("tick-2"))
@@ -1785,19 +1790,19 @@ async fn service_tick_heartbeat_deadline_raised_limits_and_check_command() {
     running.stop().await.unwrap();
 }
 
-/// The id and body of each stall event that the hub stored, in order. Each is a v6.
-fn published(mem: &MemoryHub) -> Vec<(String, Value)> {
+/// The id and body of each stall event that the hub stored, in order. Each is a v9.
+pub(crate) fn published(mem: &MemoryHub) -> Vec<(String, Value)> {
     mem.stored()
         .iter()
         .filter(|m| m.subject == "evt.watcher.stall")
         .map(|m| m.decode().unwrap())
-        .inspect(|m| assert_eq!(m.env.v, 6, "{}", m.body))
+        .inspect(|m| assert_eq!(m.env.v, 9, "{}", m.body))
         .map(|m| (m.env.id, m.body))
         .collect()
 }
 
 /// The incidents of the ledger as it was last written.
-fn active(mem: &MemoryHub) -> Vec<String> {
+pub(crate) fn active(mem: &MemoryHub) -> Vec<String> {
     let writes = mem.writes();
     let last = writes.iter().rev().find(|w| w.name == LEDGER_KEY);
     last.and_then(|w| w.value["active"].as_object())
@@ -2327,10 +2332,10 @@ async fn an_owed_event_waits_for_no_rules() {
     assert_eq!(active(&mem), [low.key]);
 }
 
-/// An event that an earlier version owed, when it wrote that kind as v2 or v4, goes out as
-/// v6 under its id and with its body.
+/// An event that an earlier version owed, as v2, v4 or v6, goes out as v9 under its id and
+/// with its body.
 #[tokio::test]
-async fn an_event_owed_by_an_earlier_version_goes_out_as_v6() {
+async fn an_event_owed_by_an_earlier_version_goes_out_as_v9() {
     let owed: Vec<(String, Value)> = [
         "v2.examples/ok/scheduler-stale",
         "v2.examples/ok/not-run-wait",
@@ -2339,6 +2344,8 @@ async fn an_event_owed_by_an_earlier_version_goes_out_as_v6() {
         "v2.examples/ok/not-run-wait-worker-run",
         "v2.examples/ok/not-run-wait-gate",
         "v4.examples/ok/reader-stopped",
+        "v6.examples/ok/test-queue-idle",
+        "v6.examples/ok/turns-at-limit",
     ]
     .iter()
     .enumerate()
@@ -2365,7 +2372,7 @@ async fn an_event_owed_by_an_earlier_version_goes_out_as_v6() {
     let sent = published(&mem);
     assert_eq!(sent, owed);
     for (_, body) in &sent {
-        assert!(schema::accepts("evt.watcher.stall.v6", body), "{body}");
+        assert!(schema::accepts("evt.watcher.stall.v9", body), "{body}");
     }
 }
 
@@ -2660,7 +2667,7 @@ async fn placement_entries_override_and_fall_back_individually() {
         .await
         .unwrap();
     let current = || async {
-        service::check_once_with_placements(&watcher, &fallback)
+        service::check_once_with(&watcher, &fallback, Err(Absent::Unnamed))
             .await
             .unwrap()
             .1
@@ -2928,12 +2935,13 @@ fn a_tree_row_is_read_by_the_value_of_its_numbers() {
 }
 
 #[tokio::test]
-async fn health_checks_are_of_the_rules_and_the_ledger() {
+async fn health_checks_are_of_the_rules_the_ledger_and_the_hubs_store() {
     let (mem, clock) = MemoryHub::scripted();
     let hub = mem.connect("watcher");
     let checks = health_checks(&hub).await;
     let lines: Vec<String> = checks.iter().map(hgl_ai_kit::Check::line).collect();
-    assert_eq!(lines.len(), 2);
+    assert_eq!(lines.len(), 3);
+    assert!(lines[2].starts_with("warn") && lines[2].contains("[hub_store]"));
     assert!(lines[0].contains("rules"), "{lines:?}");
     assert!(lines[1].contains("ledger"), "{lines:?}");
     assert!(lines[1].contains(", 0 owed event(s)"), "{lines:?}");
@@ -3658,7 +3666,7 @@ async fn time_limits_cross_per_host_at_the_hub_time_and_rearm_between_ticks() {
         .into_iter()
         .find(|m| m.subject == "evt.watcher.stall")
         .unwrap();
-    assert_eq!(stored.decode().unwrap().env.v, 6);
+    assert_eq!(stored.decode().unwrap().env.v, 9);
     pair.checked_tick(&mut running, "tick").await;
     pair.turn(&mut running, "a4", "host-a", 4, 2, "time").await;
     assert_eq!(published(&pair.mem), events);
@@ -4146,7 +4154,7 @@ async fn an_idle_test_queue_is_reported_once_at_the_limit_and_again_after_a_step
         .map(|m| m.decode().unwrap())
         .find(|m| m.body == first)
         .unwrap();
-    assert_eq!(event.env.v, 6);
+    assert_eq!(event.env.v, 9);
 
     // Other figures of the same wait, a tester that drains and a restart add no event.
     let mut row = idle_tester();
@@ -4267,7 +4275,7 @@ fn an_idle_test_queue_needs_a_limit_a_waiting_run_and_a_free_place() {
     // The schema's integers can be written as 180.0.
     let stalls = check(&|row| row["queue_stall_seconds"] = json!(180.0));
     assert_eq!(stalls[0].body["limit"]["seconds"], 180);
-    assert!(schema::accepts("evt.watcher.stall.v6", &stalls[0].body));
+    assert!(schema::accepts("evt.watcher.stall.v9", &stalls[0].body));
 
     for name in ["idle_since", "queue_stall_seconds", "waiting", "used"] {
         assert!(without(name).is_empty(), "{name}");

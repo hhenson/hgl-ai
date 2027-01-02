@@ -1,3 +1,7 @@
+watcher	stall_limits.hub_store_critical_percent	90	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.hub_store_critical_percent
+watcher	stall_limits.hub_store_full_within	6h	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.hub_store_full_within
+watcher	stall_limits.hub_store_growth_over	30m	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.hub_store_growth_over
+watcher	stall_limits.hub_store_percent	70	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.hub_store_percent
 watcher	watcher.largest	5	rules	yes	rules: doc.rules.v2	doc.rules.v2#watcher.largest
 watcher	watcher.placements	host file, else empty	rules	yes	rules: doc.rules.v2	doc.rules.v2#watcher.placements
 watcher	watcher.reopen_after	30s	rules	yes	rules: doc.rules.v2	doc.rules.v2#watcher.reopen_after
