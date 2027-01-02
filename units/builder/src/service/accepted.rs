@@ -96,7 +96,7 @@ impl Worker {
         if !self.place_ready(h, m, &r["asked"]["request"]).await? {
             return Ok(None);
         }
-        self.stamp(h, &mut r).await?;
+        self.stamp_asked(h, m, &mut r).await?;
         if let Some(old) = old {
             if !self.placed_anew(h, old).await? {
                 return Ok(None);
@@ -232,6 +232,7 @@ impl Worker {
             }
             let reason = authors::no_place("any host", waited);
             authors::answer(hub, &mut d.value, &reason);
+            authors::takes_note(hub, &mut d.value, &self.lane.cfg.host);
             hub.doc_update(name, d.value, d.revision).await?;
             self.try_publish_ended(hub, &id).await?;
             return Ok(true);
@@ -340,8 +341,8 @@ impl Worker {
         }
     }
 
-    /// Whether this builder is the one to see to the accepted build `r`.
-    async fn acts_for(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
+    /// Whether this builder is the one to see to the build `r`, accepted or ended.
+    pub(super) async fn acts_for(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
         let here = &self.lane.cfg.host;
         let by = field(r, "host")?;
         Ok(by == here
