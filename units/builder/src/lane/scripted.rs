@@ -87,6 +87,7 @@ pub(crate) struct Script {
     pub remove: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub freed: tokio::sync::Notify,
     pub run: Mutex<Option<Arc<Run>>>,
+    pub merge_repos: Mutex<Vec<String>>,
     pub kept: AtomicBool,
     pub superseded: AtomicBool,
     pub kept_dir: Mutex<Option<String>>,
@@ -559,6 +560,7 @@ impl Script {
                 &file
             }
             ["--literal-pathspecs", "ls-tree", _, "--", path] if *path == dir => &unit_tree,
+            ["--literal-pathspecs", "ls-tree", _, "--", path] if path.starts_with("units/") => "",
             // A path in a directory that is named too: Git lists what the directory holds, and
             // not the directory.
             ["ls-tree", "HEAD", "--", "kit", path] if path.starts_with("kit/") => {
@@ -650,6 +652,19 @@ impl Executor for Script {
     fn git(&self, src: &str, args: &[&str]) -> Result<Out, HostError> {
         self.asked.lock().unwrap().push(args.join(" "));
         self.answer(src, args)
+    }
+    fn merge_trees(
+        &self,
+        src: &str,
+        repo: &str,
+        merges: &[(&str, &str)],
+    ) -> Result<Out, HostError> {
+        self.merge_repos.lock().unwrap().push(repo.to_owned());
+        self.git_input(
+            src,
+            crate::exec::MERGES,
+            Lines::Each(&crate::exec::merge_lines(merges)),
+        )
     }
     fn git_bytes(&self, src: &str, args: &[&str]) -> Result<RawOut, HostError> {
         self.asked.lock().unwrap().push(args.join(" "));

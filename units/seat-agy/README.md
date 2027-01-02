@@ -16,7 +16,8 @@ no code, and ends a run as `spawn-failed` (#3031).
 
 Optional settings are `program` (default `agy` on PATH; must be a bare command
 name or an absolute path, #2816), `host` (hostname),
-`max_line` (16 MiB), `usage_timeout` (2m), `login_timeout` (15m), `cleanup_timeout` (5s, for the CLI’s
+`max_line` (16 MiB), `max_prompt` (160 KiB default, 1 to 16,777,216 bytes; exceeding it ends
+`run` as `cannot-start` with the size and limit, #8727), `usage_timeout` (2m), `login_timeout` (15m), `cleanup_timeout` (5s, for the CLI’s
 killed process group to go), `drain_timeout` (2s, for output still open after the
 CLI’s exit), `keep_transcripts` (14d, see below), `home` (the user’s absolute home, default `$HOME`) and `logins` (the
 binding root, the home’s `.config/hgl-ai/seat-agy/logins`). The native login
