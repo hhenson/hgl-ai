@@ -10,11 +10,12 @@ use crate::{
     note_checks::check_pass,
     note_send::{self, Cause, Outbox, Pass, TurnHandler},
     prepared::{self, Answer, Bridge},
-    prompt, record,
+    programs, prompt, record,
     redact::single_line,
     review::Kind,
     run_lock::{Idle, RunLock},
     soft_limit::Control,
+    standing,
     target::{Ask, Choice, Named},
     way,
     work::{
@@ -23,6 +24,7 @@ use crate::{
     },
 };
 use anyhow::{Context as _, Result, ensure};
+use hgl_ai_kit::clock::{Clock as _, UtcClock};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell, collections::BTreeMap, fs::File, io::Write, os::unix::fs::OpenOptionsExt,
@@ -44,6 +46,13 @@ pub(crate) fn claim_lock(env: &Env, key: &str) -> Result<File> {
         Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!("in-use"),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
+}
+
+/// Put the turn's ID alone into the claim lock of a reader, before tree is asked. By it the
+/// bridge knows that the task's locks say nothing of this turn (units/bridge, `claims.rs`).
+fn name_turn(claim: &File, turn: &str) -> std::io::Result<()> {
+    claim.set_len(0)?;
+    std::os::unix::fs::FileExt::write_all_at(claim, turn.as_bytes(), 0)
 }
 
 pub(crate) fn state_dir(env: &Env) -> Result<PathBuf> {
@@ -108,6 +117,14 @@ enum Unmade {
 }
 
 impl Checkout {
+    /// Make the programs of landed main ready, before the prompt says which are there.
+    fn programs(&self, env: &Env, j: &Job, limits: &Limits, session: &std::path::Path) {
+        let own = [self.dir.as_path(), self.trees.checkout.as_path(), session];
+        let _ = j
+            .runnable
+            .set(programs::prepare(env, j, limits, own, UtcClock.now()));
+    }
+
     fn lock_primary(made: &Value, j: &Job) -> Result<Self> {
         let meta = made["file"].clone();
         let file: TaskFile = serde_json::from_value(meta.clone())?;
@@ -423,17 +440,18 @@ impl Checkout {
         Ok(())
     }
     /// Keep which comments the run's prompt showed its session, once the run ended well.
-    /// Without that a later turn shows them again. `limits` are the prompt's.
-    fn keep_given(&self, j: &Job, run: &Run, control: &Control<'_>, limits: &Limits) {
+    /// Without that a later turn shows them again. `shown` are the texts actually included
+    /// in the fitted prompt.
+    fn keep_given(&self, j: &Job, run: &Run, control: &Control<'_>, shown: Option<&work::Given>) {
         // A control seat has no rounds, and no prompt of it chooses by this.
         let reads = j.review.as_ref().is_none_or(|r| r.kind == Kind::Review);
         let well = run.launched && run.error.is_none() && !run.quota && control.ended().is_none();
-        let Some(thread) = j.thread.as_ref().filter(|_| reads && well) else {
+        let Some(shown) = shown.filter(|_| j.thread.is_some() && reads && well) else {
             return;
         };
         let kept = self.journal(|rec| {
             let given = rec.given.entry(j.session_name()).or_default();
-            *given = prompt::given(thread, Some(&*given), limits);
+            given.extend(shown.iter().map(|(k, v)| (k.clone(), v.clone())));
         });
         if let Err(e) = kept {
             tracing::warn!("the next turn shows the task's comments again: {e}");
@@ -470,6 +488,9 @@ impl Checkout {
     async fn keep_pass(&self, item: &Item, head: &str, control: &mut Control<'_>) -> Result<Pass> {
         let mut pass = Pass::of(item, head)?;
         let build = self.build_of(item, control).await;
+        if pass.unit.is_none() && build["id"] == pass.build.as_str() {
+            pass.unit = build["unit"].as_str().map(str::to_owned);
+        }
         let mut text = note_send::passed(item, &build);
         if let Some(line) = elsewhere::of(&self.trees, item, &build) {
             for shown in [&mut text, &mut pass.result] {
@@ -502,26 +523,70 @@ impl Checkout {
             }
         }
     }
-    /// Check the review's size for a Ready with `pass`, by the rules as they are now. Some:
-    /// why it could not be checked, which the journal keeps with the pass and the words that
-    /// are new. Once it is checked the pass waits no more, so no later turn sends a Ready that
-    /// was stated as refused.
+    /// Why the kept `pass` counts no more, if so, by the records as they are now. A direct
+    /// invocation has no records to read.
+    async fn replaced(&self, pass: &Pass, control: &mut Control<'_>) -> Result<Option<String>> {
+        let Some(bridge) = control.bridge.clone() else {
+            return Ok(None);
+        };
+        let read = async |name: String| document(&bridge, &name).await;
+        let asked = standing::replaced(read, pass);
+        control.step(asked).await
+    }
+    /// Drop the kept pass of `head` where it counts no more, so that a Ready there asks for a
+    /// build. One whose records cannot be read stays: [`Self::pass_waits`] asks again.
+    async fn drop_replaced(&self, head: &str, control: &mut Control<'_>) {
+        let kept = work::read_work(&self.dir).ok();
+        let Some(pass) = kept.and_then(|kept| kept.pass(head)) else {
+            return;
+        };
+        let dropped = match self.replaced(&pass, control).await {
+            Ok(None) => return,
+            Ok(Some(why)) => {
+                tracing::warn!("the kept pass of {head} is dropped: {why}");
+                self.journal(|rec| rec.pass = None)
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = dropped {
+            tracing::warn!("the kept pass of {head} is not settled: {e}");
+        }
+    }
+    /// Check the review's size for a Ready with `pass`, by the rules as they are now, and that
+    /// the run of one that the journal `kept` still counts. Some: why that could not be
+    /// checked, which the journal keeps with the pass and the words that are new. Once it is
+    /// checked the pass waits no more, so no later turn sends a Ready that was stated as
+    /// refused.
     async fn pass_waits(
         &self,
         env: &Env,
         j: &Job,
-        pass: &Pass,
+        (pass, kept): (&Pass, bool),
         said: Option<&note_send::Said>,
         control: &mut Control<'_>,
     ) -> Result<Option<String>> {
         let limits = self.limits_now(env, j, true, control).await;
         let checked =
             crate::review::check_review_size(&self.trees, &pass.head, limits, control).await;
-        ensure!(control.ended().is_none(), "ended before Ready");
-        let why = match &checked {
+        let mut why = match &checked {
             Err(e) if e.is::<crate::review::Unchecked>() => Some(single_line(&e.to_string(), 4096)),
             _ => None,
         };
+        // The bridge has just proved a pass that this turn brought.
+        if kept && checked.is_ok() {
+            match self.replaced(pass, control).await {
+                Ok(None) => {}
+                Ok(Some(gone)) => {
+                    self.journal(|rec| rec.pass = None)?;
+                    anyhow::bail!("{gone}, so its pass counts no more: ask for Ready again");
+                }
+                Err(e) => {
+                    let e = format!("Cannot check whether run {} still counts: {e}", pass.run);
+                    why = Some(single_line(&e, 4096));
+                }
+            }
+        }
+        ensure!(control.ended().is_none(), "ended before Ready");
         // One that no later turn can send is refused, and the journal stays as it is.
         if let (Some(why), Some(_)) = (&why, said) {
             sole_order(j).map_err(|e| not_kept(why, &e))?;
@@ -677,6 +742,7 @@ impl Checkout {
         control: &mut Control<'_>,
     ) -> Result<Option<String>> {
         if let ReadyAtHead::Passed(pass, _) = ready {
+            let pass = (&**pass, true);
             return self.pass_waits(env, j, pass, Some(said), control).await;
         }
         let limits = match limits {
@@ -729,11 +795,14 @@ impl Checkout {
         head: &str,
         wanted: &crate::run_build::Wanted,
     ) -> Result<Option<Value>> {
-        let kept = work::read_work(&self.dir)?.build;
+        let rec = work::read_work(&self.dir)?;
+        let (commit, at) =
+            crate::run_build::commit_of(&self.trees, wanted, head, rec.main.as_deref())?;
         let id = note_send::new_build_id();
         let target =
-            |choice: &Choice, named: Named| choice.trial_at(&self.trees, head, j.repo(), named);
-        let made = crate::run_build::request(j, kept.as_ref(), wanted, head, id, target)?;
+            |choice: &Choice, named: Named| choice.trial_at(&self.trees, &commit, j.repo(), named);
+        let of = (commit.as_str(), at);
+        let made = crate::run_build::request(j, rec.build.as_ref(), wanted, of, id, target)?;
         let Some((message, asked)) = made else {
             return Ok(None);
         };
@@ -870,7 +939,7 @@ fn sole_order(j: &Job) -> Result<String> {
 }
 
 /// Keep the author's words for the Readys at `head`. Gives the formatter's diagnostics there
-/// and the text with them.
+/// and the text with them and with the results of `run-build --at`.
 fn keep_words(
     rec: &mut WorkRecord,
     j: &Job,
@@ -883,6 +952,7 @@ fn keep_words(
         text.push_str("\n\nTurn-end formatter diagnostics\n");
         text.push_str(errors);
     }
+    text.push_str(&crate::run_build::shown(&rec.shown, head));
     rec.ready = Some((head.to_owned(), text.clone()));
     rec.ready_order = j.order();
     rec.headline = Some((head.to_owned(), said.headline));
@@ -893,7 +963,7 @@ enum ReadyAtHead {
     Build(Value),
     Pushed(Vec<String>),
     /// The release tests passed at this head already: only the words are new.
-    Passed(Pass, Vec<String>),
+    Passed(Box<Pass>, Vec<String>),
 }
 
 impl ReadyAtHead {
@@ -907,7 +977,7 @@ impl ReadyAtHead {
         let build = (!j.ready_on_push()).then(build).transpose()?;
         Ok(match (pass, build) {
             (Some(pass), build) if build.as_ref().is_none_or(|b| pass.covers(b)) => {
-                Self::Passed(pass, remarks)
+                Self::Passed(Box::new(pass), remarks)
             }
             (_, Some(build)) => Self::Build(build),
             (_, None) => Self::Pushed(remarks),
@@ -922,14 +992,14 @@ const BUILD: &str = "20261229-194527-000001";
 
 #[cfg(test)]
 #[test]
-fn a_ready_at_a_passed_head_needs_a_build_only_for_another_platform() {
+fn a_ready_at_a_passed_head_needs_a_build_only_for_another_target() {
     let job = Job::parse(&crate::job::example("assign")).unwrap();
     let head = "a".repeat(40);
     let item = |id: &str| Item {
         seq: 1,
         delivery: 1,
         note: json!({"env":{"kind":"note.test"},"body":{"id":id,"build":BUILD,
-            "platform":"macos","arch":"aarch64","kind":"release","status":"pass"}}),
+            "unit":"demo","platform":"macos","arch":"aarch64","kind":"release","status":"pass"}}),
         matched: None,
     };
     let pass = Pass::of(&item(RUN), &head).unwrap();
@@ -938,8 +1008,14 @@ fn a_ready_at_a_passed_head_needs_a_build_only_for_another_platform() {
     let mut either = linux.clone();
     either["ready_alternatives"] = json!([{"platform":"macos","arch":"aarch64"}]);
     for (wanted, passed) in [
-        (json!({"unit":"repository"}), true),
-        (json!({"unit":"repository","platform":"macos"}), true),
+        (json!({"unit":"demo"}), true),
+        (json!({"unit":"demo","platform":"macos"}), true),
+        // The builder refuses a wrong unit, which no old pass may hide.
+        (json!({"unit":"repository"}), false),
+        (
+            json!({"unit":"other","platform":"macos","arch":"aarch64"}),
+            false,
+        ),
         (either, true),
         (linux, false),
         (
@@ -952,6 +1028,9 @@ fn a_ready_at_a_passed_head_needs_a_build_only_for_another_platform() {
         let sends = matches!(planned, ReadyAtHead::Passed(..));
         assert_eq!(sends, passed, "{wanted}");
     }
+    let mut unknown = pass.clone();
+    unknown.unit = None;
+    assert!(!unknown.covers(&json!({"unit":"demo"})));
 
     // The journal gives it at its own head alone, and none by the text of an older one.
     let text = format!("Test run {RUN} (pass)");
@@ -1249,6 +1328,25 @@ fn refuse_ready(j: &Job, result: &mut Value, head: &str, why: &str) {
 
 #[cfg(test)]
 #[test]
+fn a_reader_s_claim_lock_has_the_id_of_its_last_turn_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::from([("XDG_STATE_HOME".into(), dir.path().as_os_str().into())]);
+    let key = "host-a=demo=12=read-review";
+    for turn in ["20261219T100000Z-a-longer-turn", "20261219T110000Z-turn"] {
+        let claim = claim_lock(&env, key).unwrap();
+        assert_eq!(claim_lock(&env, key).unwrap_err().to_string(), "in-use");
+        // The author's turn, and another reader's.
+        for other in ["host-a=demo=12", "host-a=demo=12=read-review-final"] {
+            claim_lock(&env, other).unwrap();
+        }
+        name_turn(&claim, turn).unwrap();
+        let file = state_dir(&env).unwrap().join(format!("{key}.lock"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), turn);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn a_refused_ready_has_its_reason_redacted_on_one_line_and_bounded() {
     let job = Job::parse(&crate::job::example("assign")).unwrap();
     let head = "a".repeat(40);
@@ -1330,13 +1428,17 @@ async fn execute(
     if j.apart() {
         return crate::escalate::turn(env, j, out, control).await;
     }
-    let key = j.key();
-    let _claim = claim_lock(env, &key)?;
+    let (key, locks) = (j.key(), j.locks());
+    let claim = claim_lock(env, &locks)?;
     // A role can be killed while its run goes on. End that run before tree
     // refreshes the checkout or a round end commits what it is still writing. Only then may
     // `make` ask for the claim of the dead writer: tree does not look for its processes.
-    let runs = RunLock::new(env, &key)?;
+    let runs = RunLock::new(env, &locks)?;
     let idle = runs.settle().await?;
+    let reads = j.review.is_some();
+    if reads {
+        name_turn(&claim, &j.turn_id)?;
+    }
     let make = j.make();
     let stop = control.stop.clone();
     let made = control
@@ -1350,8 +1452,14 @@ async fn execute(
         .await;
     let result = match made {
         // An ended make can have taken the tree: free it below.
-        _ if control.ended().is_some() => Err(anyhow::anyhow!("ended before the run")),
-        Err(e) if e.is::<launch::Interrupted>() => Err(e),
+        _ if control.ended().is_some() => {
+            drop(idle);
+            Err(anyhow::anyhow!("ended before the run"))
+        }
+        Err(e) if e.is::<launch::Interrupted>() => {
+            drop(idle);
+            Err(e)
+        }
         Ok(made) => run_held(env, j, &made, (&runs, idle), out, control).await,
         Err(e) => {
             let way = match e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str()) {
@@ -1376,22 +1484,32 @@ async fn execute(
     // Even a rejected task file or a busy local lock owes this user a free.
     // Never trust a returned key to select a different tree for release.
     let free = json!({"key":key,"user":make["user"]});
-    let released = control
-        .step(launch::request(
-            env,
-            "hgl-ai",
-            &["tree", "free"],
-            &free,
-            &stop,
-        ))
-        .await
-        .and_then(|v| {
-            ensure!(
-                v["key"] == key && v["freed"] == true,
-                "tree user was not held"
-            );
-            Ok(())
-        });
+    // The next user of the tree looks at other locks than a reader's. So a reader keeps the
+    // tree while its run may go on, also where the turn failed for that already.
+    let over = if reads {
+        runs.settle().await.map(drop)
+    } else {
+        Ok(())
+    };
+    let released = match over {
+        Ok(()) => control
+            .step(launch::request(
+                env,
+                "hgl-ai",
+                &["tree", "free"],
+                &free,
+                &stop,
+            ))
+            .await
+            .and_then(|v| {
+                ensure!(
+                    v["key"] == key && v["freed"] == true,
+                    "tree user was not held"
+                );
+                Ok(())
+            }),
+        Err(e) => Err(anyhow::anyhow!("the run of this turn may go on: {e:#}")),
+    };
     let ended = control.ended();
     if let (Err(prep), Some((why, ending))) = (&result, &ended) {
         tracing::warn!(%prep, ?released, "ended before the run");
@@ -1447,7 +1565,7 @@ async fn run_held(
     let mut ck = Checkout::lock_primary(made, j)?;
     ck.trees.git.under(control.stop.clone());
     if let Some(review) = &j.review {
-        return review_turn(env, j, review, &ck, idle, out, control).await;
+        return review_turn(env, j, review, &ck, (runs, idle), out, control).await;
     }
     if let Some(head) = j.resume_head() {
         let actual = ck
@@ -1628,8 +1746,13 @@ async fn run_held(
     if !j.pins.is_empty() {
         return pin_turn(j, &ck, (start, checkpoint), (result, draft), control).await;
     }
+    // A pass that this turn brings takes the place of the kept one, and an override needs none.
+    if j.pass().is_none() && j.ready.is_none() {
+        ck.drop_replaced(&start, control).await;
+    }
     let kept = ck.journal(|rec| {
         rec.pr = j.pr().or(rec.pr);
+        crate::run_build::show(j, rec.build.as_ref(), &mut rec.shown);
         crate::run_build::hear(j, &mut rec.build);
         // A later Ready build of that head failed, so the pass is no longer its result.
         let failed = |pass: &mut Pass| j.items().iter().any(|i| failed_ready(i, &pass.head));
@@ -1729,7 +1852,9 @@ async fn run_held(
         let review_size = if fits.is_err() || !waiting.is_empty() || ck.file.branch.is_none() {
             Ok(())
         } else if let Some(pass) = &pass {
-            let waits = ck.pass_waits(env, j, pass, None, control).await;
+            let waits = ck
+                .pass_waits(env, j, (pass, j.pass().is_none()), None, control)
+                .await;
             waits.map(|why| unsent = why)
         } else {
             let limits = ck.limits_now(env, j, false, control).await;
@@ -1829,36 +1954,49 @@ async fn run_held(
     let unsent = kept.unsent.as_ref().map(|u| &u.said.headline);
     let untold = unsent.or(kept.untold.as_ref());
     let mut run = Run::default();
+    let mut shown_given = None;
     let limits = Limits::read(env);
     // From here every way out is through the round end.
     if control.ended().is_none() {
         let launched = async {
             let merge = control.step(ck.merge(env, j)).await?;
             ensure!(control.ended().is_none(), "ended before the run");
-            record::reset_audit(&ck.dir);
-            ck.forget_given(j)?;
             let main = work::read_work(&ck.dir)?.main;
             let ready = Ask::of(&ck.trees, main.as_deref())?;
-            let task = prompt::build(prompt::Context {
-                job: j,
-                file: &ck.meta,
-                held: held.as_deref(),
-                refresh: refresh.as_deref(),
-                formatted: kept.formatted.as_deref(),
-                format_errors: kept.format_errors(&start),
-                unsent: untold.map(String::as_str),
-                passed: kept.passed(&start),
-                pass: kept.pass(&start).as_ref(),
-                elsewhere: &elsewhere,
-                build: kept.build.as_ref(),
-                merge: merge.as_ref(),
-                ready: &ready,
-                given: kept.given.get(&j.session_name()),
-                limits: &limits,
-                relay: control.bridge.is_some(),
-            });
-            let prompt = prompt::start(&base) + &task;
-            launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
+            let session = launch::session(env, &handler, &ck.dir, control, &mut run).await?;
+            ck.programs(env, j, &limits, session.dir());
+            let prompt_limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
+            let fitted = prompt::build_fitted(
+                prompt::Context {
+                    job: j,
+                    file: &ck.meta,
+                    held: held.as_deref(),
+                    refresh: refresh.as_deref(),
+                    formatted: kept.formatted.as_deref(),
+                    format_errors: kept.format_errors(&start),
+                    unsent: untold.map(String::as_str),
+                    passed: kept.passed(&start),
+                    pass: kept.pass(&start).as_ref(),
+                    elsewhere: &elsewhere,
+                    build: kept.build.as_ref(),
+                    merge: merge.as_ref(),
+                    ready: &ready,
+                    given: j.resume().and_then(|_| kept.given.get(&j.session_name())),
+                    limits: &limits,
+                    relay: control.bridge.is_some(),
+                },
+                &prompt::start(&base),
+                &ck.dir,
+                prompt_limit,
+            )?;
+            shown_given = Some(fitted.given);
+            record::reset_audit(&ck.dir);
+            ck.forget_given(j)?;
+            let prompt = fitted.prompt;
+            launch::run_with(
+                env, &handler, &ck.dir, session, prompt, idle, out, control, &mut run,
+            )
+            .await
         };
         if let Err(e) = launched.await {
             run.failed(e);
@@ -1897,7 +2035,11 @@ async fn run_held(
             };
             match (settled, asked.filter(|_| well)) {
                 // Without a build to come, a head that moved again serves nobody.
-                (Ok(()), Some(choice)) => control.step(ck.ready_end(env, j, &start, &choice)).await,
+                (Ok(()), Some(choice)) => {
+                    // The run can have been replaced while the model worked.
+                    ck.drop_replaced(&start, control).await;
+                    control.step(ck.ready_end(env, j, &start, &choice)).await
+                }
                 (Ok(()), None) => control.step(ck.round_end(&start, Until::Push)).await,
                 (Err(e), _) => unpaid(&start, &format!("no commit: {e}")),
             }
@@ -1922,7 +2064,7 @@ async fn run_held(
         previous.insert("pushed".into(), true.into());
         previous.remove("refusal");
     }
-    ck.keep_given(j, &run, control, &limits);
+    ck.keep_given(j, &run, control, shown_given.as_ref());
     base.state(env, j, &mut result, &run);
     let mut events = handler.out.into_inner();
     if let Err(e) = ck.journal(|rec| ask::keep(j, &events, rec)) {
@@ -2211,7 +2353,7 @@ async fn review_turn(
     j: &Job,
     review: &crate::review::Review,
     ck: &Checkout,
-    idle: Idle,
+    (runs, idle): (&RunLock, Idle),
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
@@ -2246,17 +2388,13 @@ async fn review_turn(
     };
     let limits = Limits::read(env);
     let relay = control.bridge.is_some();
-    let task = match review.kind {
-        Kind::Review => {
-            let given = prior.given.get(&j.session_name());
-            prompt::review(j, review, &scope, given, &limits, relay)
-        }
-        Kind::Signoff => prompt::signoff(j, review, &scope, &limits, relay),
-        Kind::Read => prompt::read(j, review, &scope, &limits, relay),
-    };
-    let mut prompt = prompt::start(&base) + &task;
     let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
-    scope.append_diff(&ck.trees, review, &mut prompt, limit)?;
+    let diff = scope.render_diff(&ck.trees, review, limit)?;
+    let base_text = prompt::start(&base);
+    let given = j.resume().and_then(|_| prior.given.get(&j.session_name()));
+    let mut fitted = prompt::review_fitted(
+        j, review, &scope, given, &limits, relay, &base_text, &diff, &ck.dir, limit,
+    )?;
     let prepared = prepared::request(
         (&j.turn_id, j.binding.number),
         false,
@@ -2270,12 +2408,26 @@ async fn review_turn(
     }
     ck.forget_given(j)?;
     let mut run = Run::default();
-    if let Err(e) =
-        launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
-    {
+    let launched = async {
+        let session = launch::session(env, &handler, &ck.dir, control, &mut run).await?;
+        if review.kind == Kind::Review && j.programs.as_ref().is_some_and(|rows| !rows.is_empty()) {
+            ck.programs(env, j, &limits, session.dir());
+            fitted = prompt::review_fitted(
+                j, review, &scope, given, &limits, relay, &base_text, &diff, &ck.dir, limit,
+            )?;
+        }
+        let prompt = std::mem::take(&mut fitted.prompt);
+        launch::run_with(
+            env, &handler, &ck.dir, session, prompt, idle, out, control, &mut run,
+        )
+        .await
+    };
+    if let Err(e) = launched.await {
         run.failed(e);
     }
-    ck.keep_given(j, &run, control, &limits);
+    // What is left of the run can still write, so the checkout is looked at after its end.
+    let over = runs.settle().await;
+    ck.keep_given(j, &run, control, Some(&fitted.given));
     let mut result = json!({"outcome":"clean","messages":[]});
     base.state(env, j, &mut result, &run);
     let mut messages = handler.out.into_inner().messages;
@@ -2286,6 +2438,9 @@ async fn review_turn(
     } else if run.quota {
         result["outcome"] = json!("quota");
         result["why"] = json!("allowance spent");
+    } else if let Err(e) = &over {
+        let why = format!("the run of this turn may go on: {e:#}");
+        fail(j, &mut result, &why, None);
     } else if let Err(e) = scope.check(&ck.trees, review) {
         fail(j, &mut result, &e.to_string(), None);
     } else if messages.iter().all(ask::is_words) {

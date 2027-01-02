@@ -1,0 +1,5 @@
+{
+  "stall_limits": {
+    "hub_store_growth_over": "10000000d"
+  }
+}

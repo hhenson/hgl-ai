@@ -11,31 +11,42 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `acl` | macOS only. `has_extended` says whether an open file has an extended ACL, or gives the error of the lookup. |
 | `admission` | Tester and builder queue markers during pool handover. `snapshot_held` also asks whether a legacy PID holds its ledger itself. |
 | `adaptor::forgotten` | Unix forgotten marks. Hold the adaptor lock through recovery, import and tag publication or rollback. |
+| `files` | Unix. Private directories, and entries of an open directory by one name. No link is followed in the last component; the caller trusts the path before it. Also a bounded read, and a directory lock that a fork does not keep. |
 | `hub` | The trait, the envelope, a message with its place, a revision. |
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `hub::relay` | The hub of a command in a control seat's turn: its bridge's relay. |
+| `contract` | `read`: a record by its contract, the schema check and then the type. `Contract` is such a type, and `Refused` names paths and rules and holds nothing of the record: no value, and `*` for a map's key. Also `Message::read`, `Doc::read` and `Draft::of`. `contract::schema` is the schema check, also under `testing::schema`. |
+| `journal` | The lane of a unit's work, `doc.<unit>.lane.<key>`: state and effects in one write, each effect once. |
 | `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. `cancellation` reads and checks the lander's saved stop of one build. |
+| `rank` | Who goes first: a `Rank`, the class order and wait of the live rules, and one pure `key` to sort by. The caller decides what can start and counts the running gates. |
 | `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
+| `replaced` | Judge whether a build or a test run, or its reused source, was replaced or fenced (`ready_run`, `ready_rebuild`), with no hub read. Missing-record policy stays with the caller. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `session` | Linux and macOS. Keep the child unreaped until `Session::cleanup` verifies its session empty. Dropping the guard also runs bounded cleanup. On macOS use `Session::cleanup_unreaped` if the leader exited before pinning. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
 | `login_file` | `logins/<account>.toml`, for the bridge and install: `Entry::decode` reads and checks it, `Entry::text` is what install writes. An error names the key and no value. |
 | `tuning` | `[bridge.tuning]` of the host file, for the bridge and install: the defaults, the rules and their constants. `Tuning::from_table` reads and checks it; an error names the key and no value. |
-| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
+| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM; the limit on open files; the cost of each handled message. |
+| `standby` | The post of a unit on a host: `post(dir, name)` takes `<name>.lock` in `dir`, or waits as a standby for the process that has it. `FileLock`, an exclusive file lock on each platform. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. In a stamped build its JSON health states `running_commit`, as a service's does. |
 | `command_path` | Lexical slash paths for comparing command words with tracked or packed files. |
+| `compile_command` | The compile command list of group gates, its SHA-256 (`classifier`), the classifier and the plan. Give `select` the steps that the gate would run: it returns the producers and what they need, in recipe order. Check a returned `script` against the exact bytes in the checkout before it runs. |
 | `contract_check` | Checks a value, or a part of one by its place, against the contracts that a program was built with. Yes or no: `testing::schema` gives the reasons. |
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
 | `redact` | The masking rule: credentials and home paths, in a text, a byte range or a diff; `credentials`, without the home paths; the escape and the cut of one line. |
 | `schedule` (feature `schedule`) | Decode and check `doc.rules.v2` schedule rows, cron fields and windows. Use `ScheduleDef::check_for_key` with the map key and effective minimum period. |
 | `windows` | Windows only. Pinned directories and file locks. `job` assigns a waiting worker to a private Job Object with a tree-wide commit limit and drains it before reuse. |
+| `sys` | A command line as data (`Cmd`), and `System`, which runs it or stands in for the host in a test. `RealSystem` is for Unix. `Within` sets a time limit that names its setting. |
+| `tiers` | `integration_items!`, which leaves the integration cases out of the normal harness. |
 | `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
-`env` and `body`; one it cannot read is acknowledged and stops nothing. The hub in
+`env` and `body`; one it cannot read is acknowledged and stops nothing. `Message::from_value`
+reads one that is already JSON, by the same checks as `Message::decode` but for a key
+given twice and the limit on nesting: those are for the parser of the value. The hub in
 memory sends nothing that a reader cannot read. A request's `until` is the whole second
 at or after the one asked, as the envelope carries it: the sender waits to it, and the
 unit reads the request as late from it on. A request row's `roles` hold of a bridge's
@@ -46,10 +57,35 @@ the operator by the common `hub.toml`'s.
 or reply. A retained retry keeps that record's time and place. Use `place.seq`
 for stream order. The sender's clock supplies `env.time` by default.
 
+A request passed to another host is a copy, a later record, and `accepted_at()` is the
+copy's time. `Message::original_accepted_at()` is the time of the request that the asker
+sent, on a copy and on any other record. It is `None` for a copy whose original's time was
+not kept: of a request that only reads, or passed by an earlier kit or on a choice that an
+earlier kit wrote. In a test, `Message::with_original_accepted_at(time)` supplies it.
+
 For a durable event, persist the id, firing time and body together. On every
 attempt publish `Draft::new(kind, body).id(id).event_time(fired)`. The hub
 still measures the duplicate window from storage. Requests, replies and notes
 use the clock at sending.
+
+`Hub::answer_once` keeps the first reply to a request record. A retry reads
+that reply. When the same id admits a new record, the asker waits for its
+own reply, even if the subject still holds an earlier refusal. A pass carries
+the original request sequence. `answer_if_empty` still tests the whole subject
+and `replace_reply` still replaces a saved target's reply.
+
+Apply the hub layout before using `answer_once`. JetStream grants each unit
+direct reads of its own reply subjects to compare the request sequence
+and condition the write on the current reply sequence.
+
+Programs of both kinds run side by side while hosts are upgraded, in any order.
+A reply with a request sequence is held to it. One without, from an older
+program, is taken by its content binding, so it can still be an earlier
+record's. A pass or saved target without the sequence is answered without it.
+There `answer_once` keeps a reply stored since the record was. A sequence that
+cannot be read is not a missing one: the reply is skipped, the pass malformed.
+Refusing those without is a change of its own, for when no host runs an older
+version.
 
 `Hub::event_next(filters, &after, &through)` reads the events up to a fixed place with
 no consumer and no acknowledgement. Take `through` once from `Hub::events_tail()`, begin
@@ -89,6 +125,20 @@ NATS name: `doc.owner.thread.>` gives `KV_doc_owner` and `$KV.doc_owner.thread.>
 stream that was deleted and made again has another `created`, whatever its sequence. In a
 test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails a read.
 
+To append an event only while nothing else came, take `Hub::events_fence(marker)`, read
+the events up to its `seq` and publish with `Draft::expected_events_fence(&fence)`. The
+marker is an event of a kind that the caller may publish and has a contract for. The kit
+gives it a new ID that starts with `_kit-fence-`. `Hub::publish` refuses such an ID, so
+a marker cannot be sent again, and an EVT that was made again does not end with it. The
+refusal is the kit's: a raw NATS client, a copy of the stored events or a unit built
+with an earlier kit is not held to it. A wrapper of a hub forwards `events_fence`. It
+never holds the marker as it is sent. The hub compares the last sequence and ID as it
+stores, and a mismatch is `HubError::Conflict`: take another fence. Each fence stores
+one event. `Draft::expected_events_tail(seq)` compares the sequence alone, so a delayed
+publish can land in an EVT that was made again and reached that sequence. An ID that the
+hub still knows gets its first receipt, also from a replacement: compare `created` after
+the publish.
+
 Use `Hub::doc_list(prefix, reads)` for current documents with revisions and creation
 times, in the same name order as `Hub::doc_keys(prefix)`. Both omit deletions.
 On NATS, `doc_keys` uses a filtered, headers-only consumer for the last
@@ -96,7 +146,10 @@ message of each subject. It pulls at most 256 headers at a time. If the
 server refuses the size, it halves the request on the same consumer.
 Each listing has a 256 MiB budget for retained names, counting each string's
 capacity and four string slots for the set and result. Set it in bytes with
-`NatsHub::with_key_listing_limit`. Exceeding it fails the listing.
+`NatsHub::with_key_listing_limit`. Exceeding it fails the listing. Where a prefix can
+outgrow it, call `Hub::doc_keys_from(prefix, from)`: it gives the first names that the
+budget has room for, and in `next` where to ask again. Each part reads all headers under
+the prefix once more. A hub around another has to pass the call on.
 
 On NATS 2.11 and later (ADR-31, multi-subject requests)
 `doc_list` asks once on `$JS.API.DIRECT.GET.KV_<bucket>` (imported as
@@ -264,11 +317,13 @@ neither `request-claim` nor `request-host`.
 - A late delivery goes to `Unit::late_request`, including after an earlier in-time
   delivery. Its default refusal preserves any reply already stored for the request.
 - With no `request-claim`, another body under a used id is not refused for the id.
-- With no host named, `Unit::request_host` is read at each delivery. The pass to another host
-  stays single by the hub: it stores a pass once for its kind and id within the duplicate
-  window of `REQ` (24 h, at least 600 s where set), and a delivery comes again after 300 s. A
-  passed copy names its host, so it is not passed on. An original given again may be answered
-  beside its pass, and a pass repeated after the window is one more read.
+- With no host named, the service calls `Unit::request_host` at each delivery.
+  The hub stores one pass per original request record within the `REQ` duplicate
+  window (24 h, at least 600 s where set). A later record with the same kind and
+  id can have its own pass while the first pass is still in that window.
+  A delivery comes again after 300 s. A passed copy names its host, so it is
+  not passed on. A redelivered original may also be answered, and a pass
+  repeated after its window is one more read.
 
 Each read-only name has room for sixteen concurrent deliveries, from routing through
 acknowledgement. They may finish out of order. A full set of artifact reads leaves room
@@ -385,13 +440,31 @@ on one host each read their own. Only a program that uses `Contracts`, `Schemas`
   is no file of the host.
 - The examples are not in it: `examples` is an error there. Tests read the tree's or a pack's.
 
+## Shared service timing
+
+The host's entries under `kit` in `doc.rules.v2` override `[kit]` for
+`alive_every`, `silent_after`, `ready_every`, `stop_for`, `job_look_again`,
+`pull_for` and `return_after_s`. Durations in rules are whole seconds. A service
+starts with its local settings and applies the latest rules once it can read
+them. A unit whose identity may not read the rules keeps its local timing.
+Removing a rule restores the host file value or its default. An invalid update
+keeps the last usable overrides and reports a `kit_rules` health warning.
+An interval already in use runs to its original deadline.
+
 ## The sign that a service runs
 
 A service writes `doc.<unit>.alive.<host>` (`alive.v1`) as it starts and then every
 `alive_every`, from a task of its own, until it ends. It proves that the process runs and
 reaches the hub, not that its work goes on: that is `req.<unit>.health`. A reader takes it as
-silent once `at` is older than `silent_after` times `every_s`. `Alive` has 3 where a record
+silent once it is older than `silent_after` times `every_s`. `Alive` has 3 where a record
 does not state `silent_after`. `Alive::name(unit, host)` is its name.
+
+`Alive::sign(value, written, now)` is the one answer to whether a service is silent:
+`Sign::Alive`, `Sign::Silent { since }` or `Sign::Unreadable`, for a value that does not
+decode as `Alive`. It does not check the schema: an `at` that is no stamp, or a count of 0,
+still decodes. Take `written` and `now` from one clock: the document's `created` and a time
+of the hub. Whether there is a record, and whether it is of the unit and host asked for, the
+reader checks itself.
 
 ```toml
 [kit]
@@ -409,6 +482,18 @@ silent_after = 3      # the default; from 2 to 100 beats
   identity per host has one, and so no sign of the kit's.
 - A unit that consumes `alive.v1` reads `doc.*.alive.>`: these keys of each unit's bucket and
   no other. The harness gives it the examples under the names that their values have.
+
+## Open files
+
+`Service::start` first raises the process's soft limit on open files to 65,536 (`nofile::SERVICE`), since launchd gives a service 256 (hgl-ai#7997).
+Where the hard limit or, on macOS, `kern.maxfilesperproc` is lower, it takes that.
+A higher soft limit stays, and the hard limit is never changed.
+The check `open-files` of health has the limit in force, and warns where the raise or the read failed; the service goes on.
+
+A program that the service starts inherits the raised limit.
+A unit whose children must not have it reads `nofile::limits` before `start`, and sets that between fork and exec with `nofile::set`, as the bridge does for its turns.
+A command starts no `Service`, so it keeps the limit of its caller unless it calls `nofile::raise_to` itself; `tree` is to do so (hgl-ai#8044).
+Windows has no such limit, and no such check.
 
 ## How much a unit's bucket holds
 
@@ -430,6 +515,38 @@ bucket_gb = 10         # the default; from 1 to 100000
 - The limits are read again at each health, so a change needs no restart. A bad value keeps
   the last good one, and the row warns of it.
 
+## What a handled message cost
+
+`Status::worked` has each run of `Unit::handle`: the place, the id and the kind of the message,
+and its `Cost`, the milliseconds, the hub calls and the writes among them. It keeps the last
+`Service::history` runs (1024), of this process alone. The health of each service has the row
+`handled`, which names the five slowest of them, the slowest first. It never warns.
+
+`hgl-ai GROUP handled [--unit UNIT] [--host HOST] [--json]` shows the operator every run kept,
+the newest first. It asks `req.<unit>.health` with the body `{"handled": true}`, for which the
+row has them all. The service answers between two messages; the command waits 60 s.
+
+- `GROUP` is a command group with the unit's own name, such as `coordinator`, or one that the
+  program declares with `Command::groups`. Anywhere else the word `handled` is the unit's.
+  A program that declares none gets the words itself, also after another group of its unit.
+- Without `--unit` it asks the program's own unit, and with it any other service, whose program
+  then need not have the command: `hgl-ai coordinator handled --unit lander` asks the lander.
+  On a Mac, where no coordinator is installed, `bridge` has it. The forge's program on macOS
+  and the builder's on Windows do not: they refuse the words before the kit sees them. Ask those
+  services as `hgl-ai coordinator handled --unit builder --host HOST`.
+- `--host` names the instance of a unit that runs on each host.
+- The hub is that of `[hub]` in the operator's host file.
+
+What the figures mean:
+
+- A message that is tried again has one run for each try, and a run that is cut off counts too.
+- The calls are those that the handler makes through `ctx.hub`. One that reads many documents
+  is one call. Not counted: what a `Held` or a stream reads later, calls through another hub
+  that the unit keeps, and the kit's own calls before and after the handler.
+- The time is that of the handler alone, on a clock that no change of the host's time moves.
+  It leaves out the kit's renewal of a retry, during which the handler stands still. A retry
+  that was taken too late to run the handler is no run.
+
 ## Windows services
 
 For an own-process service call `service::scm::dispatch` from main before starting
@@ -442,7 +559,13 @@ produce one signal. Call `scm::progress` on actual startup or drain milestones.
 At startup the host reads `[kit]` settings `scm_start_hint` (default `90s`) and
 `scm_stop_hint` (default `60s`). Set each to cover the longest expected gap
 between progress reports for that phase. Both accept 1 to 4294967 seconds.
-These estimates do not change the worker’s deadlines.
+These local bootstrap estimates are read before the hub connection. They do not change
+the worker’s deadlines.
+
+A launcher with a separate Windows job owner can call
+`windows::job::resolve_drain_interval` and pass its `seconds()` as a decimal
+argument. The owner parses a `DrainInterval` and calls `Job::finish_with_interval`.
+A standalone owner can call `Job::finish` to resolve timing in its own process.
 
 Finish cleanup before returning. Success after a stop reports a clean exit.
 Use `scm::dispatch_with_exit` to return `Exit::Retired` at startup when the pair's
@@ -486,26 +609,106 @@ ready_every = "5s"   # the default; from 1s to 60s
   `service::tell_ready` beside its work, once it does that work. It asks no health. A notice
   that cannot be sent is logged and tried again every `ready_every`.
 
+## Missing NATS answers
+
+Each NATS connection reads these host settings when it opens. Defaults follow.
+
+```toml
+[kit]
+hub_retry = "1s"
+hub_retry_max = "8s"
+hub_away = "60s"
+serial_ack_wait = "300s"
+serial_progress = "5s"
+```
+
+An unanswered operation logs its subject or action, elapsed time and next pause.
+The pause doubles up to the maximum. Each pause setting accepts 1–60 s and
+the maximum is capped at half the outage limit (1–3600 s). Once the limit
+is spent the call returns `Unreachable` (exit 10 if propagated). Other traffic
+cannot reset its budget. Permission, validation and revision errors return
+immediately. Initial connection failure still goes to the caller.
+The budget includes the first call. A batch starts a fresh budget only when it
+advances past the previous scan position. A held set counts the messages since its
+last fill began. Replaying earlier batches successfully
+preserves the remaining budget and retry pause for the missing batch.
+The first pull reserves time for a pause and another idle expiry. A retry
+shortens the server wait to at most half the time left. A request deadline covers publishing and
+waiting for a reply. An immediate deadline still sends once without retry.
+
+- Events and notes reuse the encoded message and ID. Requests reuse kind
+  and ID, passes also keep the move number. Each reply or replacement
+  retains its own ID across attempts. The layout remembers IDs for a day.
+  Tail conditions and first-reply conditions stay on the publish.
+- Document creates compare against zero or the original deletion marker.
+  Updates and purges compare against the supplied live revision. Each write
+  that leaves room within `MAX_DOC_BYTES` carries a unique `Nats-Msg-Id`.
+  Where a repeat conflicts on the same connection, the kit probes the hub's
+  duplicate index and then checks the live entry's message ID; only that
+  write's own committed revision succeeds, while another writer (even of the
+  identical value) remains a conflict. A full document whose payload plus CAS
+  header leaves no room for `Nats-Msg-Id` omits the ID so previously valid
+  full documents still fit, and sends once so a lost reply returns
+  `Unreachable` rather than retrying into a false conflict.
+  A reconnect during lookup or readback stops the write with an error rather
+  than reporting a definite conflict. After publication the outcome may be
+  unknown. A restored bucket can reuse a revision, so read the document again
+  before deciding what to do.
+- Consumer creation repeats the same name and settings. A broken batch
+  resumes on a fresh reader from verified state.
+- ACK and TERM settle the same delivery. Progress renews its wait. A NAK
+  may already have returned it. On missing confirmation the kit probes
+  the hub within the remaining budget. If reachable, the caller continues
+  with a logged uncertain return. A retry probes only. Cancellation and
+  drop cannot repeat the NAK. If it never arrived, the hub's expiry
+  governs redelivery and the requested delay may be lost.
+
+Serial event and note readers send progress while holding a delivery, even
+during retry. An issued pull runs through receipt and starts renewal even
+if the caller is busy with another handler. The interval (1–100 s) is capped at a third of the wait (1–300 s).
+A crash stops progress. JetStream can then redeliver after one wait from the
+last extension. This requires a running executor and a connection able to
+carry extensions while work continues.
+
+**Rollout** Default to 300 s even on replacement. An old handle can pull
+by name without reopening. Only after all legacy readers and their pulls
+have drained and cannot restart, set `serial_ack_wait` to e.g. `"15s"` on
+all readers. A short wait requires strict creation or an identical bind. If a legacy reader created or updated the durable, the
+fallback uses 300 s. No opener shortens an existing wait. For an existing
+serial durable, stop all holders and prevent legacy restarts, drain pulls
+and outstanding deliveries, then have the hub administrator update the
+wait in place to match the new setting before restarting. Keep the cursor.
+A filter change or rollback can restore 300 s. Request readers
+remain uncapped, with `ack_wait` (below) in a service and 300 s without one. Seat and
+control inboxes remain uncapped with their existing 300 s wait.
+
 ## A hub that is slow to answer
 
-`NatsHub::connect_waiting` gives the hub a longer time for the write or the read of one
-document than `connect`: 5 s for a write and 10 s for a read. It is for a unit that loses much
-work if it stops there, and the unit keeps the figure as its own setting. A hub that went away
-is then noticed later too. The kit sends no write again: after `HubError::Unreachable` it may be
-there, so read the document before you write at its revision.
+`NatsHub::connect_waiting` lets a unit set its own timeout for reading or
+writing one document. It replaces the usual 5 s write and 10 s read timeouts.
+A longer wait can save work when the hub stalls, but delays detection of an
+outage. The caller controls retries for single-document reads and writes,
+including reads by revision. Each request for a document gets the configured
+wait even if it exceeds `hub_away`. Event publishes keep their usual
+acknowledgement timeout and retry with the same message ID.
+After `HubError::Unreachable` a write may have succeeded, so read the
+document before writing at its revision.
 
 ## Opening a reader
 
 Each creation attempt reads `[kit] create_for` from the host file. The default is
 `"60s"`. Accept 6 to 600 seconds and keep the last good value on error.
-After a timeout the kit retries up to three times with the same name and configuration.
-The pauses grow from 0.5–1 second to 1–2 and 2–4 seconds.
+The opening deadline is still `hub_away`. To leave room for a retry, each
+attempt reserves six seconds or half that budget, whichever is smaller.
+Within the deadline a timed-out creation request gets up to three retries
+with the same name and configuration. The pauses grow from 0.5–1 second
+to 1–2 and 2–4 seconds, capped at a quarter of `hub_away`.
 
 ## What a reader gives back as it stops
 
 A reader of requests, events or notes that stops does not end its last pull. It hears it
 to its end and gives back what came, so that the next process of the unit has it at once
-and not after `ACK_WAIT` (300 s). A service says that it has stopped once that is done, so
+without waiting for redelivery. A service says that it has stopped once that is done, so
 a stop takes up to `pull_for` longer.
 
 ```toml
@@ -520,14 +723,109 @@ pull_for = "2s"   # how long the hub keeps one pull: the default; from 1s to 30s
 - A service waits for the readers that its own task holds, through a hub that a unit puts
   around the kit's too. A reader in another task, as a bridge's inboxes, gives back in the
   background: keep the runtime for it.
-- A process that is killed gives nothing back.
+- A process that is killed gives nothing back: a request comes again after `ack_wait`
+  (below), an event or a note after its reader's wait, 300 s or `serial_ack_wait`.
+
+## A message that is worked on, or put off
+
+```toml
+[kit]
+ack_wait = "300s"   # of requests: the default and the most; from 90s
+retry = "30s"       # the default and the most; from 1s
+```
+
+- From the first read for a message or a request to its settlement the service tries to
+  extend its delivery every 30 s, and that of a stuck message while it waits. So work may
+  take longer than the wait, which is how long the hub waits for a process that was killed:
+  `ack_wait` for a request. The reader of events or notes has a wait of its own, and extends
+  what it holds too (`serial_ack_wait`, `serial_progress`, above).
+- That is no promise of one delivery. Where the runtime stalls, the hub does not get the
+  extensions or a settlement is slow, the message can come again while its work runs. A
+  unit still has to bear that.
+- `Delivery::keep_while` is the same for a unit that reads by itself, with its own interval
+  and its own way with a try that failed.
+- `retry`: how long a stuck message, a deferred reply or an override left waiting takes
+  before it is tried again. `Service::retry` takes its place.
+- Both are read as the service starts. A bad value gives a line in the log and the default.
+- The hosts of a unit share the consumer of its requests: the last one to open it sets its
+  wait.
+- A reader of requests that a unit opens without a service, and each note inbox, keep
+  `ACK_WAIT` (300 s): nothing extends their deliveries for them.
+
+## The journal
+
+`journal::Lane` is one line of a unit's work, as a task, in one document. `commit` writes the
+state and what is to go out in one put-if-revision, then sends it. Each send has its id from
+that write, so after a stop it is the same one that is sent again.
+
+- The order of an owner: `open` each of `lanes` at the start; `take` a message, then
+  acknowledge it; for each `cause` its step, then `done`; `wait` for answers, wakes,
+  changes and what another lane hands over.
+- A step that did not reach `done` is given again. It sees the state that its commits left,
+  and does by it only what is left.
+- After an error drop the lane and open it again: the write may have been made.
+- One process owns a lane. Where another one moved it on, the first has `HubError::Conflict`
+  and sends nothing.
+- `take` keeps the message whole, one over 4 KiB in a document of its own under
+  `doc.<unit>.lane-input.<key>.`, so a held lane has it for longer than the hub's 14 days.
+  The lane names that document before it is written, so a stop at any point leaves none
+  behind: `done`, the next `open` or `sweep` deletes it. It is written by
+  `Hub::doc_create_new`, which the hub refuses after the deletion, however late it comes
+  within half a day. A hub that a unit puts around the kit's passes that call on.
+- An effect that no write says is sent goes again by its age, from its commit:
+
+  | Age | |
+  | --- | --- |
+  | to 23 h | Sent again under its id: the hub stores it once. |
+  | to 14 days less 1 h | Looked for by its id, and sent where the hub has none. |
+  | past that, or where the unit may not read what it sent | In doubt. It is kept and not sent, nor is what comes after it. |
+
+- While an effect is in doubt, `held` says so, `doubt` gives the effect, and no step
+  commits. Whoever looked calls `resolve`: `true`, it was sent; `false`, it is sent now.
+  Then the rest goes out in its order. An ask has its turn there too: none goes out before
+  what was committed ahead of it.
+- The journal gives each event and note its id, and `commit` refuses a draft that has one:
+  the hub takes a used id for what it already has. An ask may have its own, for a state
+  that names it. Under the id of an earlier ask it is that ask again, and with another
+  body its cause is `NoAnswer`.
+- An ask waits for 23 h at most. Past its `until` it is not asked again, and its cause is
+  `NoAnswer`, also where an answer came while no process waited for it.
+- `commit` refuses what the hub would never take, as a wrong name, seat or size.
+- `take` knows a message given again by its place, so it is for a serial durable. A message
+  from before the last one taken, as from an `unskip`, is not appended.
+- A closed lane's document stays until the hub has the acknowledgement of its messages, and
+  the lanes that handed to it know that they did. `sweep` deletes it then: call it after
+  the last acknowledgement, and for each closed lane at the start and from time to time.
+
+## A service that starts beside the one it replaces
+
+`Service::standby(open)` starts a standby. Until `open` is true it publishes `up`, answers
+health with the check `standby` and the unit's own, gives every other request back to the
+hub, and opens no consumer of events. Then it takes work as any service, and stays open
+whatever `open` says later. Open it once `standby::post` says that this process has the post.
+Where `open` is true already as it starts, it is no standby but an ordinary service.
+
+```toml
+[kit]
+return_after_s = 2   # when the hub gives a returned request again: the default; from 1 to 300
+```
+
+- A rule `kit.return_after_s` for the host goes before the table ("Shared service timing").
+  A bad update of the rules keeps the last good ones, and health has the warning `kit_rules`.
+- The table is read again at each return, so a change needs no restart. A bad value keeps the
+  last good one. Health has the warning `return_after_s` for it while no rule gives the wait.
+- The running service of a standby opens the events' consumer, once `open` is true. Where that
+  fails, the service ends with the error: `Running::join` and the stops return it. Where
+  `open` was true as it started, `start` opens the consumer and returns the error.
+- The unit is asked for its checks meanwhile, and for nothing else. A request that the kit
+  cannot read is acknowledged, as by any service.
 
 ## Stopped by SIGTERM
 
 `Running::join` takes SIGTERM as `stop` (hgl-ai#4869): the running message or request is
 finished, no other starts, and `join` returns `Ok`. One that is not done within `stop_for`
 is ended where it is, and the hub has it back at once, so the next process gets it without
-`ACK_WAIT`.
+waiting for redelivery.
 
 ```toml
 [kit]
@@ -612,7 +910,7 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 
 | Document | |
 | --- | --- |
-| `doc.<unit>.request-host.<kind>.<id>` | The choice of host for a shared request, whether it was passed and whether that host has `taken` its copy, so a redelivery follows the same decision. A host writes `taken` before it acts; until then another instance may write another choice (`moves` counts them, `from` is the original that it was made for) or `refused` over it, where the host is away. Each is put-if-revision, so never both. None for a request that only reads. |
+| `doc.<unit>.request-host.<kind>.<id>` | The choice of host for a shared request, whether it was passed and whether that host has `taken` its copy, so a redelivery follows the same decision. A host writes `taken` before it acts; until then another instance may write another choice (`moves` counts them, `from` is the original that it was made for, `accepted_at` when the hub took that, and `origins` when the hub took other originals forwarded on the same choice) or `refused` over it, where the host is away. Each is put-if-revision, so never both. None for a request that only reads. |
 | `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. None for a request that only reads. |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. A unit's way that answers not yet (`Unit::way_or_later`) leaves the claim with no record and no reply, and is asked again each `Service::retry`, until it is done or refused. |
 | `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. A request over a bound of `override.v2` is refused before the way runs, and its record has `cut`. A `set_aside` over the contract's bounds is cut, and its last entry says so. A done reply has the record's `set_aside` in its `value`, also when asked again, and no `value` where there is none. |
@@ -694,7 +992,8 @@ lock, a call gives `Busy`.
 
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is
-refused and found, whatever the unit does with the refusal. It writes the `ok` examples
+refused and found, whatever the unit does with the refusal. The kit's own watch of the
+timing rules is refused there too, but is no finding. It writes the `ok` examples
 of each document that a unit reads, under their file names, and answers each request that
 it sends to another unit `accepted`. A request to a unit that its `consumes` names no
 request of has no taker there: it fails as it is sent, and is a finding; so is one that
@@ -743,6 +1042,9 @@ refused. `tests/sample_unit` shows both
 tiers. The test target `contracts` checks every example under `contracts/`, and fails
 where that tree is absent. A test lists `contract::common()`, the common contracts of
 the checkout, with its own.
+
+See [Contract fixtures in unit tests](contract-fixtures.md) for tests that run from
+an executable-only pack.
 
 ## Command examples
 

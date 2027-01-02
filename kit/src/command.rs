@@ -20,6 +20,8 @@ use crate::hub::{Hub, HubError};
 use crate::settings::{self, HubSettings};
 use crate::way::{self, Check};
 
+mod handled;
+
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAIL: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
@@ -158,6 +160,12 @@ impl WithValue {
 pub trait Command {
     fn unit(&self) -> &str;
     fn version(&self) -> &str;
+    /// The program's command groups by another name than the unit's, for `GROUP handled`.
+    /// Without one here such a group passes the words on to [`Command::run`]. Name one only
+    /// if the word after it is always a verb: in `restart HOST` it is the caller's own.
+    fn groups(&self) -> &[&str] {
+        &[]
+    }
     /// The checks of `<command> health`.
     fn checks(&self, _ctx: &Ctx) -> Vec<Check> {
         Vec::new()
@@ -224,8 +232,10 @@ pub(crate) fn arguments(
     std::iter::from_fn(move || {
         let a = it.next()?;
         // Removing a global flag here could move the next word into the message slot.
-        // A thread can also be named --json. Keep these words for the override parser.
-        if std::mem::take(&mut needs_message) || value_of == Some("--thread") {
+        // A reason, a thread or a request id can also be --json. Keep these words for the
+        // override parser.
+        let is_value = matches!(value_of, Some("--reason" | "--thread" | "--id"));
+        if std::mem::take(&mut needs_message) || is_value {
             value_of = None;
             return Some(Ok(Arg::Word(a)));
         }
@@ -244,8 +254,8 @@ pub(crate) fn arguments(
                 .ok_or_else(|| Usage(format!("{flag} needs a file"))),
             _ => {
                 if message_way {
-                    // Only an option word can introduce a value. A reason or request
-                    // id can itself be spelled --thread.
+                    // Only an option word can introduce a value. The value of a unit's own
+                    // option can itself be spelled --thread.
                     if value_of.take().is_none() {
                         value_of = Some(a.as_str());
                     }
@@ -362,11 +372,14 @@ pub fn run_parsed(
     };
     let result = parsed.and_then(|ctx| match ctx.args.first().map(String::as_str) {
         Some("health") => health(cmd, &ctx),
-        _ => cmd.run_with_io(
-            &ctx,
-            &mut io::BufReader::new(stdin),
-            &mut CommandOutput(out),
-        ),
+        _ => match handled::asked(cmd, &ctx)? {
+            Some(asked) => handled::run(&asked, &ctx),
+            None => cmd.run_with_io(
+                &ctx,
+                &mut io::BufReader::new(stdin),
+                &mut CommandOutput(out),
+            ),
+        },
     });
     let (code, value, text) = match result {
         Ok(done) => (EXIT_OK, done.value, done.text),

@@ -1,7 +1,8 @@
 //! An operator's step (#3644). `override step TASK assign` starts a named task
 //! now, or gives the worker that a task has one more turn. `override step TASK
 //! land` asks for the landing once more at the same head (#3908). `override step
-//! TASK review` asks the reviewer of a change again (#3722). `override step TASK
+//! TASK review` asks the reviewer of a change again (#3722). `read` asks the
+//! designer again (#7703). `override step TASK
 //! closed` ends a task whose merge the lander never records (#4308, closing.rs).
 //! The step is saved in the task's row before anything goes out, under IDs made from its request, so a
 //! cut one is finished and never taken twice.
@@ -31,6 +32,9 @@ pub(super) struct Stepped {
     /// every task row, especially during replay of a reopened task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review: Option<Box<routing::Order>>,
+    /// The new order is in routing.read so that even an early answer counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read: Option<Box<routing::Renewal>>,
     /// Its note and its decision are out.
     done: bool,
 }
@@ -73,7 +77,7 @@ impl Stepped {
         self.review.as_deref().filter(|_| !self.done)
     }
 
-    /// A turn for the worker that the task has.
+    /// An operator's step or a turn for the worker that the task has.
     pub(super) fn turn(
         asked: AskedBy,
         class: Option<Complexity>,
@@ -85,6 +89,7 @@ impl Stepped {
             class,
             set_aside,
             review: review.map(Box::new),
+            read: None,
             done: false,
         }
     }
@@ -126,6 +131,7 @@ struct Ask {
     land: Option<(u64, String)>,
     /// The change whose reviewer is asked again: its PR and head.
     review: Option<(u64, String)>,
+    read: Option<(u64, String)>,
     writer_aside: Option<String>,
     /// The task is to end.
     closes: bool,
@@ -141,9 +147,10 @@ fn read(req: &Message) -> Result<Ask, String> {
     // v3 has the ways of v2 as they were, and those of a standing role (place.rs).
     let contract = match req.env.v {
         3 => "override.coordinator.v3",
+        4 => "override.coordinator.v4",
         _ => "override.coordinator.v2",
     };
-    if !(2..=3).contains(&req.env.v) || !crate::schema::accepts(contract, b) {
+    if !(2..=4).contains(&req.env.v) || !crate::schema::accepts(contract, b) {
         return Err(format!("not an {contract}"));
     }
     if b["way"] != "step" {
@@ -151,9 +158,14 @@ fn read(req: &Message) -> Result<Ask, String> {
     }
     let value = &b["value"];
     let step = value["step"].as_str().unwrap_or_default();
+    if req.env.v != 4 && step == "read" {
+        return Err("the designer's read requires v4".into());
+    }
     let others = match step {
         "assign" => &["to", "carried", "wrote"][..],
-        "land" | "review" | "closed" => &["to", "over", "carried", "wrote", "account", "model"],
+        "land" | "review" | "read" | "closed" => {
+            &["to", "over", "carried", "wrote", "account", "model"]
+        }
         _ => return Err(format!("the step {step:?} is not served yet")),
     };
     for part in others {
@@ -164,21 +176,25 @@ fn read(req: &Message) -> Result<Ask, String> {
     let item = &b["item"];
     let text = |v: &Value| v.as_str().map(str::to_owned);
     let change = item["pr"].as_u64().zip(text(&item["head"]));
-    let (land, review) = match step {
+    let (land, review, read) = match step {
         "land" => {
             let change = change.ok_or("a landing names its pull request and its head")?;
-            (Some(change), None)
+            (Some(change), None, None)
         }
         "review" => {
             let change = change.ok_or("a review names its pull request and its head")?;
-            (None, Some(change))
+            (None, Some(change), None)
+        }
+        "read" => {
+            let change = change.ok_or("a read names its pull request and its head")?;
+            (None, None, Some(change))
         }
         _ if item.get("pr").is_some() || item.get("head").is_some() => {
             return Err(format!(
                 "the step {step:?} acts on no change: name no pull request and no head"
             ));
         }
-        _ => (None, None),
+        _ => (None, None, None),
     };
     let writer_aside = match value.get("set_aside") {
         Some(v) if step == "review" => Some(
@@ -205,6 +221,7 @@ fn read(req: &Message) -> Result<Ask, String> {
         reason: text(&b["reason"]).unwrap_or_default(),
         land,
         review,
+        read,
         writer_aside,
         closes: step == "closed",
         over,
@@ -601,7 +618,7 @@ impl Handling<'_> {
         Box::pin(self.fill_room(hub, trigger, false)).await
     }
 
-    /// Finish an open repeat of a review request before the task is routed on.
+    /// Finish an open repeat of a read or review before the task is routed on.
     pub(super) async fn finish_review(
         &self,
         hub: &dyn Hub,
@@ -610,7 +627,7 @@ impl Handling<'_> {
         trigger: u64,
     ) -> Result<Revision> {
         let step = j.row.stepped.as_ref();
-        let open = step.is_some_and(|s| s.open_review().is_some());
+        let open = step.is_some_and(|s| s.open() && (s.read.is_some() || s.review.is_some()));
         // A cut can have come between its refusal and the park.
         let refused = j.row.unassigned.as_ref();
         let owed = refused.is_some_and(|u| (u.review || u.turn) && !u.told);
@@ -719,6 +736,23 @@ impl Handling<'_> {
             return refused("the task is over".into());
         }
         let mut asked = asked_by(request, ask, tuning.step_reason_bytes);
+        if let Some((pr, head)) = &ask.read {
+            if let Some(current) = state.get("pr")
+                && (current["number"].as_u64() != Some(*pr)
+                    || current["head"].as_str() != Some(head))
+            {
+                return refused("state shows another pull request or head".into());
+            }
+            let change = (*pr, head.as_str());
+            let renewal =
+                match Box::pin(self.reserve_read(hub, &mut j.row, rev, change, &asked)).await? {
+                    Ok(renewal) => renewal,
+                    Err(why) => return refused(why),
+                };
+            let mut step = Stepped::turn(asked, None, Vec::new(), None);
+            step.read = Some(Box::new(renewal));
+            return Box::pin(self.take_up(hub, j, rev, step)).await;
+        }
         if let Some((pr, head)) = &ask.review {
             let change = (*pr, head.as_str());
             if let Some(commit) = &ask.writer_aside {
@@ -742,6 +776,7 @@ impl Handling<'_> {
                 class: None,
                 set_aside: order.set_aside().to_vec(),
                 review: Some(Box::new(order)),
+                read: None,
                 done: false,
             };
             return Box::pin(self.take_up(hub, j, rev, step)).await;
@@ -807,7 +842,7 @@ impl Handling<'_> {
             let Some(class) = class else {
                 return refused("the issue has no class: one complexity and one risk label".into());
             };
-            let rules = rules(hub).await?;
+            let rules = self.reading.rules(hub).await?;
             if !bound {
                 if !state["queue"].is_object() {
                     set_aside.push(unqueued(j.row.review.labels()));
@@ -873,6 +908,7 @@ impl Handling<'_> {
             class,
             set_aside,
             review: None,
+            read: None,
             done: false,
         };
         Box::pin(self.take_up(hub, j, rev, step)).await
@@ -1055,7 +1091,10 @@ impl Handling<'_> {
         let turn = step.is_some_and(|s| s.asked.seat.is_some());
         let waited = step.filter(|s| s.asked.wait).map(Stepped::role);
         let admission = j.row.pending.as_ref().and_then(Step::admission);
-        let outcome = if let Some(order) = &order {
+        let outcome = if let Some(renewal) = step.and_then(|s| s.read.as_deref()) {
+            let push = renewal.push;
+            Box::pin(self.send_read(hub, j, &mut rev, push)).await?
+        } else if let Some(order) = &order {
             Box::pin(self.ask_again(hub, j, order)).await?
         } else if let Some(pending) = &j.row.pending {
             // A refusal clears the pending step. Keep its stable ID for the wake.
@@ -1072,7 +1111,16 @@ impl Handling<'_> {
             if outcome == Handled::Done {
                 step.done = true;
                 step.review = None;
+                step.read = None;
             } else {
+                if let Some(renewal) = step.read.take() {
+                    j.row.routing.read = Some(renewal.previous);
+                    if let Handled::Refused(why) = &outcome {
+                        j.row
+                            .refused_binds
+                            .insert(step.asked.request.clone(), why.clone());
+                    }
+                }
                 // The controller's word gave no turn, so it can be given again.
                 j.row.one_more.take_back(&step.asked.request);
                 j.row.stepped = None;

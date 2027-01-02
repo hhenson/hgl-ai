@@ -1,6 +1,8 @@
 //! SIGTERM, by which a service manager asks a service to stop, and how long the running
 //! unit of work then has (hgl-ai#4869). [`Running::join`](super::Running::join)
 //! listens for SIGTERM while the service runs.
+//!
+//! setting Every stop_for: 60s | file | rules: fallback for kit.stop_for
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,10 +22,9 @@ pub(super) struct StopFor(Arc<Mutex<Every>>);
 
 impl StopFor {
     /// Read at once, so that a value that turns bad later leaves this one in force.
-    pub(super) fn new(file: Option<PathBuf>) -> Self {
-        let this = Self(Arc::new(Mutex::new(Every::new(
-            file, "stop_for", DEFAULT, MOST,
-        ))));
+    pub(super) fn new(file: Option<PathBuf>, timing: crate::settings::Timing) -> Self {
+        let every = Every::new(file, "stop_for", DEFAULT, MOST).with_timing(timing);
+        let this = Self(Arc::new(Mutex::new(every)));
         this.now();
         this
     }
@@ -78,7 +79,7 @@ mod tests {
         let file = dir.path().join("host.toml");
         let write = |text: &str| std::fs::write(&file, text).unwrap();
         write("[kit]\nstop_for = \"20s\"\n");
-        let stop_for = StopFor::new(Some(file.clone()));
+        let stop_for = StopFor::new(Some(file.clone()), crate::settings::Timing::default());
         // Bad before it was ever used: the value of the start is in force.
         write("[kit]\nstop_for = \"0s\"\n");
         let check = stop_for.check().unwrap();

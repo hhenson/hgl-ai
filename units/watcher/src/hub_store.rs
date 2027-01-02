@@ -7,20 +7,28 @@
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::disk::human_bytes;
+use crate::stall::{Stall, limit_named};
+
+/// How long the port may take to answer.
+/// setting: rights: input or resource ceiling
+const WAIT: Duration = Duration::from_secs(5);
+/// The largest answer that is read. Each stream takes about a kilobyte of it.
+/// setting: rights: input or resource ceiling
+const MOST: u64 = 16 << 20;
 /// Totals, limits and each stream's size, in one answer.
 const PATH: &str = "/jsz?streams=true&config=true";
-const GIB: f64 = (1_u64 << 30) as f64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Store {
     File,
     Memory,
@@ -97,18 +105,36 @@ impl Reading {
     }
 }
 
-/// The body of `/jsz` of the hub at `monitor`. One of more than `most` bytes is refused. The
-/// caller limits the time.
-pub async fn fetch(monitor: SocketAddr, most: u64) -> Result<Vec<u8>> {
-    let mut socket = TcpStream::connect(monitor).await?;
+/// Where the figures come from.
+#[async_trait::async_trait]
+pub trait Port: Send + Sync {
+    /// The body of `/jsz`, with the streams and the configuration.
+    async fn jsz(&self) -> Result<Vec<u8>>;
+}
+
+/// The monitor port of the hub that runs here.
+pub struct Monitor(pub SocketAddr);
+
+#[async_trait::async_trait]
+impl Port for Monitor {
+    async fn jsz(&self) -> Result<Vec<u8>> {
+        tokio::time::timeout(WAIT, fetch(self.0))
+            .await
+            .with_context(|| format!("the hub's monitor port gave no answer in {WAIT:?}"))?
+    }
+}
+
+async fn fetch(monitor: SocketAddr) -> Result<Vec<u8>> {
+    let connected = TcpStream::connect(monitor).await;
+    let mut socket = connected.context("the hub's monitor port cannot be reached")?;
     // To a request of HTTP/1.0 the body comes whole, and ends with the connection.
     let request = format!("GET {PATH} HTTP/1.0\r\nHost: {monitor}\r\n\r\n");
     socket.write_all(request.as_bytes()).await?;
     let mut answer = Vec::new();
-    socket.take(most + 1).read_to_end(&mut answer).await?;
+    socket.take(MOST + 1).read_to_end(&mut answer).await?;
     ensure!(
-        answer.len() as u64 <= most,
-        "the hub's /jsz is over {most} bytes"
+        answer.len() as u64 <= MOST,
+        "the hub's /jsz is over {MOST} bytes"
     );
     body(&answer).map(Into::into)
 }
@@ -128,14 +154,61 @@ fn body(answer: &[u8]) -> Result<&[u8]> {
     Ok(&answer[end + END.len()..])
 }
 
-/// When to raise an alarm. The defaults are those of hgl-ai#8402.
+/// What one look at the hub gave.
+#[derive(Debug, Default)]
+pub enum Look {
+    /// The host file names no monitor port, as on each host that is not the hub's.
+    #[default]
+    Off,
+    Failed(String),
+    Read(Reading),
+}
+
+impl Look {
+    pub async fn take(port: Option<&dyn Port>) -> Self {
+        let Some(port) = port else {
+            return Self::Off;
+        };
+        match port.jsz().await.and_then(|body| Reading::parse(&body)) {
+            Ok(reading) => Self::Read(reading),
+            Err(e) => Self::Failed(format!("{e:#}")),
+        }
+    }
+
+    /// The incidents that this look neither raises nor ends. Without figures that is each one.
+    /// Without a growth it is the urgent one, where the time left is judged at all.
+    pub fn undecided(&self, samples: &Samples, limits: &Limits, now: DateTime<Utc>) -> Vec<String> {
+        let mut keys = Vec::new();
+        for store in Store::ALL {
+            let usage = match self {
+                Self::Read(reading) => match reading.of(store) {
+                    Some(usage) => usage,
+                    // A store without a limit is not judged, so nothing holds of it.
+                    None => continue,
+                },
+                Self::Off | Self::Failed(_) => {
+                    keys.extend([Level::High, Level::Critical].map(|level| key(store, level)));
+                    continue;
+                }
+            };
+            let growth = samples.growth(store, usage.used, now, limits.growth_over);
+            if growth.is_none() && !limits.full_within.is_zero() {
+                keys.push(key(store, Level::Critical));
+            }
+        }
+        keys
+    }
+}
+
+/// When to raise an alarm: `hub_store_*` of `stall_limits`. The defaults are those of the
+/// contract, and hold where a row is absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// The share, in percent, from which there is the first alarm.
     pub high_percent: u64,
     /// The share from which there is the urgent one.
     pub critical_percent: u64,
-    /// The urgent one comes too where the store is full in less than this.
+    /// The urgent one comes too where the store is full in less than this. Zero: it does not.
     pub full_within: TimeDelta,
     /// Growth is measured over this time.
     pub growth_over: TimeDelta,
@@ -152,15 +225,43 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// The rows that are there, and the default for each other one. Shares in another order
+    /// than first and second are both the defaults (`contracts/README.md`).
+    pub fn of(
+        high: Option<u64>,
+        critical: Option<u64>,
+        full_within: Option<TimeDelta>,
+        growth_over: Option<TimeDelta>,
+    ) -> Self {
+        let own = Self::default();
+        let high_percent = high.unwrap_or(own.high_percent);
+        let critical_percent = critical.unwrap_or(own.critical_percent);
+        let limits = Self {
+            full_within: full_within.unwrap_or(own.full_within),
+            growth_over: growth_over.unwrap_or(own.growth_over),
+            ..own
+        };
+        if high_percent >= critical_percent {
+            return limits;
+        }
+        Self {
+            high_percent,
+            critical_percent,
+            ..limits
+        }
+    }
+}
+
 /// What was in use at one look.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Sample {
+struct Sample {
     /// Seconds since 1970, UTC.
-    pub at: i64,
+    at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file: Option<u64>,
+    file: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory: Option<u64>,
+    memory: Option<u64>,
 }
 
 impl Sample {
@@ -172,13 +273,17 @@ impl Sample {
     }
 }
 
-/// The looks that growth is measured from, oldest first. The ledger keeps them, so a restart
-/// does not begin again.
+/// The looks that growth is measured from, oldest first. The ledger keeps them, so that a
+/// short restart does not begin again and `watcher check` has them too.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Samples(Vec<Sample>);
 
 impl Samples {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Add `reading`, and drop what no later look needs: all before the newest sample that is
     /// at least `over` old. A sample from after `now` is of a clock that was set back.
     pub fn add(&mut self, reading: &Reading, now: DateTime<Utc>, over: TimeDelta) {
@@ -193,13 +298,24 @@ impl Samples {
         });
     }
 
-    /// How many bytes `store` grew in an hour, from the newest sample that is at least `over`
-    /// old. None before there is one: a shorter time would make a burst look like a trend.
-    fn growth(&self, store: Store, used: u64, now: DateTime<Utc>, over: TimeDelta) -> Option<i64> {
+    /// The growth of `store` since the newest sample that is at least `over` old. None before
+    /// there is one, as a burst is no trend. None too where that one is twice as old: nobody
+    /// looked for so long that it says nothing of the last `over`.
+    fn growth(
+        &self,
+        store: Store,
+        used: u64,
+        now: DateTime<Utc>,
+        over: TimeDelta,
+    ) -> Option<Growth> {
         let now = now.timestamp();
         let base = self.0.iter().rev().find(|s| old_enough(s, now, over))?;
-        let grown = i128::from(used) - i128::from(base.of(store)?);
-        i64::try_from(grown * 3600 / i128::from(now - base.at)).ok()
+        let secs = now - base.at;
+        (secs <= over.num_seconds().max(1).saturating_mul(2)).then_some(())?;
+        Some(Growth {
+            bytes: i128::from(used) - i128::from(base.of(store)?),
+            secs: secs.into(),
+        })
     }
 }
 
@@ -207,7 +323,35 @@ fn old_enough(sample: &Sample, now: i64, over: TimeDelta) -> bool {
     now - sample.at >= over.num_seconds().max(1)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// So many bytes in so many seconds, which are more than none. It is never rounded before
+/// the time left is judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Growth {
+    bytes: i128,
+    secs: i128,
+}
+
+impl Growth {
+    /// Bytes in an hour, rounded up: a store that grows has at least 1.
+    fn per_hour(self) -> i64 {
+        let bytes = self.bytes * 3600;
+        let up = bytes / self.secs + i128::from(bytes > 0 && bytes % self.secs != 0);
+        i64::try_from(up).unwrap_or(if up < 0 { i64::MIN } else { i64::MAX })
+    }
+
+    /// Whole hours until `free` bytes are used, where the store grows.
+    fn hours_left(self, free: u64) -> Option<u64> {
+        let hours = i128::from(free) * self.secs / (self.bytes > 0).then_some(self.bytes * 3600)?;
+        Some(u64::try_from(hours).unwrap_or(u64::MAX))
+    }
+
+    fn fills(self, free: u64, within: TimeDelta) -> bool {
+        self.bytes > 0
+            && i128::from(free) * self.secs < i128::from(within.num_seconds()) * self.bytes
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     /// Past the first share.
     High,
@@ -224,55 +368,105 @@ impl Level {
     }
 }
 
+/// The incident. The two levels are two incidents: the first alarm stays one alarm while the
+/// urgent one comes and ends.
+fn key(store: Store, level: Level) -> String {
+    format!("hub-store:{}:{}", store.as_str(), level.as_str())
+}
+
 /// One alarm that holds now.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alarm {
-    pub store: Store,
-    pub level: Level,
-    pub used: u64,
-    pub limit: u64,
+    store: Store,
+    level: Level,
+    /// The row of `stall_limits` that was passed.
+    row: &'static str,
+    used: u64,
+    limit: u64,
     /// Bytes in an hour, once it can be measured.
-    pub growth: Option<i64>,
-    /// Hours until the store is full, where it grows.
-    pub hours_left: Option<f64>,
+    growth: Option<i64>,
+    /// Whole hours until the store is full, where it grows.
+    hours_left: Option<u64>,
     /// The three largest streams.
-    pub largest: Vec<(String, u64)>,
+    largest: Vec<(String, u64)>,
 }
 
 impl Alarm {
-    /// The incident. The two levels are two incidents: the first alarm stays one alarm while
-    /// the urgent one comes and ends.
     pub fn key(&self) -> String {
-        format!("hub_store:{}:{}", self.store.as_str(), self.level.as_str())
+        key(self.store, self.level)
     }
 
-    /// The line that the operator gets.
-    pub fn summary(&self) -> String {
-        let gib = |n: u64| format!("{:.1} GiB", n as f64 / GIB);
-        let percent = u128::from(self.used) * 100 / u128::from(self.limit);
+    /// The stall, for a store that was first seen at this level at `since`.
+    pub fn to_stall(&self, since: &str) -> Stall {
+        let largest = self.largest.iter();
+        let largest: Vec<Value> = largest
+            .map(|(stream, bytes)| json!({"stream": stream, "bytes": bytes}))
+            .collect();
+        let mut body = json!({
+            "kind": "hub_store", "store": self.store.as_str(), "level": self.level.as_str(),
+            "used_bytes": self.used, "limit_bytes": self.limit, "since": since,
+            "largest": largest, "limit": limit_named(self.row),
+        });
+        if let Some(growth) = self.growth {
+            body["growth_bytes_per_hour"] = growth.into();
+        }
+        if let Some(hours) = self.hours_left {
+            body["hours_left"] = hours.into();
+        }
+        Stall::simple(self.key(), None, body, self.summary())
+    }
+
+    /// The line of `watcher check`.
+    fn summary(&self) -> String {
         let mut line = format!(
-            "the hub's {} store is {}: {percent}% used, {} of {}",
+            "the hub's {} store is {}: {}",
             self.store.as_str(),
             self.level.as_str(),
-            gib(self.used),
-            gib(self.limit),
+            share(self.used, self.limit),
         );
         match self.growth {
-            Some(growth) => write!(line, ", {:+.1} GiB an hour", growth as f64 / GIB),
+            Some(growth) => {
+                let sign = if growth < 0 { "-" } else { "+" };
+                let size = human_bytes(growth.unsigned_abs());
+                write!(line, ", {sign}{size} an hour")
+            }
             None => write!(line, ", growth not measured yet"),
         }
         .expect("string write");
-        if let Some(hours) = self.hours_left {
-            write!(line, ", full in {hours:.1} hours").expect("string write");
+        match self.hours_left {
+            Some(0) => line += ", less than 1h left",
+            Some(hours) => write!(line, ", {hours}h left").expect("string write"),
+            None => {}
         }
         if !self.largest.is_empty() {
             let rows = self.largest.iter();
             let rows: Vec<String> = rows
-                .map(|(n, size)| format!("{n} {}", gib(*size)))
+                .map(|(name, size)| format!("{name} {}", human_bytes(*size)))
                 .collect();
             write!(line, "; largest: {}", rows.join(", ")).expect("string write");
         }
         line
+    }
+}
+
+/// Such as `87% of 68.7 GB used`. Rounded down, so it never shows a share that is not reached.
+fn share(used: u64, limit: u64) -> String {
+    let percent = u128::from(used) * 100 / u128::from(limit.max(1));
+    format!("{percent}% of {} used", human_bytes(limit))
+}
+
+impl std::fmt::Display for Reading {
+    /// Both stores in one line, for health.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (n, store) in Store::ALL.into_iter().enumerate() {
+            let sep = if n == 0 { "" } else { ", " };
+            write!(f, "{sep}{} ", store.as_str())?;
+            match self.of(store) {
+                Some(usage) => f.write_str(&share(usage.used, usage.limit))?,
+                None => f.write_str("has no limit")?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -290,26 +484,28 @@ pub fn evaluate(
         };
         let growth = samples.growth(store, usage.used, now, limits.growth_over);
         let free = usage.limit.saturating_sub(usage.used);
-        let hours_left = growth.filter(|g| *g > 0).map(|g| free as f64 / g as f64);
         let from = |percent: u64| {
             u128::from(usage.used) * 100 >= u128::from(percent) * u128::from(usage.limit)
         };
-        let soon = hours_left.is_some_and(|h| h * 3600.0 < limits.full_within.num_seconds() as f64);
-        for (level, holds) in [
-            (Level::High, from(limits.high_percent)),
-            (Level::Critical, from(limits.critical_percent) || soon),
-        ] {
-            if holds {
-                alarms.push(Alarm {
-                    store,
-                    level,
-                    used: usage.used,
-                    limit: usage.limit,
-                    growth,
-                    hours_left,
-                    largest: usage.streams.iter().take(3).cloned().collect(),
-                });
-            }
+        let high = from(limits.high_percent).then_some("hub_store_percent");
+        let critical = if from(limits.critical_percent) {
+            Some("hub_store_critical_percent")
+        } else {
+            let soon = growth.is_some_and(|g| g.fills(free, limits.full_within));
+            soon.then_some("hub_store_full_within")
+        };
+        for (level, row) in [(Level::High, high), (Level::Critical, critical)] {
+            let Some(row) = row else { continue };
+            alarms.push(Alarm {
+                store,
+                level,
+                row,
+                used: usage.used,
+                limit: usage.limit,
+                growth: growth.map(Growth::per_hour),
+                hours_left: growth.and_then(|g| g.hours_left(free)),
+                largest: usage.streams.iter().take(3).cloned().collect(),
+            });
         }
     }
     alarms
@@ -317,17 +513,25 @@ pub fn evaluate(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
-    use serde_json::json;
+    use crate::tests::{active, published};
+    use crate::{Placements, command, schema, service};
+    use hgl_ai_kit::clock::{ScriptedClock, utc_stamp};
+    use hgl_ai_kit::hub::memory::{MemoryClient, MemoryHub};
+    use hgl_ai_kit::{Clock, Draft, Hub, Running};
 
-    const G: u64 = 1 << 30;
+    const G: u64 = 1_000_000_000;
+    const HIGH: &str = "hub-store:file:high";
+    const CRITICAL: &str = "hub-store:file:critical";
 
-    /// The hub's answer with a file store of 64 GiB and a memory store of 4 GiB.
+    /// The hub's answer with a file store of 100 GB and a memory store of 4 GB.
     fn jsz(file: u64, memory: u64) -> Value {
         let stream = |name: &str, storage: &str, bytes: u64| json!({"name": name, "config": {"storage": storage}, "state": {"bytes": bytes}});
         json!({
             "storage": file, "memory": memory,
-            "config": {"max_storage": 64 * G, "max_memory": 4 * G},
+            "config": {"max_storage": 100 * G, "max_memory": 4 * G},
             "account_details": [
                 {"name": "EMPTY"},
                 {"name": "HUB", "stream_detail": [
@@ -343,123 +547,298 @@ mod tests {
         Reading::parse(jsz(file, memory).to_string().as_bytes()).unwrap()
     }
 
-    /// A hub that is looked at each five minutes of virtual time.
-    struct Hub {
-        now: DateTime<Utc>,
-        samples: Samples,
-        active: Vec<String>,
+    /// A monitor port that answers with the use of the file store, or not at all.
+    #[derive(Default)]
+    struct Played(Mutex<Option<u64>>);
+
+    #[async_trait::async_trait]
+    impl Port for Played {
+        async fn jsz(&self) -> Result<Vec<u8>> {
+            let used = self.0.lock().unwrap().context("no answer")?;
+            Ok(jsz(used, 0).to_string().into_bytes())
+        }
     }
 
-    impl Hub {
-        fn new() -> Self {
+    /// The service on a hub of virtual time, with a tick each five minutes.
+    struct Farm {
+        mem: MemoryHub,
+        clock: ScriptedClock,
+        watcher: Arc<MemoryClient>,
+        port: Arc<Played>,
+        running: Running,
+        ticks: u64,
+    }
+
+    impl Farm {
+        async fn start() -> Self {
+            let (mem, clock) = MemoryHub::scripted();
+            let rules = mem.connect("rules");
+            rules
+                .doc_create("doc.rules.rules", json!({}))
+                .await
+                .unwrap();
+            let watcher = Arc::new(mem.connect("watcher"));
+            let port = Arc::new(Played::default());
+            let running = Self::serve(&watcher, &port).await;
             Self {
-                now: DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
-                samples: Samples::default(),
-                active: Vec::new(),
+                mem,
+                clock,
+                watcher,
+                port,
+                running,
+                ticks: 0,
             }
         }
 
-        /// The alarms at a look, and the keys of those that the look before did not have.
-        fn look(&mut self, file: u64) -> (Vec<Alarm>, Vec<String>) {
-            self.now += TimeDelta::minutes(5);
-            let limits = Limits::default();
-            let reading = reading(file, 0);
-            self.samples.add(&reading, self.now, limits.growth_over);
-            let alarms = evaluate(&reading, &self.samples, &limits, self.now);
-            let keys: Vec<String> = alarms.iter().map(Alarm::key).collect();
-            let new = keys.iter().filter(|k| !self.active.contains(k));
-            let new = new.cloned().collect();
-            self.active = keys;
-            (alarms, new)
+        async fn serve(watcher: &Arc<MemoryClient>, port: &Arc<Played>) -> Running {
+            let store = Some(port.clone() as Arc<dyn Port>);
+            service::start_with(watcher.clone(), Placements::new(), store)
+                .await
+                .unwrap()
+        }
+
+        /// A tick at which the file store holds `used`, or the port does not answer.
+        async fn tick(&mut self, used: Option<u64>) {
+            *self.port.0.lock().unwrap() = used;
+            self.clock.advance(TimeDelta::minutes(5));
+            self.ticks += 1;
+            let (id, now) = (format!("tick-{}", self.ticks), self.clock.now());
+            let body = json!({
+                "schedule": "watch", "seq": self.ticks, "due": utc_stamp(now),
+                "not_after": utc_stamp(now + TimeDelta::minutes(5)),
+            });
+            let draft = Draft::new("evt.scheduler.tick", body).id(&id);
+            let scheduler = self.mem.connect("scheduler");
+            scheduler.publish(draft).await.unwrap();
+            self.running
+                .wait(|s| s.handled.iter().any(|(_, done, _)| *done == id))
+                .await;
+        }
+
+        async fn ticks(&mut self, n: u32, used: u64) {
+            for _ in 0..n {
+                self.tick(Some(used)).await;
+            }
+        }
+
+        /// The level and the passed row of each event so far.
+        fn events(&self) -> Vec<(String, String)> {
+            let text = |v: &Value| v.as_str().unwrap().to_owned();
+            published(&self.mem)
+                .iter()
+                .inspect(|(_, body)| assert!(schema::accepts("evt.watcher.stall.v9", body)))
+                .map(|(_, body)| (text(&body["level"]), text(&body["limit"]["name"])))
+                .collect()
         }
     }
 
-    #[test]
-    fn a_steady_store_gives_nothing_below_the_share_and_one_alarm_above_it() {
-        let mut hub = Hub::new();
-        let share = (64 * G * 70).div_ceil(100);
-        for _ in 0..20 {
-            assert_eq!(hub.look(share - 1).0, []);
-        }
-        // The step over the share is a growth of a byte.
-        let mut new = Vec::new();
-        for _ in 0..20 {
-            new.extend(hub.look(share).1);
-        }
-        assert_eq!(new, ["hub_store:file:high"]);
-        assert_eq!(hub.look(share - 1).0, []);
-        assert_eq!(hub.look(share).1, ["hub_store:file:high"]);
+    fn event(level: &str, row: &str) -> (String, String) {
+        (level.into(), row.into())
     }
 
-    #[test]
-    fn fast_growth_is_urgent_before_any_share_and_ends_when_it_stops() {
-        let mut hub = Hub::new();
-        // 12 GiB an hour. At 16 GiB and more there are less than four hours left.
-        let mut file = 16 * G;
-        for look in 0..7 {
-            let (alarms, _) = hub.look(file);
-            // Seven looks are the first that span 30 minutes.
-            assert_eq!(alarms.len(), usize::from(look == 6), "look {look}");
-            file += G;
-        }
-        let (alarms, new) = hub.look(file);
-        assert_eq!(new, Vec::<String>::new(), "no repeat");
-        assert_eq!(alarms[0].level, Level::Critical);
-        assert_eq!(alarms[0].growth, Some(12 * G as i64));
-        assert_eq!(alarms[0].hours_left, Some(41.0 / 12.0));
+    #[tokio::test]
+    async fn a_steady_store_gives_nothing_below_the_share_and_one_alarm_above_it() {
+        let mut farm = Farm::start().await;
+        farm.ticks(8, 70 * G - 1).await;
+        assert_eq!(farm.events(), []);
+        // The step over the share is a growth of a byte. A restart repeats nothing.
+        farm.ticks(8, 70 * G).await;
+        farm.running.stop().await.unwrap();
+        farm.running = Farm::serve(&farm.watcher, &farm.port).await;
+        farm.ticks(8, 71 * G).await;
+        let high = || event("high", "hub_store_percent");
+        assert_eq!(farm.events(), [high()]);
+        // It ends below the share, and a new crossing is a new event.
+        farm.ticks(1, 70 * G - 1).await;
+        assert_eq!(active(&farm.mem), [""; 0]);
+        farm.ticks(1, 70 * G).await;
+        assert_eq!(farm.events(), [high(), high()]);
+        farm.running.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fast_growth_is_urgent_below_the_first_share_and_ends_when_it_stops() {
+        let mut farm = Farm::start().await;
+        // 12 GB an hour: at 30 GB and more there are less than six hours left.
+        let mut used = 30 * G;
         for _ in 0..6 {
-            hub.look(file);
+            farm.tick(Some(used)).await;
+            used += G;
         }
-        assert_eq!(hub.look(file).0, []);
+        assert_eq!(farm.events(), [], "no trend in less than 30 minutes");
+        for _ in 0..3 {
+            farm.tick(Some(used)).await;
+            used += G;
+        }
+        assert_eq!(farm.events(), [event("critical", "hub_store_full_within")]);
+        let body = &published(&farm.mem)[0].1;
+        assert_eq!(body["growth_bytes_per_hour"], 12 * G);
+        assert_eq!(body["hours_left"], 5);
+        assert_eq!(body["used_bytes"], 36 * G);
+        assert_eq!(active(&farm.mem), [CRITICAL]);
+        farm.ticks(7, used).await;
+        assert_eq!(active(&farm.mem), [""; 0]);
+        assert_eq!(farm.events().len(), 1);
+        farm.running.stop().await.unwrap();
     }
 
-    #[test]
-    fn the_second_share_is_urgent_without_growth_and_leaves_the_first_alarm_alone() {
-        let mut hub = Hub::new();
-        hub.look(50 * G);
-        assert_eq!(hub.look(58 * G).1, ["hub_store:file:critical"]);
-        let (alarms, new) = hub.look(50 * G);
-        assert_eq!((alarms.len(), new.len()), (1, 0));
+    #[tokio::test]
+    async fn figures_that_cannot_be_read_or_measured_end_no_alarm() {
+        let mut farm = Farm::start().await;
+        farm.ticks(1, 95 * G).await;
+        assert_eq!(active(&farm.mem), [CRITICAL, HIGH]);
+        farm.tick(None).await;
+        assert_eq!(active(&farm.mem), [CRITICAL, HIGH]);
+
+        // The check names what it could not read, and so does health.
+        let port = Some(farm.port.as_ref() as &dyn Port);
+        let none = Placements::new();
+        let check = command::run_check_with(farm.watcher.as_ref(), &none, port).await;
+        let error = format!("{:#}", check.unwrap_err());
+        assert!(error.contains("the hub's store: no answer"), "{error}");
+        let health = service::health_checks_with(farm.watcher.as_ref(), Some(&none), port).await;
+        let row = health.iter().find(|c| c.name == "hub-store").unwrap();
+        assert_eq!(row.level, hgl_ai_kit::Level::Warn);
+
+        // Below both shares the first alarm is over. The time left is not known, so the urgent
+        // one stays until it is.
+        farm.ticks(4, 50 * G).await;
+        assert_eq!(active(&farm.mem), [CRITICAL]);
+        farm.ticks(1, 50 * G).await;
+        assert_eq!(active(&farm.mem), [""; 0]);
+        assert_eq!(farm.events().len(), 2);
+        farm.running.stop().await.unwrap();
     }
 
-    #[test]
-    fn samples_stay_few_and_a_clock_that_was_set_back_measures_nothing() {
-        let mut hub = Hub::new();
-        for _ in 0..50 {
-            hub.look(G);
-        }
-        assert_eq!(hub.samples.0.len(), 7);
-        hub.now -= TimeDelta::days(1);
-        assert_eq!(hub.look(20 * G).0, []);
-        assert_eq!(hub.samples.0.len(), 1);
-        let kept = serde_json::to_value(&hub.samples).unwrap();
-        assert_eq!(
-            serde_json::from_value::<Samples>(kept).unwrap(),
-            hub.samples
+    #[tokio::test]
+    async fn a_check_without_a_monitor_port_says_so_and_passes() {
+        let farm = Farm::start().await;
+        let done = command::run_check(farm.watcher.as_ref()).await.unwrap();
+        assert!(
+            done.text.contains("no [hub_store] monitor"),
+            "{}",
+            done.text
         );
+        assert_eq!(done.value, json!([]));
+        farm.running.stop().await.unwrap();
     }
 
-    #[test]
-    fn the_line_has_the_limit_the_use_the_growth_the_hours_and_the_three_largest() {
-        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-        let limits = Limits::default();
+    fn at(minutes: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000 + minutes * 60, 0).unwrap()
+    }
+
+    /// The samples of looks at `(minute, use of the file store)`.
+    fn samples(looks: &[(i64, u64)]) -> Samples {
         let mut samples = Samples::default();
-        samples.add(
-            &reading(44 * G, 0),
-            now - TimeDelta::hours(1),
-            limits.growth_over,
-        );
-        let alarms = evaluate(&reading(56 * G, 3 * G), &samples, &limits, now);
-        let lines: Vec<String> = alarms.iter().map(Alarm::summary).collect();
-        let file = "87% used, 56.0 GiB of 64.0 GiB, +12.0 GiB an hour, full in 0.7 hours; \
-                    largest: KV_doc_state 40.0 GiB, EVT 3.0 GiB, KV_doc_forge 2.0 GiB";
-        assert_eq!(lines[0], format!("the hub's file store is high: {file}"));
+        for (minute, used) in looks {
+            samples.add(&reading(*used, 0), at(*minute), TimeDelta::minutes(30));
+        }
+        samples
+    }
+
+    fn growth(samples: &Samples, minute: i64, used: u64) -> Option<i64> {
+        let growth = samples.growth(Store::File, used, at(minute), TimeDelta::minutes(30));
+        growth.map(Growth::per_hour)
+    }
+
+    #[test]
+    fn samples_stay_few_and_growth_needs_one_of_the_last_half_hour_to_hour() {
+        let looks: Vec<(i64, u64)> = (0..50).map(|n| (n * 5, G)).collect();
+        let mut kept = samples(&looks);
+        assert_eq!(kept.0.len(), 7);
+        let text = serde_json::to_value(&kept).unwrap();
+        assert_eq!(serde_json::from_value::<Samples>(text).unwrap(), kept);
+        // A clock that was set back measures nothing.
+        kept.add(&reading(G, 0), at(-60), TimeDelta::minutes(30));
+        assert_eq!(kept.0.len(), 1);
+
+        let one = samples(&[(0, G)]);
+        assert_eq!(growth(&one, 29, 2 * G), None);
+        assert_eq!(growth(&one, 30, 2 * G), Some(2 * G as i64));
+        assert_eq!(growth(&one, 60, 2 * G), Some(G as i64));
+        assert_eq!(growth(&one, 61, 2 * G), None, "nobody looked for an hour");
+    }
+
+    #[test]
+    fn growth_is_rounded_up_only_after_the_time_left_is_judged() {
+        let hour = |bytes: i128| Growth { bytes, secs: 7200 };
+        assert_eq!(hour(1).per_hour(), 1);
+        assert_eq!(hour(3).per_hour(), 2);
+        assert_eq!(hour(-3).per_hour(), -1);
+        assert_eq!(hour(0).per_hour(), 0);
+        // Half a byte an hour and one byte free are two hours, not one.
+        assert_eq!(hour(1).hours_left(1), Some(2));
+        assert!(!hour(1).fills(1, TimeDelta::hours(2)));
+        assert!(hour(1).fills(1, TimeDelta::hours(3)));
+        assert!(!hour(1).fills(0, TimeDelta::zero()), "zero judges no time");
+        for still in [0, -1] {
+            assert_eq!(hour(still).hours_left(1), None);
+            assert!(!hour(still).fills(0, TimeDelta::hours(6)));
+        }
+    }
+
+    #[test]
+    fn a_stall_has_the_limit_the_use_the_growth_the_hours_and_the_three_largest() {
+        let now = at(60);
+        let mut samples = Samples::default();
+        samples.add(&reading(89 * G, 3 * G), at(0), TimeDelta::minutes(30));
+        let alarms = evaluate(&reading(91 * G, 3 * G), &samples, &Limits::default(), now);
+        let stalls: Vec<Stall> = alarms.iter().map(|a| a.to_stall(&utc_stamp(now))).collect();
+        let keys: Vec<&str> = stalls.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, [HIGH, CRITICAL, "hub-store:memory:high"]);
+        for stall in &stalls {
+            assert!(
+                schema::accepts("evt.watcher.stall.v9", &stall.body),
+                "{}",
+                stall.body
+            );
+        }
+        // Both rows of the urgent one are passed: the share is named.
         assert_eq!(
-            lines[1],
-            format!("the hub's file store is critical: {file}")
+            stalls[1].body,
+            json!({
+                "kind": "hub_store", "store": "file", "level": "critical",
+                "used_bytes": 91 * G, "limit_bytes": 100 * G, "since": utc_stamp(now),
+                "growth_bytes_per_hour": 2 * G, "hours_left": 4,
+                "largest": [
+                    {"stream": "KV_doc_state", "bytes": 40 * G},
+                    {"stream": "EVT", "bytes": 3 * G},
+                    {"stream": "KV_doc_forge", "bytes": 2 * G},
+                ],
+                "limit": {"name": "hub_store_critical_percent"},
+            })
         );
-        assert!(lines[2].starts_with("the hub's memory store is high: 75% used"));
-        assert!(lines[2].ends_with("largest: REPLY 3.0 GiB"), "{}", lines[2]);
+        assert_eq!(
+            stalls[1].summary,
+            "the hub's file store is critical: 91% of 100.0 GB used, +2.0 GB an hour, 4h left; \
+             largest: KV_doc_state 40.0 GB, EVT 3.0 GB, KV_doc_forge 2.0 GB"
+        );
+        assert!(stalls[2].summary.ends_with("largest: REPLY 3.0 GB"));
+    }
+
+    #[test]
+    fn the_rules_set_each_limit_and_shares_out_of_order_are_both_the_defaults() {
+        let limits = |rows: Value| {
+            let rules = json!({ "stall_limits": rows });
+            crate::rules::Rules::from_value(&rules)
+                .unwrap()
+                .limits()
+                .hub_store
+        };
+        let own = Limits::default();
+        assert_eq!(limits(json!({})), own);
+        let all = limits(json!({
+            "hub_store_percent": 50, "hub_store_critical_percent": 60,
+            "hub_store_full_within": "0s", "hub_store_growth_over": "1h"
+        }));
+        let want = Limits {
+            high_percent: 50,
+            critical_percent: 60,
+            full_within: TimeDelta::zero(),
+            growth_over: TimeDelta::hours(1),
+        };
+        assert_eq!(all, want);
+        assert_eq!(limits(json!({"hub_store_percent": 90})), own);
     }
 
     #[test]
@@ -468,6 +847,10 @@ mod tests {
         one["config"]["max_memory"] = json!(0);
         let one = Reading::parse(one.to_string().as_bytes()).unwrap();
         assert!(one.file.is_some() && one.memory.is_none());
+        assert_eq!(
+            one.to_string(),
+            "file 1% of 100.0 GB used, memory has no limit"
+        );
         for bad in ["{", "{}", r#"{"storage":1,"memory":1,"config":{}}"#] {
             assert!(Reading::parse(bad.as_bytes()).is_err(), "{bad}");
         }

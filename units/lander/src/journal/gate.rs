@@ -2,7 +2,7 @@
 //! evidence. The test peers supply scope, recipes and the current EVT position.
 use super::{GateUnit, LandAsk, Proved, Remotes, Staged};
 use crate::{
-    attempt::{Bound, Evidence, digest},
+    attempt::{Bound, Evidence, Mode, digest},
     builds::{Change, DispatchPass, Want},
     contract_read,
     evidence::{
@@ -21,16 +21,17 @@ use crate::{
     review_judge::{Judgement, Limits, Outcome, judge_early, judge_with},
     review_policy::PolicyDoc,
     risk,
-    standing::{Broken, Standing, Status, ends, fails, on},
+    standing::{Broken, Minimum, Standing, Status, ends, fails, on},
 };
 use anyhow::{Context, Result, ensure};
-use futures::future::LocalBoxFuture;
+use futures::future::BoxFuture;
 use hgl_ai_kit::{
     Hub, Message,
     hub::{Held, HeldDocs, Revision, StreamState},
 };
 use serde_json::Value;
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::Arc,
@@ -100,13 +101,15 @@ pub(super) struct Before {
     event: bool,
 }
 
-pub struct Gate<'a> {
+pub struct Gate<'a, M = Arc<Message>> {
     pub write_v5: bool,
     /// Whether a landing without flow rules may use a scoped mark.
     pub write_scoped: bool,
+    /// Where a repository train of one may use `landing-attempt.v9` as well.
+    pub write_v9: &'a BTreeSet<String>,
     /// `Err`: why the forge cannot check a landing.
     pub asked: Result<&'a Asked, &'a str>,
-    pub events: &'a [Message],
+    pub events: &'a [M],
     /// Every other EVT place through the last one read.
     pub passed: &'a Passed,
     pub settings: &'a Path,
@@ -119,7 +122,11 @@ pub struct Gate<'a> {
     pub risk_wait: chrono::Duration,
     /// The labels that keep a pull request from landing, as they are in force
     /// at each call.
-    pub hold_labels: &'a dyn Fn() -> Vec<String>,
+    pub hold_labels: &'a (dyn Fn() -> Vec<String> + Sync),
+    /// Those that only keep a gate from starting.
+    pub wait_labels: &'a [String],
+    /// Whether its gate has begun, or that of its group is saved.
+    pub started: bool,
     /// The review judge's figures.
     pub limits: Limits,
     /// The target that changed. What else is to be proved is worked out again
@@ -130,11 +137,11 @@ pub struct Gate<'a> {
     /// The installed `hgl-ai-checks`.
     pub checks: Option<&'a Path>,
     pub work: &'a Works,
-    pub revoked: &'a dyn Fn(&str, u64) -> bool,
+    pub revoked: &'a (dyn Fn(&str, u64) -> bool + Sync),
     /// Whether an event about the change was delivered after these.
-    pub news: &'a dyn Fn() -> bool,
+    pub news: &'a (dyn Fn() -> bool + Sync),
     /// Called once both checks of an attempt hold, before the push.
-    pub held: &'a dyn Fn() -> LocalBoxFuture<'a, Result<()>>,
+    pub held: &'a (dyn Fn() -> BoxFuture<'a, Result<()>> + Sync),
 }
 
 #[derive(PartialEq, Eq)]
@@ -153,6 +160,8 @@ pub(super) struct Decision {
     settings: String,
     questions: Option<Arc<Questions>>,
     pub(super) flow: Flow,
+    /// [PolicyDoc::full_train] of the rules that it was judged by.
+    pub(super) full_train: bool,
     pub(super) snapshot: Option<u64>,
     pub(super) signoff: Option<u64>,
     risk: risk::At,
@@ -242,16 +251,28 @@ pub(crate) fn require_unheld(pr: &[String], holds: &[String]) -> Result<()> {
         !holds.is_empty() && holds.iter().all(|label| !label.trim().is_empty()),
         "no-hold requires nonempty hold_labels"
     );
-    let held = pr.iter().filter(|label| {
-        let label = label.trim();
-        holds.iter().any(|h| h.trim().eq_ignore_ascii_case(label))
-    });
-    let held: Vec<_> = held.map(String::as_str).collect();
-    if held.is_empty() {
-        return Ok(());
+    match matching(pr, holds) {
+        Some(held) => Err(fails(7, format!("held by the pull request's label {held}"))),
+        None => Ok(()),
     }
-    let why = format!("held by the pull request's label {}", held.join(", "));
-    Err(fails(7, why))
+}
+
+/// A label that only delays a start. It says nothing of work that began or is tested.
+pub(crate) fn require_no_wait(pr: &[String], waits: &[String]) -> Result<()> {
+    match matching(pr, waits) {
+        Some(label) => Err(fails(7, format!("no new gate under the label {label}"))),
+        None => Ok(()),
+    }
+}
+
+/// The labels of the pull request that are on this list, in whatever case.
+fn matching(pr: &[String], list: &[String]) -> Option<String> {
+    let on = pr.iter().filter(|label| {
+        let label = label.trim();
+        list.iter().any(|l| l.trim().eq_ignore_ascii_case(label))
+    });
+    let on: Vec<_> = on.map(String::as_str).collect();
+    (!on.is_empty()).then(|| on.join(", "))
 }
 
 impl Decision {
@@ -447,7 +468,15 @@ fn revocations(file: &Value) -> Result<impl Fn(&str, u64) -> bool> {
     Ok(move |sender: &str, seq| rows.iter().any(|(id, to)| id == sender && seq <= *to))
 }
 
-impl Gate<'_> {
+impl<M: Borrow<Message>> Gate<'_, M> {
+    /// Whether a train of so many members writes the scoped mark of this gate. A
+    /// repository train of one has a switch of its own, as v9 came after the others.
+    /// `full`: whether the bound rules leave it the full gate, which v9 states.
+    pub(super) fn takes_train(&self, repo: &str, mode: Mode, members: usize, full: bool) -> bool {
+        let one = mode == Mode::Repository && members == 1;
+        self.write_scoped && (!one || full && self.write_v9.contains(repo))
+    }
+
     /// Have the forge read the risk again for this one dispatch, no longer
     /// than the lease lasts. Every retry asks again. See [super::Proving].
     pub(super) async fn prove(
@@ -500,7 +529,7 @@ impl Gate<'_> {
         proof: &risk::Proof,
         train: Option<(&str, &super::TrainWork)>,
         owners: &Owners,
-        current_evt: impl AsyncFnOnce() -> Result<u64>,
+        current_evt: impl Future<Output = Result<u64>>,
     ) -> Result<(Decision, Checked<'a>)> {
         let (standing, decision) = self
             .weigh(
@@ -552,7 +581,7 @@ impl Gate<'_> {
             None,
             survey,
             survey.map_or(&Owners::default(), |s| &s.owners),
-            async || through.context("no EVT history"),
+            std::future::ready(through.context("no EVT history")),
         )
         .await
         .0
@@ -574,7 +603,7 @@ impl Gate<'_> {
         proof: Option<&risk::Proof>,
         survey: Option<&Survey>,
         owners: &Owners,
-        current_evt: impl AsyncFnOnce() -> Result<u64>,
+        current_evt: impl Future<Output = Result<u64>>,
     ) -> (Standing, Option<(Decision, Checked<'a>)>) {
         let mut st = Standing::default();
         if ask.pr != staged.pr || ask.head != staged.head {
@@ -629,6 +658,7 @@ impl Gate<'_> {
             None => risk::labels(hub, target, self.full_repo, &read, proof).await,
         };
         let risk = st.take(1, risk);
+        st.unread = risk.is_none();
         st.risk_complete = risk.as_ref().is_some_and(|(at, _)| at.complete());
         st.risk_at = risk.as_ref().map(|(at, _)| at.revision);
         let holds = (self.hold_labels)();
@@ -656,7 +686,7 @@ impl Gate<'_> {
         let needed = if self.unit == plan::CONTRACTS {
             Ok(Some(ReadPath::Contract))
         } else {
-            Box::pin(read_needed(remote, target, staged, &file, stage, flow)).await
+            read_needed(remote, target, staged, &file, stage, flow).await
         };
         let read = needed.and_then(|needed| {
             let Some(path) = needed else {
@@ -742,6 +772,17 @@ impl Gate<'_> {
             ),
             _ => None,
         };
+        let mut minimum = None;
+        let tier = tier.map(|read| {
+            let (assessed, text, questions) = read?;
+            if let Err(e) = &assessed
+                && text == settings
+            {
+                let gap = e.downcast_ref::<crate::tier::Shortfall>();
+                minimum = gap.map(|gap| gap.minimum);
+            }
+            anyhow::Ok((assessed?, text, questions))
+        });
         // Where the tier is unknown, the review is required.
         let waived = match &tier {
             Some(Ok((tier, read, _))) if !tier.review_receipt && *read == settings => {
@@ -814,7 +855,7 @@ impl Gate<'_> {
             }
             Stage::Member { .. } => match train {
                 work if !st.needs(5) && work.is_none_or(|w| w.passes.is_empty()) => {
-                    Box::pin(ungated_target(remote, staged))
+                    ungated_target(remote, staged)
                         .await
                         .map(|unit| (vec![unit], Vec::new(), Vec::new()))
                         .map_err(|e| on(1, format!("cannot record deployment: {e:#}")))
@@ -829,6 +870,17 @@ impl Gate<'_> {
                 }
             },
         };
+        if let Some((_, labels)) = &risk
+            && let Err(e) = require_no_wait(&labels.pr.current, self.wait_labels)
+        {
+            let tested = gate.as_ref().is_ok_and(|(_, passes, _)| !passes.is_empty());
+            // One that needs no tests starts no gate. The train sees to a group that does.
+            if tested || self.started || !st.needs(5) {
+                st.waits = st.heeds(7).then(|| e.to_string());
+            } else {
+                st.proof::<()>(7, Err(e));
+            }
+        }
         let gate = st.take(5, gate);
         if !st.needs(5) && train.is_none() {
             // Standing only. A v5 write always goes through dispatch_train.
@@ -861,7 +913,7 @@ impl Gate<'_> {
             None => None,
         };
         let current =
-            async { crate::tier::require_current(self.events, self.passed, current_evt().await?) };
+            async { crate::tier::require_current(self.events, self.passed, current_evt.await?) };
         st.take(1, current.await);
         if let Some((tier, tier_settings)) = &tier {
             if *tier_settings != settings {
@@ -917,10 +969,17 @@ impl Gate<'_> {
             );
             Ok(())
         };
-        st.take(6, merge.await);
+        let unmoved = st.take(6, merge.await).is_some();
         let same = std::fs::read_to_string(self.settings).is_ok_and(|s| s == settings);
         if !same {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
+        }
+        if let (Some(tier), Some((at, _)), true) = (minimum, &risk, unmoved && same) {
+            st.minimum = Some(Minimum {
+                tier,
+                main: staged.main.clone(),
+                risk: at.clone(),
+            });
         }
         let asked = self.asked.map_err(|why| anyhow::anyhow!("{why}"));
         if let (Some(asked), Some((risk, _))) = (st.take(6, asked), &risk) {
@@ -942,6 +1001,7 @@ impl Gate<'_> {
             snapshot,
             signoff: bar.then_some(facts.signed).flatten(),
             flow: flow.clone(),
+            full_train: rules.is_ok_and(|doc| doc.full_train(target.repo)),
             review,
             above_predecessor,
             targets,
@@ -976,254 +1036,338 @@ impl Gate<'_> {
     /// A review by a family that wrote the change causes a Git read only if a stage of
     /// the rule for this change could use it: what it names could stop a landing that
     /// needs nothing of it (#3512). Without `names` no rule is judged.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    async fn facts<'a>(
-        &self,
-        remote: &Remotes,
+    fn facts<'f, 'a: 'f>(
+        &'f self,
+        remote: &'f Remotes,
         target: Target<'a>,
-        names: Option<&[String]>,
-        originals: &[&Message],
+        names: Option<&'f [String]>,
+        originals: &'f [&'f Message],
         cutoff: VisitCutoff,
-        file: &Value,
-        policy: Result<&PolicyDoc, &str>,
-        stage: Stage<'_>,
-        read: Option<(&contract_read::Read, contract_read::Present)>,
-    ) -> Result<Checked<'a>> {
-        let broken = |at: String| anyhow::Error::new(Broken(at));
-        ensure!(
-            full_head(target.main) && remote.ws.commit_exists(target.main).await?,
-            "missing staged main"
-        );
-        let published = match stage {
-            Stage::Single => target.main,
-            Stage::Member { base, .. } => base,
-        };
-        let links = merged::links(&remote.ws, target, originals, published).await?;
-        let chain = Writers::trace(&target, originals, &links).map_err(broken)?;
-        let mut on_main = BTreeSet::from([target.main]);
-        prove_ancestors(
+        file: &'f Value,
+        policy: Result<&'f PolicyDoc, &'f str>,
+        stage: Stage<'f>,
+        read: Option<(&'f contract_read::Read, contract_read::Present)>,
+    ) -> futures::future::BoxFuture<'f, Result<Checked<'a>>> {
+        Box::pin(facts_inner(
+            self.asked.ok(),
+            self.limits,
+            self.revoked,
             remote,
-            target.main,
-            [target.head].into_iter().chain(chain.bases()),
-            &mut on_main,
-        )
-        .await?;
-        let writers = chain
-            .prove(&target, |s| on_main.contains(s))
-            .map_err(broken)?;
-        let global = crate::tier::global_paths(file, target.repo)?;
-        let listed = revocations(file)?;
-        // A writer's own signoff must never cause a Git read.
-        let revoked = |sender: &str, seq| (self.revoked)(sender, seq) || listed(sender, seq);
-        let reviews =
-            reviews(target, originals, &writers, cutoff, revoked).map_err(anyhow::Error::msg)?;
-        let mut mains = BTreeMap::new();
-        let build = |on_main: &BTreeSet<&str>, mains: &BTreeMap<&str, MainFact>| {
-            Checked::from_originals(
-                target,
-                names.unwrap_or_default(),
-                writers.clone(),
-                reviews.clone(),
-                |s| on_main.contains(s),
-                |s| {
-                    let fact = mains
-                        .get(s)
-                        .cloned()
-                        .unwrap_or_else(|| MainFact::NotCarried("unverified review".into()));
-                    match stage {
-                        Stage::Member { base, .. } if s == base => fact.published(),
-                        _ => fact,
-                    }
-                },
-            )
-        };
-        // First the others: a stage can exclude the families that signed off.
-        let others = reviews.eligible.iter();
-        let others = others.filter(|r| !r.by_writer_family(&writers));
-        prove_ancestors(
-            remote,
-            target.main,
-            others.filter_map(Review::base),
-            &mut on_main,
-        )
-        .await?;
-        let early = build(&on_main, &mains);
-        let rule = names.map(|_| judge_with(policy, &early.change, &[], &self.limits));
-        let usable = |old_main| {
-            rule.as_ref().map_or_else(BTreeSet::new, |rule| {
-                early.usable_by_writer_family(policy, rule, old_main)
-            })
-        };
-        let mut own = usable(false);
-        let credible = || {
-            let all = reviews.eligible.iter();
-            all.filter(|r| !r.by_writer_family(&writers) || own.contains(&r.seq()))
-        };
-        prove_ancestors(
-            remote,
-            target.main,
-            credible().filter_map(Review::base),
-            &mut on_main,
-        )
-        .await?;
-        // One proof per distinct reviewed main, scoped to this gate pass.
-        // The judge still decides independently for each original and stage.
-        for reviewed in credible().filter_map(|r| r.reviewed_main(|s| on_main.contains(s))) {
-            if reviewed != target.main && !mains.contains_key(reviewed) {
-                let fact =
-                    main_carries(&remote.ws, target.head, reviewed, target.main, &global).await?;
-                mains.insert(reviewed, fact);
-            }
-        }
-        let mut facts = build(&on_main, &mains).with_unread_bases(&own);
-        if let Some(open) = facts
-            .unanswered_finding(policy, rule.as_ref())
-            .filter(|open| !open.old_main)
-        {
-            // An open finding stops the landing. Whether it waits for a review of this main
-            // (#3526) can depend on the base of one that no stage can use.
-            let later = usable(true);
-            let later = reviews
-                .eligible
-                .iter()
-                .filter(|r| r.seq() > open.at && later.contains(&r.seq()));
-            own.extend(later.clone().map(Review::seq));
-            prove_ancestors(
-                remote,
-                target.main,
-                later.filter_map(Review::base),
-                &mut on_main,
-            )
-            .await?;
-            facts = build(&on_main, &mains).with_unread_bases(&own);
-        }
-        // The exact reviews can only settle the rule if the last stage
-        // was asked for after the designer's read.
-        let mark_early = |facts: &mut Checked<'_>| {
-            if let Some((read, present)) = read {
-                facts.early =
-                    contract_read::early(target, originals, present, read, &facts.receipts);
-            }
-        };
-        mark_early(&mut facts);
-        if let (Some(asked), Some(rule)) = (self.asked.ok(), rule.as_ref())
-            && links.contains_key(target.head)
-            && !judged(policy, &facts, &self.limits).holds()
-        {
-            merged::extend(
-                &remote.ws, originals, &writers, &links, &global, revoked, asked, policy, rule,
-                &mut facts,
-            )
-            .await;
-            mark_early(&mut facts);
-        }
-        Ok(facts)
+            target,
+            names,
+            originals,
+            cutoff,
+            file,
+            policy,
+            stage,
+            read,
+        ))
     }
 
     /// Work out again what this member has to prove, and take it from the shared gate.
-    async fn member_passes(
-        &self,
-        remote: &Remotes,
-        target: Target<'_>,
-        staged: &Staged,
-        file: &Value,
-        stage: Stage<'_>,
-        work: &super::TrainWork,
-    ) -> Result<(Vec<GateUnit>, Vec<DispatchPass>, Vec<Option<Base>>)> {
-        let source = Source {
-            ws: &remote.ws,
-            file,
-            repo: target.repo,
+    #[inline(never)]
+    fn member_passes<'f>(
+        &'f self,
+        remote: &'f Remotes,
+        target: Target<'f>,
+        staged: &'f Staged,
+        file: &'f Value,
+        stage: Stage<'f>,
+        work: &'f super::TrainWork,
+    ) -> futures::future::BoxFuture<'f, Result<GatePasses>> {
+        Box::pin(member_passes_inner(
+            self.unit,
+            self.checks,
+            remote,
+            target,
             staged,
-            checks: self.checks,
-        };
-        let targets = if plan::whole(plan::rows(file, target.repo)) {
-            Box::pin(source.targets(self.unit)).await?
-        } else {
-            let paths = remote.landing_changes(target, &staged.merge, stage).await?;
-            Box::pin(source.member_targets(self.unit, &paths)).await?
-        };
-        let (pinned, passes) = work.of(staged)?;
-        ensure!(targets == pinned, "train gate plan changed");
-        let bases = vec![None; passes.len()];
-        Ok((targets, passes, bases))
+            file,
+            stage,
+            work,
+        ))
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    async fn passes(
-        &self,
-        hub: &dyn Hub,
-        remote: &Remotes,
-        target: Target<'_>,
-        staged: &Staged,
-        originals: &[&Message],
+    fn passes<'f>(
+        &'f self,
+        hub: &'f dyn Hub,
+        remote: &'f Remotes,
+        target: Target<'f>,
+        staged: &'f Staged,
+        originals: &'f [&'f Message],
         cutoff: VisitCutoff,
-        file: &Value,
-    ) -> Result<(Vec<GateUnit>, Vec<DispatchPass>, Vec<Option<Base>>)> {
-        let source = Source {
-            ws: &remote.ws,
-            file,
-            repo: target.repo,
+        file: &'f Value,
+    ) -> futures::future::BoxFuture<'f, Result<GatePasses>> {
+        Box::pin(passes_inner(
+            self.unit,
+            self.checks,
+            self.work,
+            hub,
+            remote,
+            target,
             staged,
-            checks: self.checks,
-        };
-        let targets = Box::pin(source.targets(self.unit)).await?;
-        let needed: usize = targets.iter().map(|t| t.platforms.len()).sum();
-        ensure!(needed == self.work.len(), "incomplete platform plan");
-        let at = |seq| {
-            let event = originals
-                .iter()
-                .copied()
-                .find(|e| e.place.seq == seq)
-                .context("missing gate event")?;
-            ensure!(
-                current_visit(event, originals, cutoff.after(), cutoff.moved()),
-                "gate work predates current PR visit"
-            );
-            Ok::<_, anyhow::Error>(event)
-        };
-        let change = match self.unit {
-            plan::REPOSITORY => Some(Change::read(&remote.ws, staged).await?),
-            _ => None,
-        };
-        let past = Past::new(&remote.ws, staged, self.unit, &[]);
-        let (mut passes, mut bases) = (Vec::new(), Vec::new());
-        let each = targets
-            .iter()
-            .flat_map(|t| t.platforms.iter().map(move |p| (&t.unit, p)));
-        for (unit, platform) in each {
-            let work = self.work.get(&(unit.clone(), platform.clone()));
-            let work = work.context("missing gate platform")?;
-            // Worked out again at each check, as the targets are.
-            let (main, tree) = match &work.base {
-                Some(base) => {
-                    past.require(base).await?;
-                    ensure!(
-                        at(work.build)?.body["tree"] == *base.tree,
-                        "the build states another tree"
-                    );
-                    (base.main.as_str(), &base.tree)
-                }
-                None => (target.main, &staged.tree),
-            };
-            let want = Want {
-                target: Target { main, ..target },
-                unit,
-                platform,
-                tree,
-                build_recipe: work.build_recipe,
-                test_recipe: work.test_recipe,
-                packed: &work.packed,
-                change: change.as_ref(),
-            };
-            passes.push(
-                want.verdict_state(hub, at(work.build)?, at(work.verdict)?)
-                    .await?,
-            );
-            bases.push(work.base.clone());
-        }
-        Ok((targets, passes, bases))
+            originals,
+            cutoff,
+            file,
+        ))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn facts_inner<'a>(
+    asked: Option<&Asked>,
+    limits: Limits,
+    gate_revoked: &(dyn Fn(&str, u64) -> bool + Sync),
+    remote: &Remotes,
+    target: Target<'a>,
+    names: Option<&[String]>,
+    originals: &[&Message],
+    cutoff: VisitCutoff,
+    file: &Value,
+    policy: Result<&PolicyDoc, &str>,
+    stage: Stage<'_>,
+    read: Option<(&contract_read::Read, contract_read::Present)>,
+) -> Result<Checked<'a>> {
+    let broken = |at: String| anyhow::Error::new(Broken(at));
+    ensure!(
+        full_head(target.main) && remote.ws.commit_exists(target.main).await?,
+        "missing staged main"
+    );
+    let published = match stage {
+        Stage::Single => target.main,
+        Stage::Member { base, .. } => base,
+    };
+    let links = merged::links(&remote.ws, target, originals, published).await?;
+    let chain = Writers::trace(&target, originals, &links).map_err(broken)?;
+    let mut on_main = BTreeSet::from([target.main]);
+    prove_ancestors(
+        remote,
+        target.main,
+        [target.head].into_iter().chain(chain.bases()),
+        &mut on_main,
+    )
+    .await?;
+    let writers = chain
+        .prove(&target, |s| on_main.contains(s))
+        .map_err(broken)?;
+    let global = crate::tier::global_paths(file, target.repo)?;
+    let listed = revocations(file)?;
+    // A writer's own signoff must never cause a Git read.
+    let revoked = |sender: &str, seq| gate_revoked(sender, seq) || listed(sender, seq);
+    let reviews =
+        reviews(target, originals, &writers, cutoff, revoked).map_err(anyhow::Error::msg)?;
+    let mut mains = BTreeMap::new();
+    let build = |on_main: &BTreeSet<&str>, mains: &BTreeMap<&str, MainFact>| {
+        Checked::from_originals(
+            target,
+            names.unwrap_or_default(),
+            writers.clone(),
+            reviews.clone(),
+            |s| on_main.contains(s),
+            |s| {
+                let fact = mains
+                    .get(s)
+                    .cloned()
+                    .unwrap_or_else(|| MainFact::NotCarried("unverified review".into()));
+                match stage {
+                    Stage::Member { base, .. } if s == base => fact.published(),
+                    _ => fact,
+                }
+            },
+        )
+    };
+    // First the others: a stage can exclude the families that signed off.
+    let others = reviews.eligible.iter();
+    let others = others.filter(|r| !r.by_writer_family(&writers));
+    prove_ancestors(
+        remote,
+        target.main,
+        others.filter_map(Review::base),
+        &mut on_main,
+    )
+    .await?;
+    let early = build(&on_main, &mains);
+    let rule = names.map(|_| judge_with(policy, &early.change, &[], &limits));
+    let usable = |old_main| {
+        rule.as_ref().map_or_else(BTreeSet::new, |rule| {
+            early.usable_by_writer_family(policy, rule, old_main)
+        })
+    };
+    let mut own = usable(false);
+    let credible = || {
+        let all = reviews.eligible.iter();
+        all.filter(|r| !r.by_writer_family(&writers) || own.contains(&r.seq()))
+    };
+    prove_ancestors(
+        remote,
+        target.main,
+        credible().filter_map(Review::base),
+        &mut on_main,
+    )
+    .await?;
+    // One proof per distinct reviewed main, scoped to this gate pass.
+    // The judge still decides independently for each original and stage.
+    for reviewed in credible().filter_map(|r| r.reviewed_main(|s| on_main.contains(s))) {
+        if reviewed != target.main && !mains.contains_key(reviewed) {
+            let fact =
+                main_carries(&remote.ws, target.head, reviewed, target.main, &global).await?;
+            mains.insert(reviewed, fact);
+        }
+    }
+    let mut facts = build(&on_main, &mains).with_unread_bases(&own);
+    if let Some(open) = facts
+        .unanswered_finding(policy, rule.as_ref())
+        .filter(|open| !open.old_main)
+    {
+        // An open finding stops the landing. Whether it waits for a review of this main
+        // (#3526) can depend on the base of one that no stage can use.
+        let later = usable(true);
+        let later = reviews
+            .eligible
+            .iter()
+            .filter(|r| r.seq() > open.at && later.contains(&r.seq()));
+        own.extend(later.clone().map(Review::seq));
+        prove_ancestors(
+            remote,
+            target.main,
+            later.filter_map(Review::base),
+            &mut on_main,
+        )
+        .await?;
+        facts = build(&on_main, &mains).with_unread_bases(&own);
+    }
+    // The exact reviews can only settle the rule if the last stage
+    // was asked for after the designer's read.
+    let mark_early = |facts: &mut Checked<'_>| {
+        if let Some((read, present)) = read {
+            facts.early = contract_read::early(target, originals, present, read, &facts.receipts);
+        }
+    };
+    mark_early(&mut facts);
+    if let (Some(asked), Some(rule)) = (asked, rule.as_ref())
+        && links.contains_key(target.head)
+        && !judged(policy, &facts, &limits).holds()
+    {
+        merged::extend(
+            &remote.ws, originals, &writers, &links, &global, revoked, asked, policy, rule,
+            &mut facts,
+        )
+        .await;
+        mark_early(&mut facts);
+    }
+    Ok(facts)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn member_passes_inner(
+    unit: &str,
+    checks: Option<&Path>,
+    remote: &Remotes,
+    target: Target<'_>,
+    staged: &Staged,
+    file: &Value,
+    stage: Stage<'_>,
+    work: &super::TrainWork,
+) -> Result<GatePasses> {
+    let source = Source {
+        ws: &remote.ws,
+        file,
+        repo: target.repo,
+        staged,
+        checks,
+    };
+    let targets = if plan::whole(plan::rows(file, target.repo)) {
+        Box::pin(source.targets(unit)).await?
+    } else {
+        let paths = remote.landing_changes(target, &staged.merge, stage).await?;
+        Box::pin(source.member_targets(unit, &paths)).await?
+    };
+    let (pinned, passes) = work.of(staged)?;
+    ensure!(targets == pinned, "train gate plan changed");
+    let bases = vec![None; passes.len()];
+    Ok((targets, passes, bases))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn passes_inner(
+    unit: &str,
+    checks: Option<&Path>,
+    works: &Works,
+    hub: &dyn Hub,
+    remote: &Remotes,
+    target: Target<'_>,
+    staged: &Staged,
+    originals: &[&Message],
+    cutoff: VisitCutoff,
+    file: &Value,
+) -> Result<GatePasses> {
+    let source = Source {
+        ws: &remote.ws,
+        file,
+        repo: target.repo,
+        staged,
+        checks,
+    };
+    let targets = Box::pin(source.targets(unit)).await?;
+    let needed: usize = targets.iter().map(|t| t.platforms.len()).sum();
+    ensure!(needed == works.len(), "incomplete platform plan");
+    let at = |seq| {
+        let event = originals
+            .iter()
+            .copied()
+            .find(|e| e.place.seq == seq)
+            .context("missing gate event")?;
+        ensure!(
+            current_visit(event, originals, cutoff.after(), cutoff.moved()),
+            "gate work predates current PR visit"
+        );
+        Ok::<_, anyhow::Error>(event)
+    };
+    let change = match unit {
+        plan::REPOSITORY => Some(Change::read(&remote.ws, staged).await?),
+        _ => None,
+    };
+    let past = Past::new(&remote.ws, staged, unit, &[]);
+    let (mut passes, mut bases) = (Vec::new(), Vec::new());
+    let each = targets
+        .iter()
+        .flat_map(|t| t.platforms.iter().map(move |p| (&t.unit, p)))
+        .collect::<Vec<_>>();
+    for (unit, platform) in each {
+        let work = works.get(&(unit.clone(), platform.clone()));
+        let work = work.context("missing gate platform")?;
+        // Worked out again at each check, as the targets are.
+        let (main, tree) = match &work.base {
+            Some(base) => {
+                past.require(base).await?;
+                ensure!(
+                    at(work.build)?.body["tree"] == *base.tree,
+                    "the build states another tree"
+                );
+                (base.main.as_str(), &base.tree)
+            }
+            None => (target.main, &staged.tree),
+        };
+        let want = Want {
+            target: Target { main, ..target },
+            unit,
+            platform,
+            tree,
+            build_recipe: work.build_recipe,
+            test_recipe: work.test_recipe,
+            packed: &work.packed,
+            change: change.as_ref(),
+        };
+        passes.push(
+            want.verdict_state(hub, at(work.build)?, at(work.verdict)?)
+                .await?,
+        );
+        bases.push(work.base.clone());
+    }
+    Ok((targets, passes, bases))
 }
 
 /// A tier needed only to join cannot veto landing singly.
@@ -1237,7 +1381,15 @@ pub(crate) fn unmet_tier(st: &mut Standing, e: &anyhow::Error) {
     }
 }
 
-async fn ungated_target(remote: &Remotes, staged: &Staged) -> Result<GateUnit> {
+#[inline(never)]
+fn ungated_target<'f>(
+    remote: &'f Remotes,
+    staged: &'f Staged,
+) -> futures::future::BoxFuture<'f, Result<GateUnit>> {
+    Box::pin(ungated_target_inner(remote, staged))
+}
+
+async fn ungated_target_inner(remote: &Remotes, staged: &Staged) -> Result<GateUnit> {
     let ws = &remote.ws;
     let files = crate::evidence::carry::files(ws, &staged.main, &staged.merge, false).await?;
     let names = super::landed::deployable(ws, &staged.merge, &files).await?;
@@ -1265,13 +1417,27 @@ pub(crate) fn platforms(file: &Value, repo: &str, unit: &str) -> Result<Vec<Stri
     Ok(platforms)
 }
 
+type GatePasses = (Vec<GateUnit>, Vec<DispatchPass>, Vec<Option<Base>>);
+
 enum ReadPath {
     Contract,
     Listed,
 }
 
 /// Classify a designer read from the merge and the owner's current read paths.
-async fn read_needed(
+#[inline(never)]
+fn read_needed<'f>(
+    remote: &'f Remotes,
+    target: Target<'f>,
+    staged: &'f Staged,
+    file: &'f Value,
+    stage: Stage<'f>,
+    flow: bool,
+) -> futures::future::BoxFuture<'f, Result<Option<ReadPath>>> {
+    Box::pin(read_needed_inner(remote, target, staged, file, stage, flow))
+}
+
+async fn read_needed_inner(
     remote: &Remotes,
     target: Target<'_>,
     staged: &Staged,
@@ -1585,6 +1751,15 @@ mod tests {
     fn an_empty_list_cannot_prove_no_hold() {
         assert!(require_unheld(&[], &[]).is_err());
         assert!(require_unheld(&[], &[" ".into()]).is_err());
+    }
+
+    #[test]
+    fn a_wait_label_is_matched_in_whatever_case_and_an_empty_list_has_none() {
+        let on = ["bug".into(), "Later".into()];
+        let why = require_no_wait(&on, &["later".into()]).unwrap_err();
+        assert_eq!(why.to_string(), "no new gate under the label Later");
+        assert!(require_no_wait(&on, &["hold".into()]).is_ok());
+        assert!(require_no_wait(&on, &[]).is_ok());
     }
 
     #[tokio::test(start_paused = true)]

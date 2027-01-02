@@ -18,7 +18,7 @@ pub(crate) struct Train {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Batch {
-    /// Of v7 alone.
+    /// Of v7 and v9 alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<scoped::Mode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,7 +104,7 @@ impl Mark {
                 attempt.check_scope()?;
                 Ok(Self::Single(attempt))
             }
-            Some(2 | 4 | 5 | scoped::TRAIN) => Ok(Self::Train(Train::read(value)?)),
+            Some(2 | 4 | 5 | scoped::TRAIN | scoped::ONE) => Ok(Self::Train(Train::read(value)?)),
             _ => anyhow::bail!("unknown landing attempt version"),
         }
     }
@@ -124,6 +124,7 @@ impl Train {
             Some(5) => ("landing-attempt.v5", 1),
             // Its mode says whether one member is enough.
             Some(scoped::TRAIN) => ("landing-attempt.v7", 1),
+            Some(scoped::ONE) => ("landing-attempt.v9", 1),
             _ => anyhow::bail!("unknown train version"),
         };
         ensure!(schema::accepts(schema, &value), "invalid train mark");
@@ -136,7 +137,7 @@ impl Train {
         }
         // Other marks may use these names for unrelated extensions.
         let v = value["v"].as_u64();
-        let scoped = v == Some(scoped::TRAIN);
+        let scoped = matches!(v, Some(scoped::TRAIN | scoped::ONE));
         if scoped {
             scoped::check_names(&value["land"])?;
         } else {

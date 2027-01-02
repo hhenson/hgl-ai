@@ -415,7 +415,7 @@ async fn a_watch_left_unread_ends_before_a_sweep_can_take_what_it_missed() {
         let line = crate::hub::nats::connects(&reader.conn);
         let created = site.stream.cached_info().created;
         reader.watched = Some(("doc.state.seen".into(), created, line));
-        reader.caught_up.wall -= unread;
+        reader.caught_up.lock().unwrap().wall -= unread;
         let mut watch = crate::hub::nats::revisions(reader, UNIT, "doc_state");
         let first = watch.next().await.unwrap();
         assert_eq!(first.is_err(), ends, "{unread:?}");

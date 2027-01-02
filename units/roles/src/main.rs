@@ -1,5 +1,6 @@
 fn main() -> std::process::ExitCode {
     use std::os::fd::AsFd;
+    hgl_ai_roles::client::hold();
     let stdin = std::io::stdin();
     let cmd = hgl_ai_roles::Roles {
         env: std::env::vars_os().collect(),

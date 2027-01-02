@@ -454,7 +454,8 @@ All these figures are settings, and are proposals until there are real ones.
 ## Order of the work
 
 Each line is one or more changes of one unit, and `main` works after each. The sign-in and
-the question cards are under way (hgl-ai#3825, point 8) and come first.
+the question cards came first and are there (hgl-ai#3825, point 8;
+[console](../../units/console/README.md#sign-in)).
 
 1. **contracts, owner, state:** the new fields of a thread with its event for a decision, the
    lines of a day, `find`.

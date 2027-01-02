@@ -143,7 +143,7 @@ async fn single_gate(tip: &Tip, admission: Admission, tree: &Tree) -> Result<()>
     let unit = &gate.members[0].targets[0].unit;
     let file = format!("units/{unit}/tests.toml");
     let (targets, jobs) = tip
-        .unit_plan(&gate, async |files| {
+        .unit_plan(&gate, async |files: &[String]| {
             assert_eq!(files, [format!("{}:{file}", gate.tip().merge)]);
             Ok(vec![tree.get(&file).cloned()])
         })
@@ -317,7 +317,7 @@ async fn one_gate_uses_the_published_base_and_tip_while_the_next_train_grows() -
     let base = &gate.members[0].staged.main;
     let head = &gate.tip().merge;
     let (targets, jobs) = tip
-        .unit_plan(&gate, async |files| {
+        .unit_plan(&gate, async |files: &[String]| {
             assert_eq!(
                 files,
                 [
@@ -362,14 +362,14 @@ async fn one_gate_uses_the_published_base_and_tip_while_the_next_train_grows() -
     assert_eq!(status.targets, targets);
     assert_eq!(ready[0].targets, [target("bravo")]);
     assert!(
-        tip.unit_plan(&gate, async |files| Ok(vec![None; files.len()]))
+        tip.unit_plan(&gate, async |files: &[String]| Ok(vec![None; files.len()]))
             .await
             .is_err()
     );
     let mut moved = gate;
     moved.members[0].staged.main = "b".repeat(40);
     assert!(
-        tip.unit_plan(&moved, async |files| Ok(vec![
+        tip.unit_plan(&moved, async |files: &[String]| Ok(vec![
             Some(String::new());
             files.len()
         ]))
@@ -507,12 +507,12 @@ async fn even_a_root_only_member_in_a_unit_repository_requires_full_coverage() -
         sent: None,
     };
     let (_, jobs) = tip
-        .unit_plan(&gate, async |_| Ok(vec![Some(String::new())]))
+        .unit_plan(&gate, async |_: &[String]| Ok(vec![Some(String::new())]))
         .await?;
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].draft.body["full"], true);
     assert!(
-        tip.unit_plan(&gate, async |_| Ok(vec![Some("changed".into())]))
+        tip.unit_plan(&gate, async |_: &[String]| Ok(vec![Some("changed".into())]))
             .await
             .is_err()
     );

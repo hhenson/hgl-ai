@@ -692,6 +692,136 @@ async fn speed_filters_by_repo_unit_platform_and_limit_and_renders_table() {
     assert_eq!(speed("--repo=-demo").await.value, json!({}));
 }
 
+/// hgl-ai#8243: the builds of the task and of its pull request, with their test runs.
+#[tokio::test]
+async fn a_change_tells_what_its_builds_and_runs_waited_compiled_and_ran() {
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    hub.rights(&crate::rights(false));
+    let (builder, op) = (hub.connect("builder"), hub.connect("operator"));
+    let tester = hub.connect("tester");
+    let id = |n: usize| format!("20261218-16000{n}-7a6b5c");
+    let row = |n: usize, purpose: &str, about: Value| {
+        json!({
+            "v": 1, "id": id(n), "repo": "demo", "unit": "kit", "purpose": purpose,
+            "host": "host-a", "platform": "linux", "arch": "x86_64", "executor": "local",
+            "status": "pass", "started_at": "20261218T160010Z",
+            "ended_at": "20261218T160100Z", "wall_ms": 30_000, "log_dir": "", "steps": [],
+            "asked": {"request": {"env": {"about": about}}}
+        })
+    };
+    let mut ready = row(0, "ready", json!({"repo": "demo", "issue": 7}));
+    ready["issue"] = 7.into();
+    ready["slot"] = "cold".into();
+    ready["steps"] = json!([
+        {"name": "fmt", "status": "pass", "wall_ms": 1000, "start_offset_ms": 0},
+        {"name": "compile", "status": "pass", "wall_ms": 20_000, "cpu_ms": 90_000,
+            "start_offset_ms": 1000, "admission_wait_ms": 300, "cache": "miss",
+            "test_counts": [0, 0, 0]}
+    ]);
+    // It names its pull request alone.
+    let mut gate = row(1, "gate", json!({"repo": "demo", "pr": 9}));
+    gate["issue"] = 9.into();
+    gate["slot"] = "warm".into();
+    gate["reused"] = json!({"from": id(0), "host": "host-a", "how": "pass"});
+    gate["steps"] = ready["steps"].clone();
+    let mut other = row(2, "ready", json!({"repo": "demo", "issue": 8}));
+    other["issue"] = 8.into();
+    for build in [&ready, &gate, &other] {
+        let name = format!("{PREFIX}{}", build["id"].as_str().unwrap());
+        builder.doc_create(&name, build.clone()).await.unwrap();
+    }
+    for (n, build, purpose) in [(3, 0, "ready"), (4, 0, "nightly"), (5, 2, "ready")] {
+        let mut run = row(n, purpose, json!({}));
+        run["build"] = id(build).into();
+        run["steps"] = json!([{"name": "unit", "status": "pass", "wall_ms": 7000,
+            "cpu_ms": 6000, "start_offset_ms": 0}]);
+        let name = format!("doc.tester.run.{}", id(n));
+        tester.doc_create(&name, run).await.unwrap();
+    }
+    // A record of before the steps had their place.
+    let mut old = row(6, "iterate", json!({"repo": "demo", "issue": 11}));
+    old["steps"] = json!([{"name": "fmt", "status": "pass", "wall_ms": 1000}]);
+    let name = format!("{PREFIX}{}", id(6));
+    builder.doc_create(&name, old).await.unwrap();
+    let pull = json!({"repo": "demo", "number": 9, "task": {"repo": "demo", "issue": 7}});
+    let state = hub.connect("state");
+    state.doc_create("doc.state.pr.demo.9", pull).await.unwrap();
+    let change = async |of: &str| client(&op, "change", &[of.to_owned()], None).await.unwrap();
+
+    let done = change("demo#7").await;
+    let builds = &done.value["builds"];
+    assert_eq!(builds.as_array().unwrap().len(), 2);
+    let first = &builds[0];
+    assert_eq!(first["tree"], "cold");
+    assert_eq!(first["total_ms"], 60_000);
+    assert_eq!(first["waited_ms"], 39_000);
+    assert_eq!(first["compiled_ms"], 20_000);
+    assert_eq!(first["ran_ms"], 0);
+    assert_eq!(first["unknown_ms"], 1000);
+    assert_eq!(
+        first["steps"][1],
+        json!({"name": "compile", "status": "pass", "did": "compiled", "wall_ms": 20_000,
+            "cpu_ms": 90_000, "waited_ms": 300})
+    );
+    assert_eq!(first["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(first["runs"][0]["id"], id(3));
+    assert_eq!(first["runs"][0]["ran_ms"], 7000);
+    // It did no work of its own, and the tree was the other build's.
+    let second = &builds[1];
+    assert_eq!(second["reused"], id(0));
+    assert_eq!(second["steps"], json!([]));
+    assert_eq!(second["waited_ms"], second["total_ms"]);
+    assert!(second.get("tree").is_none());
+    assert_eq!(
+        done.value["sum"],
+        json!({
+            "count": 3, "total": {"count": 3, "ms": 176_000},
+            "waited": {"count": 3, "ms": 148_000}, "compiled": {"count": 3, "ms": 20_000},
+            "ran": {"count": 3, "ms": 7000}, "unknown": {"count": 3, "ms": 1000}
+        })
+    );
+    assert!(
+        done.text.starts_with(
+            "demo#7: builds 2, test runs 1; in sum waited 2m28s, compiled 20s, ran 7.0s, \
+             unknown 1.0s\n"
+        ),
+        "{}",
+        done.text
+    );
+    assert!(done.text.contains("build ready kit"), "{}", done.text);
+    assert!(done.text.contains("test ready kit"), "{}", done.text);
+
+    // The pull request is the same change.
+    assert_eq!(change("demo#9").await.value["builds"], *builds);
+    assert_eq!(change("demo#70").await.text, "no builds of demo#70\n");
+
+    // What no record tells is no zero.
+    let untold = change("demo#11").await;
+    assert_eq!(untold.value["sum"]["compiled"], json!({"count": 0}));
+    assert!(
+        untold.text.contains("compiled - (0 of 1 tell it)"),
+        "{}",
+        untold.text
+    );
+
+    // `speed` splits its builds the same way, and a reused one is none of them.
+    let speed = client(&op, "speed", &["--limit=9".to_owned()], None).await;
+    let speed = speed.unwrap();
+    let group = &speed.value["demo/kit/linux-x86_64"];
+    assert_eq!(group["count"], 3);
+    let compiled = json!({"count": 2, "median_ms": 10_000.0, "p90_ms": 20_000});
+    assert_eq!(group["compiled"], compiled);
+
+    // hgl-ai#8446: the split is of the time from the ask, and the row says that time too,
+    // beside the time of the builds alone.
+    assert_eq!(group["median_ms"], 30_000.0);
+    let total = json!({"count": 3, "median_ms": 58_000.0, "p90_ms": 60_000});
+    assert_eq!(group["total"], total);
+    for name in ["BUILD P50", "BUILD P90", "BUILD MAX", "TOTAL P50/P90"] {
+        assert!(speed.text.contains(name), "{name}: {}", speed.text);
+    }
+}
+
 /// hgl-ai#5451
 #[tokio::test]
 async fn speed_refuses_a_bad_filter_as_usage() {
@@ -1959,4 +2089,260 @@ async fn the_left_places_of_a_host_are_shown_and_asked_for_one_by_one() {
         (body, asked.id.as_deref()),
         (request.body.clone(), Some(id))
     );
+}
+
+/// hgl-ai#8303: the bulk form ends each queued build of an author, of a host or of a task.
+#[tokio::test(start_paused = true)]
+async fn the_waiting_builds_of_authors_are_ended_one_by_one() {
+    const IDS: [&str; 5] = [
+        "20261218-163500-00000a",
+        "20261218-163500-00000b",
+        "20261218-163500-00000c",
+        "20261218-163500-00000d",
+        "20261218-163500-00000e",
+    ];
+    let (hub, clock) = hub();
+    hub.only("req.builder.override", &["operator"]);
+    let builder = Arc::new(hub.connect("builder.host-a"));
+    let op = hub.connect("operator");
+    let run = async |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+        client(&op, "override", &args, None).await
+    };
+    let row = |id: &str, issue: u64, host: &str, status: &str, role: &str| {
+        json!({"id":id,"repo":"demo","issue":issue,"host":host,"status":status,
+            "purpose":"iterate","asked":{"request":{"body":{"id":id,"issue":issue},
+            "env":{"id":"ask","sender":"bridge.host-a","role":role,
+                "about":{"repo":"demo","issue":issue}}}}})
+    };
+    for row in [
+        row(IDS[0], 12, "host-a", "queued", "implementor"),
+        row(IDS[1], 13, "host-a", "queued", "implementor"),
+        row(IDS[2], 14, "host-a", "running", "implementor"),
+        row(IDS[3], 15, "host-a", "queued", "debugger"),
+        row(IDS[4], 16, "host-b", "queued", "implementor"),
+    ] {
+        let name = format!("{PREFIX}{}", row["id"].as_str().unwrap());
+        builder.doc_create(&name, row).await.unwrap();
+    }
+    for bad in [
+        &["end", "--authors", "host-a"][..],
+        &["end", "--authors"],
+        &["end", "--authors", "demo#x", "--reason", "full"],
+        &[
+            "end",
+            "--authors",
+            "host-a",
+            "--reason",
+            "full",
+            "--id",
+            "o-1",
+        ],
+        &[
+            "end",
+            "--authors",
+            "host-a",
+            "--reason",
+            "full",
+            "--any-host",
+        ],
+    ] {
+        assert!(run(bad).await.is_err(), "{bad:?}");
+    }
+    let none = run(&["end", "--authors", "demo#99", "--reason", "full"]);
+    assert!(none.await.unwrap().text.contains("no queued build"));
+
+    let mut requests = builder.requests("builder").await.unwrap();
+    for (of, ids) in [("host-a", &IDS[..2]), ("demo#13", &IDS[1..2])] {
+        let serve = async {
+            for id in ids {
+                let ask = requests.next().await.unwrap().unwrap();
+                let m = ask.message.as_ref().unwrap();
+                assert_eq!(m.env.host.as_deref(), Some("host-a"));
+                assert_eq!(m.body["way"], "end");
+                assert_eq!(m.body["item"]["id"], **id);
+                assert_eq!(m.body["reason"], "full");
+                let reply = Reply::done().body(&m.env.id);
+                builder.answer(m, reply).await.unwrap();
+                ask.ack().await.unwrap();
+            }
+        };
+        let args = ["end", "--authors", of, "--reason", "full"];
+        let (done, ()) = tokio::join!(run(&args), serve);
+        let done = done.unwrap();
+        let ended = done.value.as_array().unwrap();
+        assert_eq!(ended.len(), ids.len());
+        assert!(ended.iter().all(|r| r["state"] == "ended"), "{ended:?}");
+    }
+
+    // No host has this one yet. host-a only accepted it, and any builder can end it.
+    const UNPLACED: &str = "20261218-163500-00000f";
+    let mut unplaced = row(UNPLACED, 17, "host-a", "queued", "implementor");
+    unplaced["placing"] = json!({});
+    let name = format!("{PREFIX}{UNPLACED}");
+    builder.doc_create(&name, unplaced).await.unwrap();
+    for id in &IDS[..2] {
+        let name = format!("{PREFIX}{id}");
+        let at = builder.doc_get(&name).await.unwrap().unwrap().revision;
+        builder.doc_delete(&name, at).await.unwrap();
+    }
+    let none = run(&["end", "--authors", "host-a", "--reason", "full"]);
+    assert!(none.await.unwrap().text.contains("no queued build"));
+    let serve = async {
+        let ask = requests.next().await.unwrap().unwrap();
+        let m = ask.message.as_ref().unwrap();
+        assert_eq!(m.env.host, None);
+        assert_eq!(m.body["item"]["id"], UNPLACED);
+        let reply = Reply::done().body(&m.env.id);
+        builder.answer(m, reply).await.unwrap();
+        ask.ack().await.unwrap();
+    };
+    let args = ["end", "--authors", "demo#17", "--reason", "full"];
+    let (done, ()) = tokio::join!(run(&args), serve);
+    assert_eq!(done.unwrap().value[0]["state"], "ended");
+
+    // A builder that does not answer is asked once, and that of another host all the same. A
+    // text that reads as an option is a text.
+    const MORE: [&str; 3] = [
+        "20261218-163500-000010",
+        "20261218-163500-000011",
+        "20261218-163500-000012",
+    ];
+    for (id, host) in MORE.iter().zip(["host-a", "host-a", "host-b"]) {
+        let row = row(id, 20, host, "queued", "implementor");
+        let name = format!("{PREFIX}{id}");
+        builder.doc_create(&name, row).await.unwrap();
+    }
+    let other = Arc::new(hub.connect("builder.host-b"));
+    let mut requests = other.requests("builder").await.unwrap();
+    let before = hub.stored().len();
+    let serve = async {
+        hub.until(|h| h.stored().len() > before).await;
+        clock.advance(chrono::Duration::minutes(6));
+        let ask = requests.next().await.unwrap().unwrap();
+        let m = ask.message.as_ref().unwrap();
+        assert_eq!(m.body["item"]["id"], MORE[2]);
+        assert_eq!(m.body["reason"], "--id");
+        other
+            .answer(m, Reply::done().body(&m.env.id))
+            .await
+            .unwrap();
+        ask.ack().await.unwrap();
+    };
+    let args = ["end", "--authors", "demo#20", "--reason", "--id"];
+    let (done, ()) = tokio::join!(run(&args), serve);
+    let error = done.unwrap_err();
+    assert!(error.to_string().starts_with("2 of 3 builds"), "{error}");
+    let told = error
+        .downcast_ref::<hgl_ai_kit::command::WithValue>()
+        .unwrap();
+    let states: Vec<_> = told.value.as_array().unwrap().iter().collect();
+    let states: Vec<_> = states.iter().map(|r| &r["state"]).collect();
+    assert_eq!(states, ["not known", "not asked", "ended"]);
+
+    // Any builder acts for a retired one, so no answer for one says nothing of the next.
+    const GONE: [&str; 2] = ["20261218-163500-000020", "20261218-163500-000021"];
+    for (id, host) in GONE.iter().zip(["host-c", "host-d"]) {
+        let name = format!("{PREFIX}{id}");
+        let row = row(id, 21, host, "queued", "implementor");
+        builder.doc_create(&name, row).await.unwrap();
+        let control = format!("doc.builder.control.{host}");
+        let retired = json!({"state":"retired"});
+        builder.doc_create(&control, retired).await.unwrap();
+    }
+    let serve = async {
+        for id in GONE {
+            let ask = requests.next().await.unwrap().unwrap();
+            let m = ask.message.as_ref().unwrap();
+            assert_eq!(m.env.host, None);
+            assert_eq!(m.body["item"]["id"], id);
+            if id == GONE[1] {
+                let reply = Reply::done().body(&m.env.id);
+                other.answer(m, reply).await.unwrap();
+            }
+            ask.ack().await.unwrap();
+            if id == GONE[0] {
+                clock.advance(chrono::Duration::minutes(6));
+            }
+        }
+    };
+    let args = ["end", "--authors", "demo#21", "--reason", "full"];
+    let (done, ()) = tokio::join!(run(&args), serve);
+    let error = done.unwrap_err();
+    let told = error
+        .downcast_ref::<hgl_ai_kit::command::WithValue>()
+        .unwrap();
+    assert_eq!(told.value[0]["state"], "not known");
+    assert_eq!(told.value[1]["state"], "ended");
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_main_cli_asks_each_pair_once_and_keeps_the_batch() {
+    let (hub, _) = hub();
+    let op = hub.connect("operator");
+    let builder = hub.connect("builder.host-a");
+    let mut requests = builder.requests("builder").await.unwrap();
+    let cfg: Settings = serde_json::from_value(json!({
+        "host":"host-a","root":"unused","tree":"unused","checks":"unused","toolchain":"fixture",
+        "main_platforms":{"demo":{"platforms":["linux","macos","linux-x86_64"]}}
+    }))
+    .unwrap();
+    let head = "a".repeat(40);
+    let args = [
+        "--purpose",
+        "main",
+        "--head",
+        &head,
+        "--repo",
+        "demo",
+        "--unit",
+        "repository",
+    ]
+    .map(String::from);
+    for full in [false, true] {
+        let send = async {
+            if full {
+                let targets = ["cli", "repository"]
+                    .map(|name| (name.into(), "linux".into(), "x86_64".into()))
+                    .into();
+                send_main(&op, "demo", &head, targets, true).await
+            } else {
+                fixed_main(&op, cfg.clone(), &args).await
+            }
+        };
+        let answer = async {
+            let mut rows = Vec::new();
+            for i in 0..2 {
+                let d = requests.next().await.unwrap().unwrap();
+                let m = d.message.clone().unwrap();
+                assert_eq!(m.env.v, 4);
+                crate::request::check(&m).unwrap();
+                let reply = if full && i == 1 {
+                    json!({"id":m.env.id,"state":"refused","reason":"pair unavailable"})
+                } else {
+                    json!({"id":m.env.id,"state":"accepted","value":{"id":m.body["id"]}})
+                };
+                builder.answer(&m, reply).await.unwrap();
+                d.ack().await.unwrap();
+                rows.push(m.body);
+            }
+            rows
+        };
+        let (result, rows) = tokio::join!(send, answer);
+        assert_eq!(rows[0]["batch"], rows[1]["batch"]);
+        assert_ne!(rows[0]["id"], rows[1]["id"]);
+        if full {
+            assert!(result.unwrap_err().to_string().contains("pair unavailable"));
+            assert_eq!(rows[0]["matrix"], rows[1]["matrix"]);
+            assert_eq!(rows[0]["matrix"].as_array().unwrap().len(), 2);
+            assert_eq!(rows[0]["matrix"][1]["id"], rows[1]["id"]);
+            assert_eq!(rows[0]["unit"], "cli");
+            assert_eq!(rows[1]["unit"], "repository");
+        } else {
+            assert!(rows.iter().all(|r| r.get("matrix").is_none()));
+            assert_eq!(rows[0]["unit"], "repository");
+            assert_eq!(rows[1]["arch"], "aarch64");
+            assert_eq!(result.unwrap().value["builds"], json!(rows));
+        }
+    }
 }

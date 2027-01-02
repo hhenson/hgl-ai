@@ -26,7 +26,7 @@ async fn parked(p: &Player, ctx: &Ctx) {
     for event in [waiting(43), waiting(43), waiting(44)] {
         give(ctx, &re(p, event)).await;
         assert_eq!(published(ctx).await, MAIN);
-        let land = &standing(ctx).await["routing"]["land"];
+        let land = &row::saved(ctx).await["routing"]["land"];
         assert_eq!(land["state"], "Queued");
         assert_eq!(land["entry"], asked(p)[0].env.id);
         assert_eq!(land["denied_at"], 0);
@@ -49,7 +49,7 @@ async fn a_prefix_wait_leaves_the_ask_until_a_real_review_is_missing() {
     give(&ctx, &missing).await;
     give(&ctx, &missing).await;
     assert_eq!(published(&ctx).await, LATER);
-    assert_eq!(standing(&ctx).await["routing"]["land"]["denied_at"], 45);
+    assert_eq!(row::saved(&ctx).await["routing"]["land"]["denied_at"], 45);
     assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
     let clean = seen_at(receipt(&asks(&p)[1], 46, NEON, "clean"), LATER);
     give(&ctx, &clean).await;
@@ -333,7 +333,7 @@ async fn an_unreadable_policy_cannot_fall_back_to_the_previous_review() {
             .contains("review policy not readable")
     );
     assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
-    assert_eq!(standing(&ctx).await["routing"]["land"]["state"], "Queued");
+    assert_eq!(row::saved(&ctx).await["routing"]["land"]["state"], "Queued");
     keeps_contracts(&mut p, &unit);
 }
 
@@ -598,7 +598,7 @@ async fn three(p: &Player, ctx: &Ctx) -> [Message; 3] {
 async fn each_suffix_agrees_with_the_first_even_after_a_cut_before_closure() {
     let (mut p, unit, ctx, _a) = ordinary().await;
     let [a, b, c] = three(&p, &ctx).await;
-    p.hub.cut("doc.coordinator.pool", 0);
+    p.hub.cut(POOL, 0);
     assert!(matches!(lands().handle(&ctx, &a).await, Handled::Stuck(_)));
     assert_eq!(published(&ctx).await, LATER);
     assert!(saved(&ctx).await["train"].is_object());
@@ -709,7 +709,7 @@ async fn a_member_waits_through_a_cut_before_its_pool_write() {
     give(&ctx, &a).await;
     p.hub.cut("doc.coordinator.main.demo", 0);
     assert!(matches!(lands().handle(&ctx, &b).await, Handled::Stuck(_)));
-    p.hub.cut("doc.coordinator.pool", 0);
+    p.hub.cut(POOL, 0);
     assert!(matches!(lands().handle(&ctx, &c).await, Handled::Stuck(_)));
     assert_eq!(saved(&ctx).await["known"]["at"], 47);
     for event in [&b, &changed(48), &c, &c] {
@@ -902,7 +902,10 @@ async fn proved_console(dropped_step: bool, settled: bool) {
     if dropped_step {
         queue(&p, None).await;
         give(&ctx, &re(&p, dropped(42))).await;
-        assert_eq!(standing(&ctx).await["routing"]["land"]["state"], "Dropped");
+        assert_eq!(
+            row::saved(&ctx).await["routing"]["land"]["state"],
+            "Dropped"
+        );
     }
     entries::lists(&p, "console").await;
     if settled {
@@ -926,12 +929,12 @@ async fn before_step() -> (Player, UnitToml, Ctx, Answering) {
     let open = pr(6, "opened-with-files", HEAD, Some(12));
     let (p, unit, ctx, answering, clean) = before_land(open).await;
     // Save the receipt, then stop before committing a land step.
-    p.hub.cut("doc.coordinator.pool", 1);
+    p.hub.cut(POOL, 1);
     assert!(matches!(
         lands().handle(&ctx, &clean).await,
         Handled::Stuck(_)
     ));
-    assert!(standing(&ctx).await["routing"]["land"].is_null());
+    assert!(row::saved(&ctx).await["routing"]["land"].is_null());
     (p, unit, ctx, answering)
 }
 
@@ -1015,7 +1018,7 @@ async fn step_before_prefix(renew: bool) {
             give(&ctx, &changed(43)).await;
             answering
         };
-        let land = &standing(&ctx).await["routing"]["land"];
+        let land = &row::saved(&ctx).await["routing"]["land"];
         assert_eq!(land["trigger"], 43);
         assert_eq!(land["state"], "Queued");
         assert_eq!(land["entry"], json!(entry));
@@ -1141,6 +1144,66 @@ async fn a_landed_member_gets_one_fresh_judgement_before_any_turn() {
         assert_eq!(asked(&p).len(), 2);
         keeps_contracts(&mut p, &unit);
     }
+}
+
+/// The change waits for the second member of a train. Gives the landings of the two.
+async fn waits_for_second(p: &Player, ctx: &Ctx) -> [Message; 2] {
+    let head = "d".repeat(40);
+    let mut member = member_ask();
+    let about = member.env.about.as_mut().unwrap();
+    (about.issue, about.pr, about.head) = (Some(14), Some(42), Some(head.clone()));
+    queue(p, Some(&member)).await;
+    let mut refused = conflict(43, &asked(p)[0]);
+    refused.body["blocking_member"] = json!({"pr":42,"head":head,"request":"member"});
+    give(ctx, &refused).await;
+    let mut a = prefix(p, ctx, 45).await;
+    a.body["train_remaining"]["members"][0] =
+        json!({"pr":42,"issue":14,"head":head,"merge_commit":LATER});
+    let mut b = second(46);
+    b.env.about = member.env.about;
+    [a, b]
+}
+
+/// The change waits for the second member. The first one's landing finds it still waiting.
+#[tokio::test]
+async fn a_later_member_releases_what_waits_for_it_alone() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    let [a, b] = waits_for_second(&p, &ctx).await;
+    give(&ctx, &a).await;
+    assert_eq!(published(&ctx).await, LATER);
+    assert_eq!(asked(&p).len(), 1);
+    for _ in 0..2 {
+        give(&ctx, &b).await;
+        assert_eq!(asked(&p).len(), 2);
+    }
+    assert!(all(&p, "note.sendback").is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+/// The first member moves main, so the change that waits for the second needs its review
+/// again, and the reviewer's bridge is silent. The second member leaves that bind its wait.
+#[tokio::test]
+async fn a_later_member_leaves_a_bind_with_no_answer_its_wait() {
+    let (p, _, ctx, answering) = queued(|_| ()).await;
+    let [a, b] = waits_for_second(&p, &ctx).await;
+    // The reviewer's model is gone from the mix, so another is bound.
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let offers = r["mix"][0]["models"].as_array_mut().unwrap();
+        offers.retain(|offer| offer["model"] != NEON);
+    })
+    .await;
+    drop(answering);
+    let (binds, reviews) = (bind_requests(&p).len(), asks(&p).len());
+    for m in [&a, &b, &b] {
+        let done = with_silence(lands(), &p, &ctx, m, "host-b").await;
+        assert_eq!(done, Handled::Done);
+        assert_eq!(bind_requests(&p).len(), binds + 1, "{}", m.place.seq);
+    }
+    assert_eq!(asks(&p).len(), reviews);
+
+    // Its own next try is still to come.
+    p.clock.advance(RETRY);
+    assert_eq!(binds_due(&p, &ctx, 1).await.len(), 1);
 }
 
 #[tokio::test]

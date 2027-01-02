@@ -3,6 +3,7 @@
 use crate::{
     Cause, Complexity, Counts, NotInMix, Policy, Refusal, Snapshot, Task, Tuning, UsageRecord,
     allowance::{Login, Offered},
+    cap::of_task,
     cause,
     review_facts::{Change, Fact},
     review_judge::possible,
@@ -63,6 +64,9 @@ pub struct Binding {
 #[derive(Default, Debug, Deserialize)]
 #[serde(default)]
 pub struct Rules {
+    /// The document that they are of. None: nothing may be kept by them.
+    #[serde(skip)]
+    pub(crate) doc: Option<std::sync::Arc<hgl_ai_kit::Doc>>,
     pub(crate) flow: Value,
     pub(crate) waivers: Value,
     pub models: BTreeMap<String, Model>,
@@ -145,6 +149,12 @@ fn refill_section<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Section, D::
 }
 
 impl Rules {
+    /// The revision that they were read at, and when it was written. What is kept by
+    /// them is good for it alone.
+    pub(crate) fn at(&self) -> Option<(hgl_ai_kit::Revision, hgl_ai_kit::Time)> {
+        self.doc.as_ref().map(|doc| (doc.revision, doc.created))
+    }
+
     /// What the rules ask for, or why it cannot be done. None: it is off.
     pub(crate) fn refilling(&self) -> Result<Option<&Refill>, String> {
         let set = match &self.refill {
@@ -496,7 +506,19 @@ impl Rules {
         out: &BTreeSet<Login>,
         now: Time,
     ) -> BTreeSet<Offered> {
-        let offers = self.mix.iter().flat_map(|row| &row.models);
+        self.spent_for(|_| true, usage, out, now)
+    }
+
+    /// The same for these roles.
+    pub(crate) fn spent_for(
+        &self,
+        role: impl Fn(&str) -> bool,
+        usage: &[UsageRecord],
+        out: &BTreeSet<Login>,
+        now: Time,
+    ) -> BTreeSet<Offered> {
+        let rows = self.mix.iter().filter(|row| role(&row.role));
+        let offers = rows.flat_map(|row| &row.models);
         offers
             .flat_map(|offer| {
                 offer.accounts.iter().map(move |account| Offered {
@@ -759,11 +781,8 @@ impl Pool<'_> {
                     let standing = self.standing(&holds, login, account, model, counts, own);
                     let against = standing.refusals();
                     let used = standing.used;
-                    let familiar = self
-                        .snapshot
-                        .workers
-                        .iter()
-                        .any(|(other, h)| other.task == w.task && h.hosts.contains(host));
+                    let familiar = of_task(&self.snapshot.workers, &w.task)
+                        .any(|(_, h)| h.hosts.contains(host));
                     let host_rank = (
                         !familiar,
                         !last.is_some_and(|b| b.host == *host),
@@ -1142,6 +1161,24 @@ impl Pool<'_> {
         })
     }
 
+    /// Whether a rule about places, holds or the pause can turn this refusal of a new
+    /// implementor into a start or a wait. With the task admitted nothing else may stand
+    /// in its way, such as a mix with no model. A spent account does not: once the pause
+    /// ends, the task has to be listed for the allowance. A refusal with no cause ends
+    /// with an event of the task itself.
+    pub(crate) fn rule_frees(&self, w: &Worker, class: Complexity, refused: &Refusal) -> bool {
+        if refused.cause.is_none() {
+            return false;
+        }
+        let mut active = self.snapshot.in_hand();
+        active.insert(w.task.clone());
+        let active = self.snapshot.keeping(active, &w.task);
+        match self.choose(w, class, Request::Bind, None, &active, |options, _| options) {
+            Ok(_) => true,
+            Err(why) => why.wait().is_some() || why.cause == Some(Cause::Hold),
+        }
+    }
+
     /// Of the accounts that the pick offers, the one that lets most tasks land.
     fn choose(
         &self,
@@ -1315,11 +1352,10 @@ impl Pool<'_> {
         let new_family = author.is_some_and(|family| writers.insert(family.into()));
         // Independence includes pending handovers and reviewers that
         // are still bound even though the new mix dropped their role.
-        let current = s
-            .workers
-            .keys()
-            .chain(s.pending.keys())
-            .filter(|w| w.task == *task && review(&w.role) && s.bindings(w).next().is_some())
+        let bound = of_task(&s.workers, task).map(|(w, _)| w);
+        let current = bound
+            .chain(of_task(&s.pending, task).map(|(w, _)| w))
+            .filter(|w| review(&w.role) && s.bindings(w).next().is_some())
             .map(|w| &w.role);
         let roles: BTreeSet<_> = self
             .rules
@@ -1730,11 +1766,10 @@ impl Pool<'_> {
     fn kept(&self, task: &Task, worker: &Worker, charge: Option<&Binding>) -> Counts {
         let s = self.snapshot;
         let mut counts = self.seats();
-        let own: BTreeSet<_> = s
-            .workers
-            .keys()
-            .chain(s.pending.keys())
-            .filter(|w| w.task == *task && *w != worker && !w.helper())
+        let bound = of_task(&s.workers, task).map(|(w, _)| w);
+        let own: BTreeSet<_> = bound
+            .chain(of_task(&s.pending, task).map(|(w, _)| w))
+            .filter(|w| *w != worker && !w.helper())
             .collect();
         for binding in own.into_iter().filter_map(|w| s.bindings(w).last()) {
             counts.bind(binding);

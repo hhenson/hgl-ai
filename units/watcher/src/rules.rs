@@ -1,5 +1,5 @@
 //! Reading `doc.rules.v2` for the watcher: every limit comes from here, and none is kept
-//! in code (design/v3/3-contracts.md, watcher card).
+//! in code but the defaults of `hub_store` (design/v3/3-contracts.md, watcher card).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,7 +7,7 @@ use chrono::TimeDelta;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{readers::Placements, schema};
+use crate::{hub_store, readers::Placements, schema};
 
 /// The single rules document key (`doc.rules.rules`).
 pub const RULES_KEY: &str = "doc.rules.rules";
@@ -41,8 +41,6 @@ pub struct Rules {
     pub tasks_in_hand: Option<u64>,
     #[serde(default)]
     pub accounts: BTreeMap<String, AccountRule>,
-    #[serde(default)]
-    pub models: BTreeMap<String, ModelRule>,
     #[serde(default)]
     pub mix: Vec<MixRow>,
     #[serde(default)]
@@ -130,6 +128,8 @@ impl Rules {
             "unbound_work",
             "bound_after_task",
             "round_end_owed",
+            "hub_store_full_within",
+            "hub_store_growth_over",
         ] {
             if value["stall_limits"][name]
                 .as_str()
@@ -156,7 +156,6 @@ impl Rules {
             turns_at_limit_period: dur(&s.turns_at_limit_period),
             ready_stalled: dur(&s.ready_stalled),
             operator_silent: dur(&s.operator_silent),
-            nightly: dur(&s.nightly),
             controller_inbox_overdue: dur(&s.controller_inbox_overdue),
             controller_inbox_alert_every: dur(&s.controller_inbox_alert_every),
             idle_intake_controller: dur(&s.idle_intake_controller),
@@ -175,6 +174,12 @@ impl Rules {
             unbound_work: dur(&s.unbound_work),
             bound_after_task: dur(&s.bound_after_task),
             round_end_owed: dur(&s.round_end_owed),
+            hub_store: hub_store::Limits::of(
+                s.hub_store_percent,
+                s.hub_store_critical_percent,
+                dur(&s.hub_store_full_within),
+                dur(&s.hub_store_growth_over),
+            ),
             priority_idle: self
                 .fleet
                 .priority_idle_minutes
@@ -222,7 +227,6 @@ pub struct StallLimitsRaw {
     pub turns_at_limit_period: Option<String>,
     pub ready_stalled: Option<String>,
     pub operator_silent: Option<String>,
-    pub nightly: Option<String>,
     pub controller_inbox_overdue: Option<String>,
     pub controller_inbox_alert_every: Option<String>,
     pub idle_intake_controller: Option<String>,
@@ -241,9 +245,14 @@ pub struct StallLimitsRaw {
     pub unbound_work: Option<String>,
     pub bound_after_task: Option<String>,
     pub round_end_owed: Option<String>,
+    pub hub_store_percent: Option<u64>,
+    pub hub_store_critical_percent: Option<u64>,
+    pub hub_store_full_within: Option<String>,
+    pub hub_store_growth_over: Option<String>,
 }
 
-/// Resolved stall limits from `doc.rules.v2`. Absent rows mean no limit is set.
+/// Resolved stall limits from `doc.rules.v2`. Absent rows mean no limit is set, but for
+/// those of `hub_store`, which have defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Limits {
     pub stale_bridge: Option<TimeDelta>,
@@ -255,7 +264,6 @@ pub struct Limits {
     pub turns_at_limit_period: Option<TimeDelta>,
     pub ready_stalled: Option<TimeDelta>,
     pub operator_silent: Option<TimeDelta>,
-    pub nightly: Option<TimeDelta>,
     pub controller_inbox_overdue: Option<TimeDelta>,
     pub controller_inbox_alert_every: Option<TimeDelta>,
     pub idle_intake_controller: Option<TimeDelta>,
@@ -274,6 +282,7 @@ pub struct Limits {
     pub unbound_work: Option<TimeDelta>,
     pub bound_after_task: Option<TimeDelta>,
     pub round_end_owed: Option<TimeDelta>,
+    pub hub_store: hub_store::Limits,
     pub priority_idle: Option<TimeDelta>,
     pub idle_intake: Option<TimeDelta>,
 }
@@ -417,46 +426,26 @@ impl Holds {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScheduleDef {
-    pub name: String,
     pub spec: ScheduleSpec,
-    pub by: String,
     pub at: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScheduleSpec {
     pub schedule: ScheduleKind,
-    pub not_after: u64,
-    pub grace: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleKind {
-    Every {
-        period: i64,
-        offset: i64,
-    },
-    At {
-        at: i64,
-    },
-    Cron {
-        expr: String,
-        tz: String,
-    },
-    Window {
-        tz: String,
-        spans: Vec<Value>,
-        #[serde(default)]
-        except: Vec<String>,
-    },
+    Every { period: i64, offset: i64 },
+    At { at: i64 },
+    Cron {},
+    Window {},
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AccountRule {
-    pub host: String,
-    pub user: String,
-    pub runtime: String,
     #[serde(default)]
     pub workers: Option<u64>,
     #[serde(default)]
@@ -469,14 +458,8 @@ pub struct ModelLimit {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct ModelRule {
-    pub family: String,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
 pub struct MixRow {
     pub role: String,
-    pub class: String,
     #[serde(default)]
     pub models: Vec<MixOffer>,
 }

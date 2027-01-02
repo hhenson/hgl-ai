@@ -824,3 +824,25 @@ async fn a_rehearsal_that_is_cut_off_anywhere_goes_on() {
         }
     }
 }
+
+#[tokio::test]
+async fn overriding_a_failed_rehearsal_names_the_workflow_and_keeps_the_cut() {
+    use hgl_ai_release::prepare::Waiver;
+    let mut case = Case::failed().await;
+    let changed = case
+        .unit
+        .waive("allow", "hgraph", Waiver::Publish(&case.cut))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(changed.set_aside, ["rehearsal"]);
+    case.restart();
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked", "{run}");
+    assert_eq!(run["question"]["commit"], case.cut);
+    assert_eq!(
+        run["missing"],
+        json!([format!("Rehearsal set aside: {FLOW}")])
+    );
+    assert_eq!(case.made().0, 1);
+}

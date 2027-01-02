@@ -203,13 +203,16 @@ A new pull request is created with these lines. On an existing one the adaptor e
 the description. Forgejo has no conditional edit, so a change that somebody makes
 between the read just before that write and the write itself is lost.
 
-**The author's words** stand in the description too, above the adaptor's marker, between `<!-- forge-ready -->` and `<!-- /forge-ready -->`.
+**The author's words** stand in the description too, above the adaptor's marker, between `<!-- forge-ready NUMBER DIGEST -->` and `<!-- /forge-ready -->`. The number grows with each change, and the digest is of the number, the words and this task's marker.
 They are the Ready's headline and the body that its author sent.
 What roles adds is left out: the first line, the paragraph on the model and the test result with all below it. So are the closing lines.
 Formatter diagnostics and merge remarks of roles that stand in the author's text or right below it are shown with it: the event does not tell them from a section of the author's.
 A later Ready replaces that part alone, also at the same head. The adaptor then reports no push.
 All else in the description stays. A Ready without such words changes nothing there, and neither does a pin updater's.
-If somebody took out one of the two lines, what stood there is theirs, and the words are put above the marker again. Without the marker the description is left alone.
+The adaptor keeps the last number and a digest of all that stood around its part. A part is replaced only while it has that number, its words have the digest in its first line, it stands outside fenced code, and the rest of the description is as it was when the part was written. So an example that a person wrote is never replaced.
+The adaptor's own closing lines and the kind of line end do not count for the rest. Any other edit of the description, also one far from the part, makes the next Ready with new words add them once and leave the old part: nothing tells it from a copy. An example that was there before changes nothing.
+If somebody changed the words or took out one of the two lines or both, what stands there is theirs. A part from before there was a digest is not known, nor one that an edit without an answer was to replace. The new words are then added above the marker, and the log says so.
+Without the marker the description is left alone. A marker in fenced code, also in a code block that was left open above it, counts as none: the words are left out, and the log says so. A Ready that changes the closing lines is then refused.
 Credentials and home paths are masked.
 A space of no width parts each word from the reference after it, whatever closing words the forge is set to, and the `@` from a login. So the words close no issue and notify nobody, and the references stay links.
 They are put in only as far as the whole description, what others wrote included, then has at most 60000 characters. They are cut at a paragraph for that, and a line says so.
@@ -624,7 +627,9 @@ the task waits for a new Ready.
   is not sent again, also after a restart or by an `unskip`. If the time of the send was not
   saved, it counts from the next try. An answer that proves that nothing was written holds
   back no try. A comment that the forge took or showed once is never sent again, also if
-  somebody then removes it or its marker.
+  somebody then removes it or its marker. Where the hub does not save that, the adaptor
+  keeps it in mind and the next try saves it first. Only a stop before that loses it: then
+  a comment whose marker is gone can be sent a second time, after the usual wait (#8339).
 - The forge's record of a close names the writer alone. So each operation that closes an
   issue, a landing or a `close_issue`, first claims it in `doc.forge.closes.*`, with its
   place in the issue's timeline. After a stop that shows whose close it was: a landing
@@ -1094,7 +1099,7 @@ recorded setter, reason and deadline.
 Version 6 adds a repository and task to a rules single. Version 7 adds
 them to repository and unit trains. Version 9 is for a repository train of
 exactly one PR, which version 7 refuses. Each PR has its own task. Versions
-5, 6, 7 and 9 can pass a [later event of other work](#later-events). Other versions keep the strict
+5 to 9 can pass a [later event of other work](#later-events). Other versions keep the strict
 subject check even with extra fields. The protected landing settings
 must be available locally. The destination, gate mode, settings digest,
 review dependencies and each member's source and merge must still agree.
@@ -1219,6 +1224,22 @@ and `[receiver.hub]` for the proof. With a nonempty list, set
 `[receiver].judge_repository` to the exact repository name for which
 Builder runs its judge, even if that repository is outside the list.
 Only its builds require the four generated checks and reserve `checks-` names.
+
+A v8 compile train uses the same unit mode list. Mirror the lander's
+protected defaults in `[receiver].train_repositories` and
+`[receiver.group_proof]`. An absent entry defaults to no train and
+`full` respectively. The bound live rules override each default.
+The receiver selects the steps of each compilation again with the kit's
+`compile_command`, from the recipe on published main, and checks a pinned
+script at the train's tip. Recipes, rules and evidence have the repository's
+name as the protected settings spell it. The mark may use another case. The
+receiver indexes the compilations in `forge-history-v2.sqlite` too, so a large
+stream can take several attempts once. A mark cites the first publication of a
+compilation. The same event published again changes nothing, another one under
+its event or job ID refuses. Without continuous, deletion-free EVT coverage from
+sequence 1, the receiver cannot prove first publication and refuses the mark. A job planned with another command list is refused
+with `compile command list differs`. So install the receiver, the builder and
+the lander with the same list before v8 is written.
 
 In Git's `prepared` phase `main` and the mark are locked. The hook then takes
 the write lock of Forgejo's SQLite database through `sqlite3`, resolves each PR's

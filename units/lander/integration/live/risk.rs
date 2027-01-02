@@ -2,10 +2,11 @@
 //! last read before the push.
 use super::*;
 use adaptor::{closes, moves_task, subject};
-use hgl_ai_kit::{Reply, State as Said};
+use hgl_ai_kit::{Clock, Reply, State as Said};
 use hgl_ai_lander::settings::seconds;
 use service::{
-    Fleet, LANDED, REFUSED, RETRY, STATUS, Work as Played, landed, row, saved, stated, until,
+    Fleet, LANDED, REFUSED, RETRY, STATUS, Work as Played, answer_after_the_news, landed, row,
+    saved, stated, tries, until,
 };
 
 async fn queued(hub: &MemoryHub, r: &Rig) -> Result<(Journal, Peers)> {
@@ -438,11 +439,16 @@ async fn news_delivered_while_the_mark_is_written_stops_the_push() -> Result<()>
     let written = || {
         let all = ["cat-file", "--batch-all-objects", "--batch"];
         let mut git = std::process::Command::new("git");
+        // As the workspace runs it: no configuration of the host counts.
+        git.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
         let git = git.arg("--git-dir").arg(r.remote.ws.path()).args(all);
         let objects = git.output().unwrap();
-        assert!(objects.status.success());
+        let why = String::from_utf8_lossy(&objects.stderr);
+        assert!(objects.status.success(), "{why}");
         String::from_utf8_lossy(&objects.stdout).contains("\"land\":{")
     };
+    assert!(!written());
     let mut gate = peers.gate();
     gate.news = &written;
     let position = async || Ok(9);
@@ -486,6 +492,37 @@ async fn an_ask_is_not_called_ready_before_its_own_read_is_judged() -> Result<()
     assert_eq!(fleet.adaptor.asked(), 1);
     assert_eq!(readies(&hub), 0);
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#7707: the task was `risk:sensitive` once. The status has the minimum until the
+/// pull request's label meets it.
+#[tokio::test]
+async fn a_status_has_the_minimum_tier_until_the_label_meets_it() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    fleet.adaptor.on_result(|doc| {
+        doc["read"]["subjects"][1]["transitions"]["latest"] = json!([{
+            "label":"risk:sensitive","action":"removed","id":9,
+            "at":"2026-12-21T12:00:00Z","actor":{"id":8,"login":"who","owner":true}}]);
+    });
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let low = |m: &Message| row(m, 1).1.contains("PR tier 2 below minimum 3");
+    until(&lander, &hub, |hub| stated(hub, STATUS).iter().any(low)).await;
+    for m in stated(&hub, STATUS).iter().filter(|m| low(m)) {
+        assert_eq!(m.body["minimum_tier"], 3);
+        assert_eq!(m.body["outcome"], "not_ready");
+    }
+    assert!(!landed(&hub));
+    // It lands, so the tier of the new label was judged and holds.
+    let raised = pull_labelled(&facts, "label-raised", &["tier-3"]);
+    fleet.publish(&[raised]).await?;
+    until(&lander, &hub, landed).await;
+    let last = stated(&hub, STATUS).pop().unwrap();
+    assert!(last.body.get("minimum_tier").is_none());
     running.stop().await?;
     Ok(())
 }
@@ -742,16 +779,17 @@ async fn without_a_document_the_ask_waits_and_says_so() -> Result<()> {
     Ok(())
 }
 
-/// The forge does not answer within the figure in force, then refuses. Each
-/// try asks under a new id, and no status says ready before the proof.
+/// The forge does not answer within the figure in force, then refuses, then answers. Each try
+/// asks under a new id after the whole retry delay, and no status says ready before the proof.
 #[tokio::test]
 async fn a_silent_forge_is_waited_for_by_the_setting_and_asked_afresh() -> Result<()> {
-    let (fleet, hub, idle) = Fleet::watched(Played::Pass).await?;
-    fleet.figures(&format!("retry_seconds={RETRY}\nrisk_seconds=7"))?;
-    let mut tries = 0;
+    const SILENT: u32 = 7;
+    let (fleet, hub, idle) = Fleet::watched(Played::EventsFirst).await?;
+    fleet.figures(&format!("retry_seconds={RETRY}\nrisk_seconds={SILENT}"))?;
+    let mut nth = 0;
     fleet.adaptor.on_reply(move |reply| {
-        tries += 1;
-        match tries {
+        nth += 1;
+        match nth {
             1 => *reply = None,
             2 => *reply = Some(Reply::refused("too large")),
             _ => {}
@@ -761,24 +799,61 @@ async fn a_silent_forge_is_waited_for_by_the_setting_and_asked_afresh() -> Resul
     let (lander, running) = fleet.start(fleet.site()).await?;
     let reply = fleet.ask("coordinator", fleet.landing()).await?;
     assert_eq!(reply.state, Said::Accepted);
-    let ask = "req.forge.refresh-risk";
+    let began = fleet.clock.now();
     let act = async {
-        hub.until(|hub| stated(hub, ask).len() == 1).await;
-        fleet.clock.advance(service_seconds(7));
-        for why in [
-            "the forge did not refresh the risk in time",
-            "the forge refused to refresh the risk: too large",
+        answer_after_the_news(&hub).await;
+        // Any end of a look ends each wait: a rest of any length, one request more, or an
+        // outcome. What it was is asserted after that, so a wrong one fails at once.
+        let out =
+            |hub: &MemoryHub| !stated(hub, LANDED).is_empty() || !stated(hub, REFUSED).is_empty();
+        let asked = async |n: usize, last: u64| {
+            let over = |hub: &MemoryHub| tries(hub).len() >= n || saved(hub) || out(hub);
+            tokio::select! {
+                biased;
+                () = hub.until(over) => {}
+                rest = idle.round_after(last) => panic!("no try {n}: {rest:?}"),
+            }
+            let tries = tries(&hub);
+            assert_eq!(tries.len(), n);
+            let asked = &tries[n - 1];
+            assert_eq!(asked.until, Some(asked.at + service_seconds(SILENT)));
+        };
+        let mut last = 0;
+        asked(1, last).await;
+        fleet.clock.advance(service_seconds(SILENT));
+        for (n, why) in [
+            (1, "the forge did not refresh the risk in time"),
+            (2, "the forge refused to refresh the risk: too large"),
         ] {
-            // The end of the look, whose status has to say why.
-            idle.notified().await;
-            let last = stated(&hub, STATUS).pop().unwrap();
-            assert_eq!(row(&last, 1), ("missing", why));
-            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
-            assert!(!saved(&hub));
+            let over = |hub: &MemoryHub| tries(hub).len() > n || saved(hub) || out(hub);
+            let rest = tokio::select! {
+                biased;
+                () = hub.until(over) => None,
+                rest = idle.round_after(last) => Some(rest),
+            };
+            let tries = tries(&hub);
+            assert_eq!(tries.len(), n, "asked again before the delay");
+            let said: Vec<_> = tries[n - 1].said.iter().map(|m| row(m, 1)).collect();
+            assert_eq!(said, [("missing", why)], "try {n}");
+            assert!(!saved(&hub) && !out(&hub));
             assert_eq!(readies(&hub), 0);
-            fleet.clock.advance(service_seconds(RETRY));
+            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+            let rest = rest.expect("a rest after the attempt");
+            assert_eq!(rest.end, fleet.clock.now() + service_seconds(RETRY));
+            last = rest.id;
+            fleet.clock.set(rest.end);
+            asked(n + 1, last).await;
         }
-        hub.until(|hub| !stated(hub, LANDED).is_empty()).await;
+        tokio::select! {
+            biased;
+            () = hub.until(|hub| tries(hub).len() > 3 || out(hub)) => {}
+            _ = idle.round_after(last) => {}
+        }
+        let tries = tries(&hub);
+        assert_eq!(tries.len(), 3);
+        let third = tries[2].said.first().expect("a decision of the third try");
+        assert_eq!(third.body["outcome"], "ready", "{:?}", row(third, 1));
+        assert_eq!(stated(&hub, LANDED).len(), 1);
         Ok::<_, anyhow::Error>(())
     };
     tokio::select! {
@@ -786,13 +861,14 @@ async fn a_silent_forge_is_waited_for_by_the_setting_and_asked_afresh() -> Resul
         done = act => done?,
         ended = lander.work() => panic!("{ended:?}"),
     }
-    let asks = stated(&hub, ask);
-    assert_eq!(asks.len(), 3);
-    let ids: std::collections::BTreeSet<_> = asks.iter().map(|m| &m.env.id).collect();
+    let tries = tries(&hub);
+    let after: Vec<_> = tries.iter().map(|t| (t.at - began).num_seconds()).collect();
+    let (silent, retry) = (i64::from(SILENT), i64::from(RETRY));
+    assert_eq!(after, [0, silent + retry, silent + 2 * retry]);
+    let ids: std::collections::BTreeSet<_> = tries.iter().map(|t| &t.id).collect();
     assert_eq!(ids.len(), 3);
+    let asks = stated(&hub, "req.forge.refresh-risk");
     assert!(asks.iter().all(|m| m.env.sender == "lander"));
-    let last = stated(&hub, STATUS).pop().unwrap();
-    assert_eq!(last.body["outcome"], "ready");
     running.stop().await?;
     Ok(())
 }
@@ -1028,11 +1104,11 @@ async fn a_name_added_to_hold_labels_after_the_save_stops_the_push() -> Result<(
     Ok(())
 }
 
-/// Only the read asked for by the attempt shows the label. The status after
-/// that attempt names it.
+/// Only the read asked for by the attempt shows the label. The first status after that request
+/// is the decision of the attempt, whatever wakes the next look, and names the label.
 #[tokio::test]
 async fn a_label_first_shown_by_the_attempts_own_read_is_named() -> Result<()> {
-    let (fleet, hub, idle) = Fleet::watched(Played::Pass).await?;
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
     fleet.adaptor.on_result(|doc| {
         if doc["read"]["refresh"]["asks"].is_array() {
             doc["read"]["subjects"][0]["labels"]["names"] = json!(["tier-2", "freeze"]);
@@ -1041,22 +1117,23 @@ async fn a_label_first_shown_by_the_attempts_own_read_is_named() -> Result<()> {
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
-    let act = async {
-        tokio::select! {
-            () = idle.notified() => {}
-            () = hub.until(landed) => panic!("landed"),
-        }
-        assert!(held_by(&hub, "freeze"));
-        assert!(!saved(&hub));
-        assert_eq!((readies(&hub), fleet.adaptor.asked()), (0, 1));
-        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
-        Ok::<_, anyhow::Error>(())
+    // Any other end of the attempt ends the wait as well, and fails below.
+    let over = |hub: &MemoryHub| {
+        let tries = tries(hub);
+        // A second request takes the statuses after it, so it ends the wait too.
+        let decided = tries.len() > 1 || tries.first().is_some_and(|t| !t.said.is_empty());
+        decided || saved(hub) || landed(hub) || !stated(hub, REFUSED).is_empty()
     };
-    tokio::select! {
-        biased;
-        done = act => done?,
-        ended = lander.work() => panic!("{ended:?}"),
-    }
+    until(&lander, &hub, over).await;
+    let tries = tries(&hub);
+    assert_eq!(tries.len(), 1);
+    let decision = tries[0].said.first().expect("a decision of the attempt");
+    let why = "held by the pull request's label freeze";
+    assert_eq!(row(decision, 7), ("fails", why));
+    assert!(!saved(&hub) && !landed(&hub) && stated(&hub, REFUSED).is_empty());
+    assert_eq!((readies(&hub), fleet.adaptor.asked()), (0, 1));
+    assert!(attempts(&fleet.rig.primary).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     running.stop().await?;
     Ok(())
 }

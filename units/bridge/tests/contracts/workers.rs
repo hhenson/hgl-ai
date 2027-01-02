@@ -1,5 +1,6 @@
 //! Workers bound to a task and the topics of a control seat, on the memory
-//! hub. A shell script stands in for `roles` and for a seat adaptor.
+//! hub. In the gate a function plays `roles` and a seat adaptor, and in the integration
+//! tier a shell script does.
 use super::*;
 use hgl_ai_kit::hub::{Answer, Seat};
 use std::collections::BTreeMap;
@@ -55,151 +56,6 @@ const H1: &str = "1111111111111111111111111111111111111111";
 const H2: &str = "2222222222222222222222222222222222222222";
 const H3: &str = "3333333333333333333333333333333333333333";
 
-/// Keeps each request in its run's slot, and answers run N from `answer.N`,
-/// else from `answer`, and the desk's from `answer.desk` where that is there. As roles does, it prepares before it acts
-/// (cmd.bridge.prepared.v1) and goes on only where the reply accepts that:
-/// with `stops.N` it says nothing. The line's reply is kept in `reply.N`. With `hold.N` it then waits
-/// for a decision on its stdin.
-/// The hosts' scripts share the task's branch: `HEAD` is where the tree
-/// stands, `HEAD.forge` the head pushed, `HEAD.last` the last writer. An owed
-/// end moves the tree only with a commit: a refusal before the commit names
-/// the prior link, and that is no checkpoint (review 12329 item 10).
-const SCRIPT: &str = r#"#!/usr/bin/env bash
-cd "DIR" || exit 1
-# A failed test prints it: the bridge drops the stderr of its commands.
-exec 2>> stderr
-if [ "$1" = follow-check ]; then
-  echo check >> recovery
-fi
-IFS= read -r -d '' request < "$3"
-# Each run takes its own slot, created exclusively (O_EXCL) with its input:
-# a directory made at once by two runs can be given to both. Only a slot that is
-# there sends it to the next one.
-set -C
-for ((n = 1; ; n++)); do
-  { printf '%s' "$request" > "run.$n"; } 2>/dev/null && break
-  [ -e "run.$n" ] || { echo "cannot write run.$n" >&2; exit 1; }
-done
-set +C
-# With `claims`, a run claims the tree as roles does, and a second ends busy.
-if [ -f claims ]; then
-  mkdir claim 2>/dev/null || { echo '{"outcome":"busy","why":"in-use","messages":[]}'; exit 0; }
-  trap 'rmdir claim' EXIT
-fi
-# The first match of a pattern in a text.
-of() { if [[ $1 =~ $2 ]]; then echo "${BASH_REMATCH[1]}"; fi; }
-turn=$(of "$request" '"turn_id":"([^"]*)"')
-owed=$(of "$request" '"owed":\{[^}]*"turn":"([^"]*)"')
-number=$(of "$request" '"binding":\{[^}]*"number":([0-9]+)')
-start=$(cat "HEAD" 2>/dev/null || echo "H0")
-# A fresh host has only main until Roles takes the requested commit.
-if [ -f main ] && [ ! -f "HEAD" ]; then
-  start=$(of "$request" '"target":\{[^}]*"resume_head":"([0-9a-f]+)"')
-  if [ -z "$start" ]; then start=$(cat main); fi
-  echo "$start" > "HEAD"
-fi
-forge=$(cat "HEAD.forge" 2>/dev/null || echo "H0")
-last=$(cat "HEAD.last" 2>/dev/null)
-from=answer
-if [ -f "answer.$n" ]; then from="answer.$n"; fi
-# A turn of the desk can have an answer of its own: a worker's messages are not its to send.
-if [ -f answer.desk ] && [[ $request == *'"role":"designer"'* ]]; then from=answer.desk; fi
-answer=$(cat "$from")
-if [ "$1" = follow-check ] && [[ $answer == *'"error":'* ]]; then
-  echo "$answer"
-  exit 1
-fi
-owed_end=$(of "$answer" '"owed_end":\{([^}]*)\}')
-committed=$(of "$owed_end" '"committed":"([0-9a-f]*)"')
-fill() {
-  local text=$1
-  text=${text//TURN_ID/$turn}; text=${text//OWED_ID/$owed}
-  echo "${text//START_HEAD/$start}"
-}
-
-# The predecessor is recovered first, and what follows starts at its head.
-checkpoint=
-if [ -n "$committed" ]; then
-  start=$committed
-  echo "$start" > "HEAD"
-  if [[ $owed_end == *'"pushed":true'* ]]; then
-    forge=$start; echo "$forge" > "HEAD.forge"; state='"pushed":true'; role=
-  else
-    state='"pushed":false,"refusal":"declined"'; role=',"owed":true'
-  fi
-  checkpoint=",\"checkpoint\":{\"turn\":\"$owed\",\"head\":\"$start\",\"committed\":\"$start\",$state,\"handoff\":{\"role\":{\"turn\":\"$last\",\"head\":\"$forge\"$role}}}"
-fi
-
-writes=false; session=new; head="\"$start\""
-if [[ $request =~ '"binding":{'[^}]*'"session":' ]]; then session=resume; fi
-case "$request" in
-  # An override, or a passing release test, makes Ready with no model.
-  *'"override":{'*) session=none ;;
-  *'"kind":"release"'*'"purpose":"ready"'*'"status":"pass"'*) session=none ;;
-  *'"role":"implementor"'*) writes=true ;;
-  *'"role":"pin-updater"'*) writes=true; session=none ;;
-  *'"role":"reviewer"'*) session=new ;;
-esac
-case "$request" in
-  *'"kind":"note.landed"'* | *'"kind":"note.closed"'*)
-    writes=false; head=null
-    if [[ $request == *'"kind":"worker"'* ]]; then session=none; fi ;;
-esac
-says="{\"turn_id\":\"$turn\",\"binding\":$number,\"writes\":$writes,\"start_head\":$head,\"session\":\"$session\"$checkpoint}"
-# A run alone has nothing to prepare; one that is busy, or that the forge
-# stops at the owed end, does not come to it.
-case "$request" in *'"notes":['* | *'"override":{'*) ;; *) says=none ;; esac
-case "$answer" in *'"outcome":"busy"'* | *'"outcome":"blocked"'*) says=none ;; esac
-if [ -n "$owed_end" ] && [[ $answer != *'"run":'* && $answer != *'"round_end":'* ]]; then says=none; fi
-if [[ $request != *'"number":'* ]]; then says=none; fi
-if [ -f "stops.$n" ]; then says=none; fi
-if [ "$says" != none ]; then
-  reply=
-  if exec 3<> "/dev/tcp/${HGL_AI_NOTE_ENDPOINT/://}"; then
-    echo "{\"token\":\"$HGL_AI_NOTE_TOKEN\",\"prepared\":$says}" >&3
-    IFS= read -r reply <&3
-    exec 3>&-
-  fi
-  echo "$reply" > "reply.$n"
-  case "$reply" in
-    '{"accepted":'*"\"turn_id\":\"$turn\""*)
-      if [[ $says == *'"writes":true'* ]]; then echo "$turn" > "HEAD.last"; fi ;;
-    *)
-      # A close says that it left the place (roles, close).
-      case "$request" in
-        *'"kind":"note.landed"'* | *'"kind":"note.closed"'*)
-          echo '{"outcome":"prep-failed","why":"not prepared","place_removed":false,"messages":[]}'
-          exit 0 ;;
-      esac
-      echo "{\"outcome\":\"failed\",\"messages\":[],\"failure\":{\"turn_id\":\"$turn\",\"why\":\"not prepared\",\"ending\":{\"kind\":\"start-failed\",\"why\":\"not prepared\"}}}"
-      exit 0 ;;
-  esac
-fi
-# With `sends.N` it first has the bridge send that message, as `hgl-ai` does in a turn.
-if [ -f "sends.$n" ]; then
-  exec 3<> "/dev/tcp/${HGL_AI_NOTE_ENDPOINT/://}" || exit 1
-  echo "{\"token\":\"$HGL_AI_NOTE_TOKEN\",\"send\":$(cat "sends.$n")}" >&3
-  IFS= read -r reply <&3
-  exec 3>&-
-fi
-if [ -f "gate.$n" ]; then
-  IFS= read -r gate < "gate.$n"
-  exec 3<> "/dev/tcp/$gate" || exit 1
-  IFS= read -r _ <&3
-  exec 3>&-
-fi
-if [ -f "hold.$n" ]; then read -r line || exit 1; fi
-out=$(fill "$answer")
-echo "$out"
-new=$(of "$out" '"record":\{[^}]*"end_head":"([0-9a-f]*)"')
-pushed=$(of "$out" '"round_end":(\{[^}]*"pushed":true)')
-if [ -z "$new" ]; then new=$(of "$pushed" '"head":"([0-9a-f]*)"'); fi
-if [ -n "$new" ]; then
-  echo "$new" > "HEAD"
-  if [ -n "$pushed" ]; then echo "$new" > "HEAD.forge"; fi
-fi
-"#;
-
 /// The task's base: the head of a first writer's tree.
 const H0: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -209,22 +65,41 @@ struct Script(
 );
 
 impl Script {
+    #[cfg_attr(not(feature = "integration"), allow(unused_variables))]
     fn new(dir: PathBuf, head: PathBuf, answer: Value) -> Self {
-        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(&dir).unwrap();
-        let text = SCRIPT
-            .replace("DIR", dir.to_str().unwrap())
-            .replace("\"HEAD", &format!("\"{}", head.display()))
-            .replace("\"H0\"", &format!("\"{H0}\""));
-        std::fs::write(dir.join("program"), text).unwrap();
-        let mode = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(dir.join("program"), mode).unwrap();
+        #[cfg(feature = "integration")]
+        stand_ins::write_script(&dir, &head, H0);
         let script = Self(dir, Default::default());
         script.answers(answer);
         script
     }
     fn program(&self) -> PathBuf {
         self.0.join("program")
+    }
+    /// What plays this `roles`, and each adaptor, in the gate. It reads and keeps the files
+    /// that the shell script does, for a turn that runs no writer.
+    fn plays(&self) -> Option<PlayedCommand> {
+        if cfg!(feature = "integration") {
+            return None;
+        }
+        let dir = self.0.clone();
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        Some(std::sync::Arc::new(move |command, request| {
+            match command {
+                "turn" => (),
+                "forget" => return Ok(vec![json!({"forgotten":true})]),
+                _ => return Err(std::io::ErrorKind::NotFound.into()),
+            }
+            let run = runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            std::fs::write(dir.join(format!("run.{run}")), request.to_string())?;
+            let answer = std::fs::read(dir.join(format!("answer.{run}")))
+                .or_else(|_| std::fs::read(dir.join("answer")))?;
+            let prepared = json!({"token":"played","prepared":{"turn_id":request["turn_id"],
+                "binding":request["binding"]["number"],"writes":false,"start_head":H0,
+                "session":"new"}});
+            Ok(vec![prepared, serde_json::from_slice(&answer)?])
+        }))
     }
     fn answers(&self, answer: Value) {
         std::fs::write(self.0.join("answer"), format!("{answer}\n")).unwrap();
@@ -495,6 +370,7 @@ impl W {
             json!({"forgotten":true}),
         );
         h.opts.roles = roles.program();
+        h.opts.played_command = roles.plays();
         h.opts.adaptors = ["codex", "claude"]
             .map(|runtime| (runtime.to_owned(), adaptor.program()))
             .into();
@@ -523,6 +399,7 @@ impl W {
         opts.data_dir.push("second");
         let roles = Script::new(opts.data_dir.join("roles"), head, wrote(H2));
         opts.roles = roles.program();
+        opts.played_command = roles.plays();
         (self.start_as(opts).await, roles)
     }
 
@@ -947,6 +824,121 @@ fn frees(
         first.get(at).cloned().unwrap_or(freed)
     });
     (tree, asks)
+}
+
+/// A turn that no document names still has the reviewer's tree, and no listing tells it: it
+/// can wait for the place of any task of the host. Here it never comes, as the host file has
+/// no work root. The start asks for its own tree alone, and again where tree did not tell
+/// (hgl-ai#8586).
+#[tokio::test(start_paused = true)]
+async fn a_turn_starts_while_no_listing_says_who_has_its_tree() {
+    let mut w = W::new().await;
+    let file = w.h.opts.data_dir.join("host.toml");
+    std::fs::write(&file, "[tree]\nhost = 'one'\n").unwrap();
+    w.h.opts.file = Some(file);
+    let dead = json!({"kind":"turn","seat":worker("review"),
+        "turn":format!("20261216T220800Z-{PLAYED_HOST}-review-demo-12-1-1")});
+    let held = json!({"code":"in-use","error":"another turn has it","holder":dead});
+    let failed = json!({"code":"tree","error":"no space"});
+    let (tree, mut asks) = frees(vec![(1, failed), (1, held)]);
+    w.h.opts.played_tree = Some(tree);
+    let running = w.start().await;
+    w.bind("review", 1).await;
+    for (note, ends) in [("first", 1), ("second", 2)] {
+        w.note("review", note, "note.assign", json!({"text":"read"}))
+            .await;
+        if ends == 1 {
+            asks.wait_for(|asks| asks.len() == 1).await.unwrap();
+            assert!(w.roles.runs().is_empty(), "a turn beside an unknown holder");
+            w.beats(2).await;
+        }
+        w.until("doc.bridge.seat.worker.review.demo.12", |d| {
+            d.get("turn").is_none()
+                && d["turns"].as_array().is_some_and(|all| all.len() == ends)
+                && d["turns"][ends - 1]["published"] == true
+        })
+        .await;
+    }
+    running.stop().await.unwrap();
+    // Two questions, in the name of no turn that ever was, one free, and one re-probe
+    // confirming the reader's other tree has no second stale claim (hgl-ai#8711).
+    let asks = asks.borrow().clone();
+    let [unknown, asked, freed, again] = asks.as_slice() else {
+        panic!("{asks:?}");
+    };
+    assert_eq!(unknown["key"], asked["key"]);
+    let key = json!(format!("{PLAYED_HOST}=demo=12"));
+    assert_eq!(
+        (&asked["key"], &asked["user"]["seat"]),
+        (&key, &dead["seat"])
+    );
+    assert!(asked["user"]["turn"].as_str().unwrap().contains("-nobody-"));
+    assert_eq!(*freed, json!({"key":key,"user":dead}));
+    assert_eq!(
+        (&again["key"], &again["user"]["seat"]),
+        (&key, &dead["seat"])
+    );
+    assert!(again["user"]["turn"].as_str().unwrap().contains("-nobody-"));
+}
+
+/// hgl-ai#8711: while no listing answers, reviewer 12 holds the task tree and reviewer 13
+/// holds the separate review tree at the same key (`units/tree/integration/live/reading.rs`).
+/// Neither is in a seat document. The bridge frees 12, probes again, frees 13, and probes
+/// once more before starting 12's turn.
+#[tokio::test(start_paused = true)]
+async fn a_readers_probe_frees_a_second_stale_claim_before_starting() {
+    let mut w = W::new().await;
+    let file = w.h.opts.data_dir.join("host.toml");
+    std::fs::write(&file, "[tree]\nhost = 'one'\n").unwrap();
+    w.h.opts.file = Some(file);
+    let key = format!("{PLAYED_HOST}=demo=12");
+    let seat12 = json!(worker("review"));
+    let mut seat13 = seat12.clone();
+    seat13["issue"] = json!(13);
+    let dead12 = json!({"kind":"turn","seat":seat12,
+        "turn":format!("20261216T220800Z-{PLAYED_HOST}-review-demo-12-1-1")});
+    let dead13 = json!({"kind":"turn","seat":seat13,
+        "turn":format!("20261216T220801Z-{PLAYED_HOST}-review-demo-13-1-1")});
+    let held = |holder: &Value| {
+        (
+            1,
+            json!({"code":"in-use","error":"another turn has it","holder":holder}),
+        )
+    };
+    let cleared = |freed: bool| (0, json!({"key":key,"freed":freed}));
+    let (tree, asks) = frees(vec![
+        held(&dead12),
+        cleared(true),
+        held(&dead13),
+        cleared(true),
+        cleared(false),
+    ]);
+    w.h.opts.played_tree = Some(tree);
+    let running = w.start().await;
+    w.bind("review", 1).await;
+    w.note("review", "first", "note.assign", json!({"text":"read"}))
+        .await;
+    w.until("doc.bridge.seat.worker.review.demo.12", |d| {
+        d.get("turn").is_none()
+            && d["turns"].as_array().is_some_and(|all| all.len() == 1)
+            && d["turns"][0]["published"] == true
+    })
+    .await;
+    running.stop().await.unwrap();
+    assert_eq!(w.roles.runs().len(), 1);
+    let asks = asks.borrow().clone();
+    let [probe1, free12, probe2, free13, probe3] = asks.as_slice() else {
+        panic!("{asks:?}");
+    };
+    for probe in [probe1, probe2, probe3] {
+        assert_eq!(
+            (&probe["key"], &probe["user"]["seat"]),
+            (&json!(key), &seat12)
+        );
+        assert!(probe["user"]["turn"].as_str().unwrap().contains("-nobody-"));
+    }
+    assert_eq!(*free12, json!({"key":key,"user":dead12}));
+    assert_eq!(*free13, json!({"key":key,"user":dead13}));
 }
 
 /// The place in EVT at which the task's issue was opened again.

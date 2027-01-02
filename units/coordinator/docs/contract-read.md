@@ -39,6 +39,8 @@ then one `forward` decision with the rule `contract-read` that names the note.
 The request is saved first, so a lost answer to either repeats neither. A new
 head or another pull request gets a new request, and what came of the old one
 counts no more. A change of the policy keeps the request.
+If another push of the same commit puts a completed read outside the lander's
+visit, a repeated Ready keeps the old request. Use the [operator's read step](operator.md#ask-the-designer-again).
 
 The read holds by two events of one bridge that is not revoked:
 

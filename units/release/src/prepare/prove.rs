@@ -191,7 +191,7 @@ impl Preparer {
             }
             let mut proofs = wanted.unwrap_or_default();
             for row in &mut proofs {
-                let same = |p: &&Proof| p.platform == row.platform && p.status == row.status;
+                let same = |p: &&Proof| p.same_source(row);
                 if let Some(known) = held.run.proofs.iter().find(same) {
                     *row = known.clone();
                 }
@@ -1401,11 +1401,21 @@ impl Preparer {
     }
 }
 
-/// What a run waits for, as `status` shows it.
+/// What a run waits for, as `status` shows it. Once its tag is there, only the workflows on the tag
+/// count. The step that needs them stops where they cannot be read, so that is not said twice.
 pub async fn waits_of(hub: &dyn Hub, run: &Run) -> Result<Waits> {
     match run.state {
         State::Preparing | State::Asked => Ok(waits::of(hub, run).await?.waits),
         State::Publishing if !run.done("tag") => Ok(waits::of(hub, run).await?.waits),
+        State::Publishing => match waits::of(hub, run).await {
+            Ok(held) => Ok(Waits {
+                run: held.waits.run,
+                awaited: held.waits.awaited,
+                ..Waits::default()
+            }),
+            Err(e) if e.is::<HubError>() => Err(e),
+            Err(_) => Ok(Waits::default()),
+        },
         _ => Ok(Waits::default()),
     }
 }

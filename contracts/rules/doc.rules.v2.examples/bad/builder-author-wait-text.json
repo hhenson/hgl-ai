@@ -1,0 +1,9 @@
+{
+  "builder": {
+    "waits": {
+      "build-a": {
+        "author_wait": "20m"
+      }
+    }
+  }
+}

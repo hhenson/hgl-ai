@@ -37,7 +37,10 @@ pub(crate) const FIGURES: [(&str, u32, u32); 14] = [
 ];
 
 /// Figures set only by the tester host file.
-const HOST_FIGURES: [(&str, u32, u32); 1] = [("short_wait_seconds", 0, 86_400)];
+const HOST_FIGURES: [(&str, u32, u32); 2] = [
+    ("short_wait_seconds", 0, 86_400),
+    ("step_memory_wait_minutes", 0, 1440),
+];
 
 fn all() -> impl Iterator<Item = (&'static str, u32, u32)> {
     FIGURES.into_iter().chain(HOST_FIGURES)
@@ -91,6 +94,10 @@ pub(crate) struct Rules {
     /// The pool's size, and the setting that caps it (0: only the reserve does).
     pub total: u64,
     pub pool_gib: u32,
+    /// Whether that setting holds the pool at its size, and whether the reserve does.
+    /// Both do where they come to the same.
+    pub capped: bool,
+    pub reserve_binds: bool,
     /// Memory the host keeps outside the pool.
     pub reserve: u64,
     /// How long smaller requests may pass a waiting one. `MAX`: always.
@@ -102,6 +109,8 @@ pub(crate) struct Rules {
     pub short_slots: u32,
     pub short_minutes: u32,
     pub short_wait_seconds: u32,
+    /// How long a step may wait for reserved memory before that is an alarm. 0: for ever.
+    pub memory_wait_minutes: u32,
     pub jobs_by_step: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
     pub count_percent: u32,
     pub small: u64,
@@ -123,6 +132,8 @@ impl Rules {
         Self {
             total,
             pool_gib: 0,
+            capped: false,
+            reserve_binds: true,
             reserve: 0,
             backfill: Duration::from_secs(120),
             jobs: 8,
@@ -130,6 +141,7 @@ impl Rules {
             short_slots: SHORT_SLOTS,
             short_minutes: SHORT_MINUTES,
             short_wait_seconds: SHORT_WAIT_SECONDS,
+            memory_wait_minutes: 5,
             jobs_by_step: Default::default(),
             count_percent: 100,
             small: 1024 << 20,
@@ -150,7 +162,8 @@ impl Rules {
             0 => u64::MAX,
             gib => u64::from(gib) << 30,
         };
-        let total = pool.min(ram.saturating_sub(reserve));
+        let most = ram.saturating_sub(reserve);
+        let total = pool.min(most);
         if total == 0 {
             return Err("step_reserve_gib leaves no memory for steps".into());
         }
@@ -159,6 +172,8 @@ impl Rules {
         Ok(Self {
             total,
             pool_gib,
+            capped: pool <= most,
+            reserve_binds: most <= pool,
             reserve,
             backfill: match cfg.step_backfill_seconds {
                 Some(0) => Duration::MAX,
@@ -169,6 +184,7 @@ impl Rules {
             short_slots: cfg.short_slots.unwrap_or(was.short_slots),
             short_minutes: cfg.short_minutes.unwrap_or(was.short_minutes),
             short_wait_seconds: cfg.short_wait_seconds.unwrap_or(was.short_wait_seconds),
+            memory_wait_minutes: (cfg.step_memory_wait_minutes).unwrap_or(was.memory_wait_minutes),
             jobs: cfg.step_jobs.map_or(was.jobs, |n| n as usize),
             count_percent: cfg.step_count_percent.unwrap_or(was.count_percent),
             small: cfg.step_small_mib.map_or(was.small, |n| u64::from(n) << 20),
@@ -189,18 +205,18 @@ impl Rules {
         }
     }
 
-    /// A measured `peak` with its margin.
-    pub fn above(&self, peak: u64) -> u64 {
+    /// A measured `peak` with its margin, counted at `percent`.
+    pub fn above(&self, peak: u64, percent: u32) -> u64 {
         let share = peak.saturating_mul(self.margin.into()).div_ceil(100);
         let padded = peak.saturating_add(share.max(self.least_margin));
-        (u128::from(padded) * u128::from(self.count_percent)).div_ceil(100) as u64
+        (u128::from(padded) * u128::from(percent)).div_ceil(100) as u64
     }
 
     /// What `step` reserves before its first measured run.
     pub fn unmeasured(&self, step: &Step) -> u64 {
         match step.memcap_gb {
             Some(_) => step.memcap_bytes(),
-            None => self.unmeasured,
+            None => self.unmeasured.min(self.total),
         }
     }
 
@@ -222,6 +238,7 @@ impl Rules {
             "short_slots": self.short_slots,
             "short_minutes": self.short_minutes,
             "short_wait_seconds": self.short_wait_seconds,
+            "step_memory_wait_minutes": self.memory_wait_minutes,
             "step_jobs": self.jobs,
             "step_count_percent": self.count_percent,
             "step_small_mib": self.small >> 20,
@@ -483,7 +500,7 @@ mod tests {
                 "step_pool_gib=0 step_reserve_gib={reserve} step_backfill_seconds=120 \
                  slots=1 short_slots=1 short_minutes=6 step_jobs=8 step_count_percent=100 step_small_mib=1024 step_peak_runs=10 step_peak_margin_percent=10 \
                  step_peak_margin_mib=256 step_unmeasured_gib=32 \
-                 step_poll_ms=1000 short_wait_seconds=180"
+                 step_poll_ms=1000 short_wait_seconds=180 step_memory_wait_minutes=5"
             )
         );
         // A misspelt one is refused, as in the builder's host file.
@@ -622,11 +639,12 @@ mod tests {
         );
         let rules = Rules::new(&off, RAM).unwrap();
         assert_eq!((rules.total, rules.backfill), (RAM, Duration::MAX));
-        assert_eq!(rules.above(5), 5);
+        assert_eq!(rules.above(5, 100), 5);
         // The share of a large peak, and at least the set amount of a small one.
         let usual = Rules::of(RAM);
-        assert_eq!(usual.above(20 << 30), 22 << 30);
-        assert_eq!(usual.above(100 << 20), 356 << 20);
+        assert_eq!(usual.above(20 << 30, 100), 22 << 30);
+        assert_eq!(usual.above(100 << 20, 100), 356 << 20);
+        assert_eq!(usual.above(20 << 30, 50), 11 << 30);
     }
 
     #[test]
@@ -669,6 +687,20 @@ mod tests {
         for bad in ["step_peak_runs=1001", "step_unmeasured_gib=0"] {
             let why = Rules::new(&read(bad), RAM).unwrap_err();
             assert!(why.starts_with(bad.split('=').next().unwrap()), "{why}");
+        }
+    }
+
+    #[test]
+    fn the_pool_is_held_by_its_own_size_by_the_reserve_or_by_both() {
+        for (pool, held) in [
+            (0, (false, true)),
+            (47, (true, false)),
+            (48, (true, true)),
+            (49, (false, true)),
+        ] {
+            let file = read(&format!("step_reserve_gib=16\nstep_pool_gib={pool}"));
+            let rules = Rules::new(&file, 64 << 30).unwrap();
+            assert_eq!((rules.capped, rules.reserve_binds), held, "{pool}");
         }
     }
 

@@ -1,41 +1,41 @@
 # The hub's store
 
 A full store of the hub refuses every write, so every unit stops at once (hgl-ai#8402).
+The watcher reports `hub_store` well before that, for the file store and the memory store
+each. The levels, the limits and their defaults are in
+[the contract](../../../contracts/README.md#the-hubs-store-as-a-whole).
 
 ## Where the figures come from
 
-The watcher reads the hub's monitor port: `GET /jsz?streams=true&config=true`.
+On each tick of its schedule the watcher reads the hub's monitor port:
+`GET /jsz?streams=true&config=true`.
 One answer has the use and the limit of the file store (`storage`, `config.max_storage`) and of the memory store (`memory`, `config.max_memory`).
 It also has the name, the size (`state.bytes`) and the kind (`config.storage`) of each stream, and a bucket is the stream `KV_<bucket>`.
-This was seen on a scratch `nats-server` 2.15.3 with a stream of each kind.
+The integration test reads them from a real `nats-server`.
 
-The port needs no key, and no new right on the hub is needed.
+The port needs no key, and no right on the hub is needed.
 It is on the hub's loopback address, and the watcher runs on the hub's host.
 Install writes the address as `[hub_store] monitor` into the host file there.
+The service reads it at its start.
 
 The other ways fall short:
 
 - `$JS.API.INFO` needs a new right, the `account-info` row in `contracts/watcher/hub.toml`, and names no stream.
 - `doc.bridge.load.v1` needs a new read right, and has the total of the file store alone.
 
-## When there is an alarm
+## Growth
 
-| Level | From | Default |
+Each look goes into the ledger, and looks that no later one needs are dropped.
+Growth is measured from the newest look that is at least `hub_store_growth_over` old.
+So there is none for the first 30 minutes.
+A look more than twice as old does not count: after a longer stop the growth is measured anew.
+So the watcher's schedule must not be slower than `hub_store_growth_over`.
+
+## When figures are missing
+
+| What is missing | Alarms | Shown by |
 | --- | --- | --- |
-| `high` | a share of the limit | 70 % |
-| `critical` | a second share, or fewer hours left than a limit | 90 %, 6 hours |
-
-Growth is measured from the newest look that is at least 30 minutes old, so there is none in the first 30 minutes.
-The looks are kept over a restart.
-The two levels are two incidents for each store: the first alarm is not repeated when the urgent one comes or ends.
-`critical` can come below the first share, where the store grows fast.
-
-## State of the work
-
-`src/hub_store.rs` reads the port, measures and decides.
-Nothing calls it yet: `evt.watcher.stall` has no kind for this alarm, and `doc.rules.v2` has no rows for its limits.
-In order, before the watcher can report:
-
-1. The contract (hgl-ai#8414), after v8 of the stall (hgl-ai#8122), and the watcher's card (hgl-ai#8417).
-2. State and the notifier read it (hgl-ai#8415), and the rules have an `urgent` row (hgl-ai#8416).
-3. The watcher reads the limits and the address, keeps the looks in its ledger and publishes (hgl-ai#8402).
+| The port gives no answer in 5 seconds, or a wrong one | None begins and none ends | `hub-store` of health warns, `watcher check` fails as incomplete |
+| The host file has no address | The same | `hub-store` of health warns, `watcher check` says so and passes |
+| The growth is not measured yet | The time left begins no alarm, and ends none that is open | The alarm's text |
+| A store has no limit | It is not judged | `hub-store` of health |

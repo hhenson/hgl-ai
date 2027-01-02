@@ -90,7 +90,7 @@ async fn a_landing_is_kept_until_the_forge_states_its_head() {
         play(&ctx, &changed(22)).await;
         assert!(asks(&p).is_empty());
         if let Some(after) = cut {
-            p.hub.cut("doc.coordinator.pool", after);
+            p.hub.cut(POOL, after);
             let first = service().handle(&ctx, &states).await;
             assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
         }
@@ -148,7 +148,7 @@ async fn an_issue_opened_again_while_its_landing_was_kept_starts_anew() {
         assert!(!ended(&ctx).await);
         let merged = at(pull(23, 40, "pull-request-merged"), NEXT);
         if let Some(after) = cut {
-            p.hub.cut("doc.coordinator.pool", after);
+            p.hub.cut(POOL, after);
             let first = service().handle(&ctx, &merged).await;
             assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
         }
@@ -228,7 +228,7 @@ async fn a_landing_after_the_end_is_recorded_and_no_seat_gets_a_second_note() {
         play(&ctx, &pull(22, 40, "pull-request-merged")).await;
         let landing = landed(23, Some(12), Some(40));
         if let Some(after) = cut {
-            p.hub.cut("doc.coordinator.pool", after);
+            p.hub.cut(POOL, after);
             let first = service().handle(&ctx, &landing).await;
             assert!(matches!(first, Handled::Stuck(_)), "{after}: {first:?}");
         }
@@ -361,7 +361,7 @@ async fn a_pr_proved_in_a_delivery_that_was_cut_keeps_its_task() {
     for pull_first in [true, false] {
         let (p, _, ctx, _) = setup_route(19, true, false).await;
         // Its owner is saved, and the task's row is not.
-        p.hub.cut("doc.coordinator.pool", 0);
+        p.hub.cut(POOL, 0);
         let opened = second(pr(19, "opened-with-files", NEXT, Some(12)));
         let cut = service().handle(&ctx, &opened).await;
         assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
@@ -672,7 +672,7 @@ async fn a_refused_landing_that_finishes_a_new_lifetime_gives_its_room() {
         let next = second(pr(24, "opened-with-files", HEAD, Some(12)));
         refused(&ctx, &own(next)).await;
         let merged = own(at(pull(25, 40, "pull-request-merged"), NEXT));
-        p.hub.cut("doc.coordinator.pool", after);
+        p.hub.cut(POOL, after);
         if service().handle(&ctx, &merged).await == Handled::Done {
             break;
         }

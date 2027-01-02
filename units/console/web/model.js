@@ -10,6 +10,7 @@ const RUN = "doc.tester.run.";
 const DEPLOYED = "doc.deploy.host.";
 const HOST = "doc.state.host.";
 const ACCOUNT = "doc.usage.account.";
+const USAGE_HOST = "doc.usage.host.";
 const ASKED = "doc.owner.thread.";
 const LOAD = "doc.bridge.load.";
 const OPEN = "doc.coordinator.accounts";
@@ -106,9 +107,12 @@ export function step(name, reason) {
 
 const labelledBlocked = (t) => t.labels?.some((l) => l.toLowerCase() === "blocked");
 
-/** A label can also accompany a coordinator decision. Only the marker identifies a report. */
+/**
+ * Whether the wait is a reported block. `state.origin` tells, where it is stated: a report and a
+ * decision can have the same label and text. A row from before that field has only the marker.
+ */
 const reported = (t) => t.state?.name === "WAITING" && t.state.for === "owner"
-  && t.state.detail === "blocked";
+  && (t.state.origin ? t.state.origin === "report" : t.state.detail === "blocked");
 
 /**
  * The task's state, with a reported block by a word of its own. `asked`: a question about the
@@ -338,7 +342,8 @@ export function row(key, t, status, title = "", asked = false, locale = [], docs
       : step(stateName, state?.for),
     part: part(state),
     waits: stateName === "WAITING",
-    detail: blocked ? "" : detail(state),
+    // The bare marker says no more than the step does.
+    detail: blocked && state.detail === "blocked" ? "" : detail(state),
     blocked,
     person: person(t, asked),
     act: person(t, asked) ? act(state, asked) : "",
@@ -1217,6 +1222,7 @@ const PURPOSES = {
   release: "for a release",
   artifact: "to install",
   nightly: "for the night",
+  main: "of a fixed main",
 };
 const STATUS = { queued: "In the queue", paused: "Paused", running: "Runs" };
 
@@ -1256,6 +1262,68 @@ export function firstTests(rows, now, days = FIRST_TEST_DAYS) {
     ...share(of),
     undated: all.length - of.length,
     platforms: by(of, "platform").map(([platform, on]) => ({ platform, ...share(on) })),
+  }));
+}
+
+const MAINS = { failed: "failed", "not-run": "gave no whole result", running: "is being tested", "no-tests": "had no test to run", incomplete: "is not complete", unknown: "does not say what it should hold", passed: "passed" };
+const MAIN_MARKS = { failed: "bad", running: "work", passed: "good" };
+
+/** The values of each key, of `rows` of a key and a value. */
+const byKey = (rows) => {
+  const all = new Map();
+  for (const [key, value] of rows) {
+    if (all.has(key)) all.get(key).push(value);
+    else all.set(key, [value]);
+  }
+  return all;
+};
+
+/** The units by name, or of more than `most` how many. */
+const unitsOf = (units, most) => units.length > most ? some(units.length, "unit") : units.join(", ");
+
+/** Each unit that ran, with its platforms: "cli on linux-x86_64". Of more than `most` units how many. */
+const ranOn = (ran, most = Infinity) => {
+  const units = byKey(ran.map((r) => [r.unit, r.platform]));
+  const on = byKey([...units].map(([unit, platforms]) => [platforms.sort(text).join(", "), unit]));
+  return [...on].map(([platforms, of]) => `${unitsOf(of, most)} on ${platforms}`);
+};
+
+/** How many commits each unit has beyond those with a row of it: "2 for cli, kit". "" for none. */
+const furtherFor = (others) => {
+  const units = count(others.flatMap((o) => o.units)).sort(([a], [b]) => text(a, b));
+  const by = byKey(units.map(([unit, commits]) => [commits, unit]));
+  return list([...by].map(([commits, of]) => `${commits} for ${unitsOf(of, 3)}`));
+};
+
+/**
+ * Up to which commit the main of each repository is tested in full, and how many landings ago
+ * that was. `rows` are as the console found them; `null`: it has not read all builds yet.
+ */
+export function mainTests(rows) {
+  return (rows ?? []).map(({ repo, tested, others, newest }) => ({
+    repo,
+    others: (others ?? []).map(({ head, units }) => ({ head, units: units.join(", ") })),
+    further: furtherFor(others ?? []),
+    tested: tested.map(({ head, later, more, unordered, ran }) => ({
+      head,
+      commit: head.slice(0, 12),
+      later: later === null ? "landings since not known"
+        : more && !later ? "no later landing known"
+        : more ? `at least ${some(later, "landing")} ago`
+          : later ? `${some(later, "landing")} ago` : "no landing since",
+      ran: ranOn(ran),
+      brief: list(ranOn(ran, 3)),
+      unordered: Boolean(unordered),
+    })),
+    // More than one where they are of the same second.
+    newest: (newest ?? []).map(({ head, state, of, missing }) => ({
+      mark: MAIN_MARKS[state] ?? "warn",
+      head,
+      says: `${head ? head.slice(0, 12) : "A run of several commits"} ${MAINS[state] ?? state}`,
+      of: ranOn(of),
+      missing: ranOn(missing),
+      lacks: missing.length ? `no record of ${list(ranOn(missing, 3))}` : "",
+    })),
   }));
 }
 
@@ -1300,7 +1368,8 @@ export function runs(docs, status) {
       since: r.started_at,
     };
   };
-  return [...under(docs, BUILD).map(row("Build")), ...under(docs, RUN).map(row("Tests"))]
+  const current = ([, r]) => ["queued", "paused", "running"].includes(r.status);
+  return [...under(docs, BUILD).filter(current).map(row("Build")), ...under(docs, RUN).filter(current).map(row("Tests"))]
     .sort((a, b) => b.live - a.live || (a.place ?? Infinity) - (b.place ?? Infinity) || text(a.since, b.since) || text(a.id, b.id));
 }
 
@@ -1654,14 +1723,39 @@ function store(load, silent) {
 export function machines(docs, now) {
   const hosts = new Map(under(docs, LOAD).map(([, load]) => [load.host, load]));
   const resources = new Map();
+  const activity = new Map();
+  const usage = new Set();
+  const host = (name) => {
+    if (!hosts.has(name)) hosts.set(name, { host: name, history: [] });
+    return name;
+  };
   for (const unit of ["builder", "tester"]) {
     for (const [, row] of under(docs, `doc.${unit}.resources.`)) {
-      const { host, used, waiting } = row;
+      const { host: name, used, waiting } = row;
       const { slots, step_jobs: jobs } = row.in_force?.figures ?? {};
-      if (!hosts.has(host)) hosts.set(host, { host, history: [] });
-      if (!resources.has(host)) resources.set(host, []);
-      resources.get(host).push({ unit, slots, used, waiting, jobs });
+      host(name);
+      if (!resources.has(name)) resources.set(name, []);
+      resources.get(name).push({ unit, slots, used, waiting, jobs });
     }
+  }
+  for (const [prefix, kind] of [[BUILD, "Build"], [RUN, "Tests"]]) {
+    for (const [id, row] of under(docs, prefix)) {
+      const name = host(row.host);
+      if (!activity.has(name)) activity.set(name, []);
+      const current = ["queued", "paused", "running"].includes(row.status);
+      activity.get(name).push({
+        id, kind, current,
+        status: STATUS[row.status] ?? row.status,
+        of: row.unit && row.unit !== "repository" && row.unit !== row.repo ? `${row.repo}, ${row.unit}` : row.repo,
+        why: PURPOSES[row.purpose] ?? row.purpose ?? row.kind ?? "",
+        started: row.started_at,
+        ended: row.ended_at,
+      });
+    }
+  }
+  for (const [, row] of under(docs, USAGE_HOST)) {
+    host(row.host);
+    usage.add(row.host);
   }
   return Array.from(hosts.values(), (load) => {
     const n = load.now ?? {};
@@ -1673,6 +1767,9 @@ export function machines(docs, now) {
     return {
       host: load.host,
       resources: resources.get(load.host) ?? [],
+      activity: (activity.get(load.host) ?? []).sort((a, b) => Number(b.current) - Number(a.current)
+        || (a.current ? text(a.started, b.started) : text(b.ended, a.ended)) || text(a.id, b.id)),
+      usage: usage.has(load.host),
       at: load.at,
       silent,
       cpu: silent || n.cpu_pct === undefined ? null : { share: n.cpu_pct, says: n.cores ? `of ${n.cores} cores` : "" },

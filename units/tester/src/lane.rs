@@ -106,6 +106,9 @@ pub struct Lane {
     /// Stands for the preparation and the steps of a run.
     #[cfg(test)]
     pub(crate) play: Mutex<Option<Play>>,
+    /// Stands for the size in GiB of the disk in memory at the scratch directory.
+    #[cfg(test)]
+    pub(crate) disk_gib: Mutex<u32>,
     pub launcher: Launcher,
     /// Held while a run's directory is made, and while a task's empty one is removed.
     task_dirs: Mutex<()>,
@@ -114,7 +117,11 @@ pub struct Lane {
     pub live: Arc<Live>,
     /// What this host runs.
     pub(crate) here: Peer,
-    admission: Option<Arc<driver::admission::Host>>,
+    pub(crate) admission: Option<Arc<driver::admission::Host>>,
+    /// The last look at the step pool, as the host's row shows it. Null before the first.
+    memory: tokio::sync::watch::Sender<Value>,
+    #[cfg(test)]
+    pub(crate) after_memory_sample: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     step_times: Arc<Mutex<driver::times::StepTimes>>,
     // Those that this program was built with.
     contracts: Mutex<Contracts>,
@@ -849,26 +856,31 @@ impl Lane {
         method: Method,
         processors: usize,
     ) -> Result<Self> {
+        // Also without a pool, so that turning it on later cannot stop the start.
+        let ram = driver::admission::physical_memory()?;
         Self::with_tools(
             cfg,
             method,
-            processors,
+            (processors, ram),
             #[cfg(unix)]
             crate::exec::apple::Host::default(),
         )
+    }
+    /// On a host with `ram` bytes of memory.
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_ram(cfg: Settings, ram: u64) -> Result<Self> {
+        Self::with_tools(cfg, Method::Rlimit, (2, ram), Default::default())
     }
     /// `apple` is asked for its tools here. One that has its answer starts no process.
     fn with_tools(
         cfg: Settings,
         method: Method,
-        processors: usize,
+        (processors, ram): (usize, u64),
         #[cfg(unix)] apple: crate::exec::apple::Host,
     ) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
         #[cfg(windows)]
         ensure!(cfg!(target_arch = "x86_64"), "tester requires Windows x64");
-        // Also without a pool, so that turning it on later cannot stop the start.
-        let ram = driver::admission::physical_memory()?;
         let followed = Arc::new(Followed::new(&cfg, ram, processors).map_err(anyhow::Error::msg)?);
         let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
         tracing::info!(check = %rustup.line(), "toolchain of the steps");
@@ -912,7 +924,7 @@ impl Lane {
         let shared = (cfg.scratch.as_deref())
             .map(|dir| format!("{:016x}", digest(dir.as_os_str().as_encoded_bytes())));
         let beside = format!(
-            "1 pool={} scratch={}",
+            "2 pool={} scratch={}",
             admission.is_some(),
             shared.as_deref().unwrap_or("none")
         );
@@ -932,15 +944,20 @@ impl Lane {
             before_startup_clear: Mutex::default(),
             #[cfg(test)]
             play: Mutex::default(),
+            #[cfg(test)]
+            disk_gib: Mutex::default(),
             cfg,
             admission,
+            memory: tokio::sync::watch::Sender::new(Value::Null),
+            #[cfg(test)]
+            after_memory_sample: Mutex::default(),
             step_times: Arc::new(Mutex::new(driver::times::StepTimes::default())),
             contracts: Mutex::new(build_contracts()?),
             packs: Default::default(),
         })
     }
     /// What two testers must have in common to work side by side in a roll: how they mark
-    /// their runs, whether a pool counts the steps, and where the scratch is. A change of any of
+    /// their runs and the commands that they lose, whether a pool counts the steps, and where the scratch is. A change of any of
     /// them waits until the earlier tester has ended. Without a pool the number of places
     /// does not matter: no run starts beside one that is held (`Line::held_back`).
     pub(crate) fn beside(&self) -> &str {
@@ -953,6 +970,29 @@ impl Lane {
         if let Some(check) = self.scratch_check() {
             tracing::info!(check = %check.line(), "scratch of the runs");
         }
+    }
+    /// Take the disk in memory that is mounted at the scratch directory off the pool, if it
+    /// is larger than the settings say: an earlier tester can have made it (hgl-ai#8186).
+    pub(crate) fn count_memory_disk(&self) -> Result<()> {
+        if self.admission.is_none() {
+            return Ok(());
+        }
+        let gib = self.memory_disk()?;
+        self.followed.mounted(gib).map_err(|e| {
+            anyhow::anyhow!("the disk in memory at the scratch directory has {gib} GiB: {e}")
+        })
+    }
+    #[cfg(test)]
+    fn memory_disk(&self) -> Result<u32> {
+        Ok(*self.disk_gib.lock().unwrap())
+    }
+    #[cfg(all(target_os = "macos", not(test)))]
+    fn memory_disk(&self) -> Result<u32> {
+        memory_disk::size(&self.cfg).context("cannot tell the size of the scratch disk in memory")
+    }
+    #[cfg(not(any(target_os = "macos", test)))]
+    fn memory_disk(&self) -> Result<u32> {
+        Ok(0)
     }
     /// Where the scratch of the runs is, if that is set.
     pub(crate) fn scratch_check(&self) -> Option<hgl_ai_kit::Check> {
@@ -1041,11 +1081,104 @@ impl Lane {
             tokio::task::spawn_blocking(move || pool.reread());
         }
     }
+    #[cfg(test)]
+    pub(crate) fn script_pool(&mut self) -> impl Fn(u64) + use<> {
+        self.admission
+            .as_mut()
+            .expect("a lane with a pool")
+            .script()
+    }
     /// The step pool takes steps from now on.
     pub(crate) fn open_pool(&self) {
         if let Some(pool) = &self.admission {
             pool.open();
         }
+    }
+    /// Look at the step pool, and log when its alarm begins and ends. Blocks.
+    pub(crate) fn look_at_memory(&self) {
+        let Some(pool) = &self.admission else {
+            return;
+        };
+        let rules = self.in_force_now().rules.clone();
+        let sampled = pool.memory();
+        #[cfg(test)]
+        let after = self.after_memory_sample.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(after) = after {
+            after();
+        }
+        // Keep the figures locked until the sample is published: a change during the look
+        // makes it stale, and the changed rules' own look replaces it.
+        let in_force = self.in_force_now();
+        if rules != in_force.rules {
+            return;
+        }
+        let now = match sampled {
+            Ok(memory) => {
+                if memory.rules != in_force.rules {
+                    return;
+                }
+                let now = memory.report(&self.cfg.host);
+                if !memory.holders.is_empty() {
+                    // Over time these say what share of the reservations is in use at once,
+                    // also where `count_percent` changes while steps run.
+                    tracing::info!(
+                        reserved = %now["reserved_bytes"],
+                        unscaled = %now["unscaled_bytes"],
+                        fixed = %now["fixed_bytes"],
+                        in_use = %now["in_use_bytes"],
+                        growth = %now["growth_bytes"],
+                        waiting = %now["waiting_steps"],
+                        count_percent = memory.rules.count_percent,
+                        "step memory"
+                    );
+                }
+                Some(now)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the memory of the step pool cannot be read");
+                None
+            }
+        };
+        let (now, turn) = driver::memory::follow(&self.memory.borrow(), now);
+        match turn {
+            Some(driver::memory::Turn::Begins) => {
+                tracing::warn!(fix = %now["fix"], "{}", now["alarm"])
+            }
+            Some(driver::memory::Turn::Ends) => {
+                tracing::info!("the alarm of the step memory is over")
+            }
+            None => {}
+        }
+        self.memory.send_replace(now);
+    }
+    pub(crate) fn memory(&self) -> tokio::sync::watch::Receiver<Value> {
+        self.memory.subscribe()
+    }
+    /// Whether a step waits too long for memory that is only reserved.
+    pub(crate) fn memory_check(&self) -> Option<hgl_ai_kit::Check> {
+        const NAME: &str = "step memory";
+        let now = self.memory.borrow().clone();
+        let size = |v: &Value| v.as_u64().map_or("-".into(), crate::cap::format_size);
+        now.is_object().then(|| match now["alarm"].as_str() {
+            Some(alarm) => {
+                hgl_ai_kit::Check::warn(NAME, alarm, now["fix"].as_str().unwrap_or_default())
+            }
+            None if now["unavailable"] == true => hgl_ai_kit::Check::warn(
+                NAME,
+                "the last look at the step pool failed",
+                "the tester's log says why",
+            ),
+            None => hgl_ai_kit::Check::ok(
+                NAME,
+                format!(
+                    "reserved {}, in use {}, waiting steps {}",
+                    size(&now["reserved_bytes"]),
+                    size(&now["in_use_bytes"]),
+                    now["waiting_steps"]
+                ),
+            ),
+        })
     }
     /// The step and failure figures in force by name, and the bytes of the pool, if there
     /// is one.
@@ -1540,7 +1673,7 @@ impl Lane {
         );
         Ok(Some(dir))
     }
-    fn attempt_dir(&self, r: &Value) -> Result<Option<PathBuf>> {
+    pub(crate) fn attempt_dir(&self, r: &Value) -> Result<Option<PathBuf>> {
         let id = field(r, "id")?;
         let generation = r["claims"].as_array().map_or(0, Vec::len);
         let mut suffix = PathBuf::from(id);
@@ -2756,7 +2889,7 @@ mod piece_tests {
             let lane = Lane::with_tools(
                 serde_json::from_value(cfg).unwrap(),
                 Method::Rlimit,
-                2,
+                (2, 64 << 30),
                 #[cfg(unix)]
                 crate::exec::apple::Host::with(Err("not looked for".into())),
             )

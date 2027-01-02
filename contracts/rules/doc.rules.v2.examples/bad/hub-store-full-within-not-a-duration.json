@@ -1,0 +1,5 @@
+{
+  "stall_limits": {
+    "hub_store_full_within": "6hours"
+  }
+}

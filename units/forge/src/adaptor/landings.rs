@@ -678,6 +678,7 @@ async fn close(
         repo,
         writer,
         settle_s: ingress.writes.settle_s(),
+        accepted: &ingress.comments,
     };
     let path = format!("{api}/pulls/{}", landed.pr);
     let pull = repo.get_opt("pull request", &path, MAX_JSON).await;
@@ -832,6 +833,7 @@ async fn settle_extra(
         repo,
         writer,
         settle_s: ingress.writes.settle_s(),
+        accepted: &ingress.comments,
     };
     comment_once(by, issue, &text, &marker, held.as_deref_mut()).await?;
     shut_issue(&turn, repo, writer, landed, issue, held).await?;
@@ -882,6 +884,7 @@ pub(super) struct By<'a> {
     pub writer: u64,
     /// So long a write with no answer can still arrive.
     pub settle_s: u32,
+    pub accepted: &'a comments::Accepted,
 }
 
 /// The text and then its marker, unless the adaptor has written that comment already. An
@@ -898,6 +901,7 @@ pub(super) async fn comment_once(
         repo,
         writer,
         settle_s,
+        accepted,
     } = by;
     let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
     let path = format!("{api}/issues/{number}/comments");
@@ -910,9 +914,9 @@ pub(super) async fn comment_once(
     let told = |row: &Value| row["user"]["id"] == writer && row["body"].as_str().is_some_and(ends);
     let on = (repo.repo.as_str(), number);
     if rows.iter().any(told) {
-        return comments::Record::confirm(hub, on, marker).await;
+        return comments::Record::confirm(hub, accepted, on, marker).await;
     }
-    let record = comments::Record::missing(hub, on, marker, read_at, settle_s).await?;
+    let record = comments::Record::missing(hub, accepted, on, marker, read_at, settle_s).await?;
     let Some(record) = record else {
         return Ok(());
     };

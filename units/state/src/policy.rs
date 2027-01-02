@@ -16,6 +16,12 @@ pub(super) struct Policy {
     pub lag_ms: i64,
     pub index_reads: usize,
     pub usual_bytes: usize,
+    /// Of one saved picture with its points, as it is stored.
+    pub picture_bytes: u64,
+    /// The events between two saves, and so about the most that a start reads.
+    pub save_events: u64,
+    /// The least time between two saves of one process.
+    pub save_minutes: u64,
 }
 
 impl Default for Policy {
@@ -34,6 +40,9 @@ impl Default for Policy {
             lag_ms: 100,
             index_reads: 64,
             usual_bytes: 512 * 1024,
+            picture_bytes: 1 << 30,
+            save_events: 1_000,
+            save_minutes: 10,
         }
     }
 }
@@ -44,6 +53,18 @@ impl Policy {
         let Some(state) = rules.get("state") else {
             return Ok(policy);
         };
+        // Before the contract's check, whose refusal names no key.
+        let within = |key: &str, default, limits: std::ops::RangeInclusive<u64>| {
+            let Some(v) = state.get(key) else {
+                return Ok(default);
+            };
+            let known = v.as_u64().filter(|n| limits.contains(n));
+            let (least, most) = limits.into_inner();
+            known.with_context(|| format!("state.{key} is {v}, and not from {least} to {most}"))
+        };
+        policy.picture_bytes = within("picture_bytes", policy.picture_bytes, 1 << 20..=1 << 40)?;
+        policy.save_events = within("save_events", policy.save_events, 1..=u32::MAX.into())?;
+        policy.save_minutes = within("save_minutes", policy.save_minutes, 0..=24 * 60)?;
         ensure!(
             schema::accepts("doc.rules.v2", &json!({"state":state})),
             "invalid state operating rules"
@@ -103,7 +124,8 @@ mod tests {
                     "usual_durations": 7, "beside_reads_per_second": 40, "rebuild_attempts": 3,
                     "event_keep_days": 4, "day_lines": 17, "day_bytes": 4096, "text_chars": 30,
                     "points": 2, "near": 11, "turn": 4, "lag_ms": 8, "index_reads": 3,
-                    "usual_bytes": 4096
+                    "usual_bytes": 4096, "picture_bytes": 2097152, "save_events": 5,
+                    "save_minutes": 0
                 }}),
             )
             .await
@@ -125,6 +147,9 @@ mod tests {
                 lag_ms: 8,
                 index_reads: 3,
                 usual_bytes: 4096,
+                picture_bytes: 2_097_152,
+                save_events: 5,
+                save_minutes: 0,
             }
         );
 
@@ -145,6 +170,36 @@ mod tests {
                 ..defaults
             }
         );
+    }
+
+    #[test]
+    fn the_limits_of_a_save_are_checked() {
+        let read = |state: Value| Policy::from_rules(&json!({"state":state}), Policy::default());
+        for (key, good, bad) in [
+            (
+                "picture_bytes",
+                [1 << 20, 1 << 40],
+                [(1 << 20) - 1, (1 << 40) + 1],
+            ),
+            (
+                "save_events",
+                [1, u64::from(u32::MAX)],
+                [0, u64::from(u32::MAX) + 1],
+            ),
+            ("save_minutes", [0, 1_440], [1_441, u64::MAX]),
+        ] {
+            for n in good {
+                assert!(read(json!({key: n})).is_ok(), "{key} {n}");
+            }
+            for n in bad {
+                let why = read(json!({key: n})).unwrap_err().to_string();
+                assert!(why.contains(key), "{why}");
+            }
+            for wrong in [json!("1"), json!(1.5), json!(-1), json!(null)] {
+                let why = read(json!({key: wrong})).unwrap_err().to_string();
+                assert!(why.contains(key), "{why}");
+            }
+        }
     }
 
     #[tokio::test]

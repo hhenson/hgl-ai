@@ -35,12 +35,15 @@ mod place;
 mod prepared;
 mod program;
 mod recovery;
+mod refusals;
 mod replies;
 mod repositories;
 mod requests;
 mod resume;
 mod role_service;
 mod routing;
+#[cfg(test)]
+mod scripted;
 mod seat;
 mod service;
 mod standby;
@@ -63,7 +66,7 @@ use hgl_ai_kit::{
 };
 pub use kit::tuning::Tuning;
 use leaving::{Leaving, Stop};
-use lock::{FileLock, Locks, SeatLock, Serving};
+use lock::{FileLock, Locks, SeatLock, Serving, TurnLock};
 pub use program::Program;
 use replies::Senders;
 use role_service::{Job, TurnOut};
@@ -149,7 +152,20 @@ pub struct Options {
     /// For tests: answers in place of `hgl-ai tree`. No host file can set it.
     #[serde(skip)]
     pub played_tree: Option<PlayedTree>,
+    /// For tests: answers in place of each other command that the bridge starts. With it
+    /// no turn has a process or a socket. No host file can set it.
+    #[serde(skip)]
+    pub played_command: Option<PlayedCommand>,
+    /// For tests: the user that the bridge runs as, in place of a lookup, which can ask a
+    /// name service through a socket. No host file can set it.
+    #[serde(skip)]
+    pub played_user: Option<String>,
 }
+
+/// What a command says, line by line, given its first word and its request, or why it did
+/// not start. That of `turn` may prepare, as a line to the turn's endpoint does. For Git
+/// and the probe of the formatter they are the program and its words.
+pub type PlayedCommand = Arc<dyn Fn(&str, &Value) -> std::io::Result<Vec<Value>> + Send + Sync>;
 
 /// The exit code and the result of an adaptor's `describe` or `usage`, given
 /// the bridge's host, the login and the command's words.
@@ -168,6 +184,10 @@ pub struct Login {
 }
 
 impl Options {
+    fn own_user(&self) -> Option<String> {
+        self.played_user.clone().or_else(own_user)
+    }
+
     pub fn load() -> kit::settings::Result<Self> {
         Self::load_from(&kit::settings::default_path()?)
     }
@@ -584,6 +604,24 @@ struct RunningTurn {
 }
 
 impl RunningTurn {
+    /// A turn of its own document, with no note.
+    #[cfg(test)]
+    fn played(id: &str, decision: mpsc::Sender<Value>) -> Self {
+        Self {
+            id: id.into(),
+            job: id.into(),
+            delivery: None,
+            more: Vec::new(),
+            topic: None,
+            claims: None,
+            login: Value::Null,
+            moved: false,
+            decision,
+            warning: Default::default(),
+            ending: false,
+        }
+    }
+
     fn deliveries(&self) -> impl Iterator<Item = &Delivery> {
         self.delivery.iter().chain(&self.more)
     }

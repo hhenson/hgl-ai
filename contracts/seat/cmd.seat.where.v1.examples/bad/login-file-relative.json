@@ -1,0 +1,26 @@
+{
+  "args": [
+    "--request",
+    "req.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "account": "agy-a",
+    "binding": {
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "number": 2
+    }
+  },
+  "result": {
+    "dir": "sessions/impl-demo-12.2",
+    "login_files": [
+      ".gemini/antigravity-cli/antigravity-oauth-token-unified"
+    ]
+  }
+}

@@ -8,6 +8,7 @@ mod delivery;
 mod fleet;
 mod hosts;
 mod late;
+mod pair;
 pub mod past;
 mod pipeline;
 mod policy;
@@ -23,6 +24,10 @@ mod thread;
 mod timeline;
 mod usual;
 
+#[cfg(test)]
+#[path = "../tests/support/forward.rs"]
+mod forward;
+
 use anyhow::{Context, Result, ensure};
 pub use beside::Round;
 use hgl_ai_kit::{
@@ -30,6 +35,7 @@ use hgl_ai_kit::{
     Unit, WayOutcome, clock::utc_stamp, hub::EVENTS,
 };
 pub use hosts::HostVersion;
+pub use pair::serve;
 use policy::Policy;
 pub use reading::BesideReads;
 use reading::Reading;
@@ -152,6 +158,8 @@ struct Event<'a> {
     request: Result<Option<requests::Request>, ()>,
     confirmed_ready: Option<PendingReady>,
     moved_comments: Vec<(u64, Task, Task)>,
+    // Those whose task was a guess until this event.
+    settled_comments: Vec<Comment>,
     // The review of a comment whose edit names neither it nor the pull request.
     parent: Option<u64>,
     // Progress of a build that is in `Picture::ended_builds`.
@@ -174,6 +182,7 @@ impl<'a> Event<'a> {
             request: Ok(None),
             confirmed_ready: None,
             moved_comments: Vec::new(),
+            settled_comments: Vec::new(),
             parent: None,
             over: false,
             far: false,
@@ -376,7 +385,7 @@ impl<'a> Event<'a> {
             "evt.bridge.seat" => {
                 b["binding"]["host"].is_null() || b["binding"]["host"] == b["host"]
             }
-            "evt.watcher.stall" if self.msg.env.v == 6 => valid_stall(b),
+            "evt.watcher.stall" if self.msg.env.v >= 6 => valid_stall(b),
             _ => true,
         }
     }
@@ -406,7 +415,8 @@ fn valid_tree(host: &str, tree: &Value) -> bool {
     }
     key == expected
 }
-// The reader checks of evt.watcher.stall.v6. The schema cannot make them.
+// The reader checks of evt.watcher.stall from v6 on. The schema cannot make them.
+// A kind has the same checks in each version that has it.
 fn valid_stall(b: &Value) -> bool {
     match text(&b["kind"]) {
         "version_drift" => {
@@ -432,6 +442,29 @@ fn valid_stall(b: &Value) -> bool {
                 .map(|task| (text(&task["repo"]), task["issue"].as_u64()))
                 .collect();
             b["turns"].as_u64() >= b["limit"]["turns"].as_u64() && distinct.len() == tasks.len()
+        }
+        "train_held" => {
+            let number = |field: &str| u128::from(b[field].as_u64().unwrap_or(0));
+            let members = rows(&b["members"]);
+            let distinct: BTreeSet<_> = members.iter().map(Value::as_u64).collect();
+            let (next, figure) = (number("next"), number("figure"));
+            // Only a figure of 0 holds a train whose next step takes no build.
+            distinct.len() == members.len()
+                && (figure == 0 || next > 0 && number("spent") + next > figure)
+        }
+        "bucket_size" => {
+            let size = |v: &Value| u128::from(v.as_u64().unwrap_or(0));
+            let limit = &b["limit"];
+            let past = match text(&limit["name"]) {
+                "bucket_keys" => size(&b["keys"]) > size(&limit["keys"]),
+                _ => size(&b["bytes"]) > size(&limit["gb"]) * 1_000_000_000,
+            };
+            past && size(&b["messages"]) >= size(&b["keys"])
+        }
+        "hub_store" => {
+            let largest = rows(&b["largest"]);
+            largest.len() <= 3
+                && largest.is_sorted_by(|a, b| a["bytes"].as_u64() >= b["bytes"].as_u64())
         }
         _ => true,
     }
@@ -1034,8 +1067,7 @@ impl Picture {
             return;
         };
         if e.b["kind"] == "comment-created" && self.guesses.remove(&(key.clone(), id)) {
-            let link = late::Link::Comment(key.0, key.1, id);
-            self.points.retain(|point| point.link != link);
+            self.drop_point((key, id));
         }
     }
     // The comment of an edit or a deletion that is the first event of it, and
@@ -1050,6 +1082,18 @@ impl Picture {
             self.through = e.msg.place.seq;
             return Ok(true);
         }
+        let folded = self.fold_new(hub, e, reading).await?;
+        if folded {
+            reading.fold_one();
+        }
+        Ok(folded)
+    }
+    async fn fold_new(
+        &mut self,
+        hub: &dyn Hub,
+        e: &mut Event<'_>,
+        reading: &Reading,
+    ) -> Result<bool> {
         self.find_comment_pr(e);
         self.keep_point(e, reading.policy.points);
         self.guesses.extend(self.guess(e));
@@ -1117,9 +1161,10 @@ impl Picture {
         if let Some(t) = e.task() {
             tasks.insert(t);
         }
-        // The record of a close names the question alone. Its tasks are those
-        // that wait on it.
-        if let Some(ask) = tasks::closed_ask(e) {
+        // A close names the question alone, an answer the task that asked it, and
+        // the coordinator's decision one task that waits.
+        // Each task that waits on the question is changed by its end.
+        if let Some(ask) = tasks::ended_ask(e) {
             tasks.extend(
                 self.work
                     .iter()
@@ -1139,6 +1184,9 @@ impl Picture {
             )
         {
             tasks.insert(t);
+        }
+        for comment in std::mem::take(&mut e.settled_comments) {
+            self.drop_point(comment);
         }
         // Progress can identify a waiting task even if the result did
         // not name an issue. Reconcile those waits when an ownerless
@@ -1692,6 +1740,10 @@ async fn replay(
     // If it rejects a discovered link, discard the provisional picture and
     // discover again. Each such pass removes at least one event permanently
     // from this replay. No rows are published until the links agree.
+    // Only the fold knows the task of a review too. Where that moves a comment
+    // that came first, fold once more with the comment's task known from its
+    // first event. A pass that changes the events finds those tasks again.
+    let mut owners = BTreeMap::new();
     let mut looked = before.is_some() || picture.writer == 0;
     let mut over = BTreeMap::<u64, BTreeSet<(String, String)>>::new();
     let left_out = decisions.iter().filter(|(_, (take, ..))| !take);
@@ -1700,6 +1752,8 @@ async fn replay(
         .collect();
     picture.skipped_ends.clone_from(&skipped_ends);
     loop {
+        picture.table.foresee(std::mem::take(&mut owners));
+        let mut found = BTreeMap::new();
         let mut heads = pipeline::Heads::default();
         let mut ids = BTreeSet::new();
         for (n, (at, msg, applied, _)) in history.iter().enumerate() {
@@ -1727,6 +1781,10 @@ async fn replay(
                     *applied = false;
                     rediscover |= event.pr().is_some() && event.task().is_some();
                     excluded.insert(msg.env.id.clone(), event.folded);
+                    continue;
+                }
+                for (comment, task) in picture.table.found_owners(&event) {
+                    found.entry(comment).or_insert(task);
                 }
             } else {
                 // Keep the original wire available for the unit's aside.
@@ -1736,7 +1794,10 @@ async fn replay(
                 }
             }
         }
-        if !rediscover {
+        if !rediscover && !found.is_empty() {
+            owners = picture.table.foreseen().clone();
+            owners.append(&mut found);
+        } else if !rediscover {
             // Only the writer adds to the index, and once in a read.
             if std::mem::replace(&mut looked, true) {
                 break;
@@ -2090,28 +2151,48 @@ pub struct Projector(Arc<Inner>);
 struct Inner {
     slot: Mutex<Option<Picture>>,
     reading: Reading,
-    every: saved::Every,
+    /// When the last save ended, also one that failed.
+    saved_at: std::sync::Mutex<Option<hgl_ai_kit::Time>>,
     policy: std::sync::Mutex<(Option<Policy>, bool)>,
+    /// Held over a read of the rules, so that an older one cannot replace a newer one.
+    refresh: Mutex<()>,
     // What came of the event that was handled before the service took it.
     ahead: std::sync::Mutex<Option<(Place, String, Handled)>>,
 }
 
 impl Projector {
-    /// Save the picture after each `events` more, in place of the usual number.
+    /// Save the picture after each `events` more, however soon that is, in place of the
+    /// usual number and time. The rules go before both.
     pub fn saving_every(events: u64) -> Self {
+        Self::saving(Reading::default(), events)
+    }
+
+    fn saving(mut reading: Reading, events: u64) -> Self {
+        reading.policy.save_events = events;
+        reading.policy.save_minutes = 0;
         Self(Arc::new(Inner {
-            every: saved::Every(events),
+            reading,
             ..Default::default()
         }))
     }
 
+    /// Save a picture of at most `bytes` with its points, in place of the usual number. The
+    /// rules go before it.
+    pub fn within(mut self, bytes: u64) -> Self {
+        let inner = Arc::get_mut(&mut self.0).expect("a new projector is not shared");
+        inner.reading.policy.picture_bytes = bytes;
+        self
+    }
+
+    /// How many events this instance has folded, without those that it refused or had already.
+    /// A fold of the whole history counts each again.
+    pub fn folds(&self) -> u64 {
+        self.0.reading.folds()
+    }
+
     /// As [`Projector::saving_every`], for a build whose fold is named `fold`.
     pub fn saving_as(fold: &str, events: u64) -> Self {
-        Self(Arc::new(Inner {
-            every: saved::Every(events),
-            reading: Reading::of(saved::Fold(fold.into())),
-            ..Default::default()
-        }))
+        Self::saving(Reading::of(saved::Fold(fold.into())), events)
     }
 
     /// With the settings of the service: the durations that `doc.state.usual` shows,
@@ -2156,9 +2237,9 @@ impl Projector {
     }
 
     // One snapshot for the operation, including its replay, publication and save.
-    // Call with the picture lock held so an older read cannot replace a newer one.
     async fn limits(&self, hub: &dyn Hub, refresh: bool) -> Reading {
         let mut reading = self.0.reading.clone();
+        let _one = self.0.refresh.lock().await;
         let (cached, retry) = *self
             .0
             .policy
@@ -2190,6 +2271,7 @@ impl Projector {
             reading.beside_reads = Some(policy.beside);
         }
         reading.policy = policy;
+        reading.pace(policy.beside);
         reading
     }
 
@@ -2222,7 +2304,10 @@ impl Projector {
         let mut slot = self.0.slot.lock().await;
         let reading = self.limits(hub, true).await;
         let reading = &reading;
-        let mut picture = restore(hub, None, None, reading).await?;
+        let mut picture = match slot.take() {
+            Some(p) if p.writer == 0 => beside::take_over(hub, p, reading).await?,
+            _ => restore(hub, None, None, reading).await?,
+        };
         Self::publish_picture(hub, &mut picture, reading, None, None).await?;
         picture.resave |= picture.through > picture.saved_through;
         self.save(hub, &mut picture, reading).await;
@@ -2230,14 +2315,32 @@ impl Projector {
         Ok(())
     }
 
+    /// Whether a save may begin, for `picture` that has a reason for one or `first`. Each
+    /// writes what changed, so they keep a time apart. The first of a process waits for
+    /// nothing: a start that read much must not do that again.
+    fn is_due(&self, hub: &dyn Hub, picture: &Picture, first: bool, reading: &Reading) -> bool {
+        let policy = reading.policy;
+        let enough = picture.entries >= picture.saved + policy.save_events;
+        let apart = chrono::Duration::minutes(policy.save_minutes as i64);
+        (first || picture.resave || enough)
+            && self
+                .saved_at()
+                .is_none_or(|at| hub.clock().now() >= at + apart)
+    }
+    fn saved_at(&self) -> std::sync::MutexGuard<'_, Option<hgl_ai_kit::Time>> {
+        let at = self.0.saved_at.lock();
+        at.unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     // A picture that is not saved costs time at the next start, and no more.
     async fn save(&self, hub: &dyn Hub, picture: &mut Picture, reading: &Reading) {
-        let due = picture.resave || picture.entries >= picture.saved + self.0.every.0;
+        let due = self.is_due(hub, picture, false, reading);
         self.0.reading.unsettled(picture.unsettled.filter(|_| due));
         if !due || picture.unsettled.is_some() {
             return;
         }
         let failed = saved::save(hub, picture, reading).await.err();
+        *self.saved_at() = Some(hub.clock().now());
         // Also after a failure: the next try is as many events later.
         picture.saved = picture.entries;
         if failed.is_none() {
@@ -2258,6 +2361,7 @@ impl Projector {
             && p.fleet.requests.late_source(&event).is_none()
             && !p.table.needs_discovery(&event)
             && p.finds_comment(&event).is_none()
+            && p.finds_owners(msg).is_empty()
     }
 
     /// Handle an event that needs more than one fold before the service takes
@@ -2596,27 +2700,41 @@ pub async fn start_with(
     hub: Arc<dyn Hub>,
     projector: Projector,
 ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Running> {
-    let reading = &projector.0.reading;
-    reading.begin();
-    let (gated, gate) = reading::gate(hub.clone(), projector.clone());
+    let (running, gate) = listen(hub.clone(), &projector, false).await?;
+    let start = async {
+        projector.load(hub.as_ref()).await.map_err(start_error)?;
+        open_listener(hub.as_ref(), &projector, &gate).await
+    };
+    if let Err(e) = start.await {
+        let _ = running.stop().await;
+        return Err(e);
+    }
+    Ok(running)
+}
+
+async fn listen(
+    hub: Arc<dyn Hub>,
+    projector: &Projector,
+    standby: bool,
+) -> hgl_ai_kit::hub::Result<(hgl_ai_kit::Running, reading::Gate)> {
+    projector.0.reading.begin(hub.clock(), standby);
+    let (gated, gate) = reading::gate(hub, projector.clone(), standby);
     let running = Service::new("state", env!("CARGO_PKG_VERSION"), gated)
         .consume(&schema::events())
         .override_versions(&[1, 2])
         .ways(command::WAYS)
         .start(projector.clone())
         .await?;
-    let loaded = projector.load(hub.as_ref()).await;
-    reading.end();
-    let opened = match loaded {
-        Ok(()) => gate.open(hub.as_ref()).await,
-        Err(e) => Err(start_error(e)),
-    };
-    if let Err(e) = opened {
-        // The first failure is the one to report.
-        let _ = running.stop().await;
-        return Err(e);
-    }
-    Ok(running)
+    Ok((running, gate))
+}
+
+async fn open_listener(
+    hub: &dyn Hub,
+    projector: &Projector,
+    gate: &reading::Gate,
+) -> hgl_ai_kit::hub::Result<()> {
+    projector.0.reading.end();
+    gate.open(hub).await
 }
 fn start_error(e: anyhow::Error) -> HubError {
     e.downcast::<HubError>()

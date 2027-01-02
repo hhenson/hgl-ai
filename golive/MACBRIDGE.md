@@ -19,11 +19,12 @@ Only HUB has an operator key.
        sudo -H -u BUILD sh BUILDHOME/golive/macbridge.sh pack SET |
          sudo -H -u SEAT sh SEATHOME/golive/macbridge.sh put set NAME
 
-   The seat's set includes the `builder` and `tester` programs, for `hgl-ai build log` and
-   `hgl-ai test log` in a turn. `build` takes them from SET if they are in its
-   `bin`, else it builds them, and then `VERSIONS` must name them. The seat
-   gets no service, setting or credential of either, and the relay serves a
-   worker the logs of its own task alone. A set without one of them is refused with its name.
+   The `VERSIONS` of the set of `mac.sh` must name `builder`, `tester` and `forge`.
+   `build` takes each client from SET if present in its `bin`, else builds it.
+   In a turn the relay serves `hgl-ai build log` and `hgl-ai test log` for the
+   worker's own task and `hgl-ai issues find` and `hgl-ai issues show` through
+   the forge client. These clients need no service, setting or credential on
+   the seat. A set missing any of the three is refused by name.
 
 3. On a **new** seat only, pipe the bridge credential from HUB directly to
    `sh macbridge.sh put cred` as SEAT. Feed a read-only Git configuration with
@@ -73,7 +74,7 @@ edit replaces the peer's review offers.
 | `codex-h-hn-mac192` | `codex-h-hn` in matching GPT offers, including review and impl | `ed531c3480fa` | all, week 98% |
 | `agy-mac192` | `agy-linux192` in Gemini review offers | `906e1adabbc4` | gemini, 5h 97%, week 95% |
 
-Each starts with two workers. The hub uses one guard per offered model.
+Each starts with two workers. The hub uses one guard per distinct matching model.
 Codex can report both `all` windows. A weekly guard needs only `week`.
 Set `MAC_CODEX_5H` to require a five-hour bucket too. Override defaults with
 `MAC_HOST`, `MAC_{AGY,CODEX}_{LOGIN,PRINT,WORKERS,WEEK,5H}`,
@@ -131,12 +132,18 @@ For Linux rolls, feed `sh account.sh KIND LOGIN table NEWSET` to the
 installer's stage once per installed kind. The installer keeps every
 login and the native Agy selection. Use the same set as the other programs.
 
-For a new Mac set, repeat build, pack and put set under a fresh name. HUB holds,
+For a paired bridge, `check` shows the running slot or both during handover.
+HUB holds the host and SEAT runs `add` directly for an adaptor change.
+If the bridge program differs, deploy rolls it first. The pair runs from
+`units/bridge/bin/bridge` beside the homes. `stop` reports the running slots
+and leaves them to deploy.
+
+For a new Mac set with the bootstrap job, repeat build, pack and put set under a fresh name. HUB holds,
 SEAT runs `sh macbridge.sh stop`, then `sh macbridge.sh add sets/NEW codex`
 with an installed CLI. Check both registrations before HUB releases.
 Both sign-ins survive. Roll back the same way with a set containing both
-adaptors, `builder` and `tester`. This `account.sh` refuses an older set
-without the two. To go back to one, put its own `account.sh` back first.
+adaptors, `builder`, `tester` and `forge`. To go back to a set missing a client,
+put its own `account.sh` back first.
 A bridge from before hgl-ai#5684 reads only the host file's tables, not
 `bridge/logins/*.toml`. After going back to one, a login first signed in under
 the new set is missing, and one of the tables that was removed is registered again.
@@ -154,8 +161,10 @@ CARGO_TARGET_DIR, run `hgl-ai cap 16G --time 30m -- sh golive/bench-macbridge.sh
 The bench builds real units with optimizations off, stages and signs in
 with the installer, runs bridge health, rolls and checks Agy and two Codex logins.
 It plays launchd, Git transport, the Linux installer, operator and vendor
-CLIs. It checks the help of `build` and `test` on the seat, and that a set without
-either is refused. No log is fetched: that needs a real turn after the roll.
+CLIs. It checks the help of `build` and `test` on the seat, both issues commands
+with a local relay, and refusal of a set missing any client. It plays both
+bridge slots, their handover and an adaptor add. Fetch a log and check both
+issues commands in a real turn after the roll.
 It checks review and coding work and the final seat result for each.
 No live provider, forge push, NATS or coordinator receipt is involved.
 

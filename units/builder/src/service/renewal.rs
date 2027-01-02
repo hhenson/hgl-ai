@@ -219,6 +219,7 @@ impl Worker {
         way: &str,
         id: String,
     ) -> Result<Reply> {
+        ensure!(old["purpose"] != "main", "ask for a new main batch");
         // One revision decides whether another build may start: a fence of the tester can come
         // at any time, and is no leave for that. Only a placed Ready gets one.
         let now = match old["ready_placement"].is_string() {
@@ -284,7 +285,7 @@ impl Worker {
             {
                 bail!(superseded::reason(&by));
             }
-            self.stamp(h.as_ref(), &mut r).await?;
+            self.stamp_asked(h.as_ref(), m, &mut r).await?;
         }
         if known {
             // Submitted again as it is.

@@ -4,6 +4,8 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::Arc;
@@ -13,7 +15,7 @@ use futures::StreamExt;
 use hgl_ai_kit::clock::utc_stamp;
 use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
 use hgl_ai_kit::testing::{
-    hub_process::OwnedDir,
+    hub_process::{HubOptions, OwnedDir, TestHub},
     layout::{LaidOut, Layout},
 };
 use hgl_ai_kit::{Draft, Hub, UtcClock};
@@ -238,9 +240,9 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
         delivery.ack().await.unwrap();
         let msg = delivery.message.unwrap();
         assert_eq!(msg.env.kind, "evt.watcher.stall");
-        assert_eq!(msg.env.v, 2);
+        assert_eq!(msg.env.v, 9);
         assert!(
-            schema::accepts("evt.watcher.stall.v2", &msg.body),
+            schema::accepts("evt.watcher.stall.v9", &msg.body),
             "invalid stall body: {}",
             msg.body
         );
@@ -338,4 +340,90 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
     assert_eq!(ledger::load(&watcher_hub).await.unwrap().0, large);
     let parts = watcher_hub.doc_keys("doc.watcher.ledger.").await.unwrap();
     assert!(parts.is_empty(), "{parts:?}");
+}
+
+/// Send `payload` to `subject` over the plain protocol, and give the first line of the reply
+/// and its text. The kit's hub needs the whole layout, and this one is a store alone.
+fn ask(hub: &TestHub, subject: &str, payload: &[u8]) -> String {
+    let mut socket = TcpStream::connect(("127.0.0.1", hub.port())).unwrap();
+    let head = format!(
+        "CONNECT {{\"verbose\":false}}\r\nSUB reply 1\r\nPUB {subject} reply {}\r\n",
+        payload.len()
+    );
+    socket
+        .write_all(&[head.as_bytes(), payload, b"\r\n"].concat())
+        .unwrap();
+    let mut lines = BufReader::new(socket).lines();
+    lines
+        .by_ref()
+        .map(Result::unwrap)
+        .find(|line| line.starts_with("MSG reply"))
+        .expect("a reply");
+    lines.next().unwrap().unwrap()
+}
+
+/// The figures of a real hub's monitor port: a store over its first share is in the check,
+/// with the stream that fills it, and health states both stores.
+#[tokio::test]
+async fn a_real_hubs_store_over_its_share_is_in_the_check() {
+    let layout = Layout::built().unwrap();
+    let live = LaidOut::start(&layout, &["watcher", "rules"]).await;
+    let rules = live.connect("rules", Arc::new(UtcClock)).await.unwrap();
+    rules
+        .doc_create("doc.rules.rules", json!({}))
+        .await
+        .unwrap();
+    let full = HubOptions::flags()
+        .conf_snippet(
+            "http: \"127.0.0.1:-1\"\njetstream { max_file_store: 1000000, max_memory_store: 1000000 }\n",
+        )
+        .start();
+    let stream = json!({"name": "BIG", "subjects": ["big"], "storage": "file"}).to_string();
+    let made = ask(&full, "$JS.API.STREAM.CREATE.BIG", stream.as_bytes());
+    assert!(!made.contains("error"), "{made}");
+    let stored = ask(&full, "big", &[b'x'; 750_000]);
+    assert!(stored.contains("\"seq\":1"), "{stored}");
+
+    let ports = fs::read_dir(full.ports_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "ports"))
+        .unwrap();
+    let ports: Value = serde_json::from_slice(&fs::read(ports).unwrap()).unwrap();
+    let monitor = ports["monitoring"][0].as_str().unwrap();
+    let monitor = monitor.strip_prefix("http://").unwrap();
+
+    let dir = OwnedDir::new("watcher-store").unwrap();
+    let cred = dir.path().join("watcher.creds");
+    fs::write(&cred, live.credential("watcher").render()).unwrap();
+    let settings = dir.path().join("settings.toml");
+    fs::write(
+        &settings,
+        format!(
+            "[watcher.hub]\nurl = {:?}\ncredential = {cred:?}\n[hub_store]\nmonitor = {monitor:?}\n",
+            live.url(),
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(program());
+        command.env("HGL_AI_HOST_FILE", &settings).args(args);
+        command.output().unwrap()
+    };
+    let check = run(&["--json", "check"]);
+    assert_eq!(check.status.code(), Some(1), "{check:?}");
+    let stalls: Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(stalls.as_array().map(Vec::len), Some(1), "{stalls}");
+    let stall = &stalls[0];
+    assert!(schema::accepts("evt.watcher.stall.v9", stall), "{stall}");
+    assert_eq!(stall["kind"], "hub_store");
+    assert_eq!(stall["store"], "file");
+    assert_eq!(stall["level"], "high");
+    assert_eq!(stall["limit_bytes"], 1_000_000);
+    assert_eq!(stall["largest"][0]["stream"], "BIG");
+    assert_eq!(stall["largest"][0]["bytes"], stall["used_bytes"]);
+
+    let health = run(&["health"]);
+    let text = String::from_utf8(health.stdout).unwrap();
+    assert!(text.contains("memory 0% of 1.0 MB used"), "{text}");
 }

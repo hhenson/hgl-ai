@@ -40,7 +40,7 @@ pub struct Work {
     pub prior: BTreeMap<String, u64>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct History {
     pub last_number: u64,
     pub(crate) written: BTreeMap<u64, Binding>,
@@ -153,6 +153,16 @@ pub(crate) fn turn_task(body: &serde_json::Value) -> serde_json::Result<Task> {
     serde_json::from_value(task.clone())
 }
 
+/// The entries of this task's workers, which lie together. Each task in hand asks for
+/// its own, so a walk over all of them costs the square of what is open (#8273).
+pub(crate) fn of_task<'a, T>(
+    all: &'a BTreeMap<Worker, T>,
+    task: &'a Task,
+) -> impl Iterator<Item = (&'a Worker, &'a T)> {
+    all.range(task.worker("")..)
+        .take_while(move |(w, _)| w.task == *task)
+}
+
 impl Snapshot {
     pub fn seat(&mut self, doc: serde_json::Value) -> anyhow::Result<()> {
         self.read(&doc)
@@ -187,6 +197,27 @@ impl Snapshot {
         let workers = one.workers.iter().filter(|(w, _)| w.task == *task);
         self.workers
             .extend(workers.map(|(w, h)| (w.clone(), h.clone())));
+    }
+
+    /// The labels of this task and its workers alone: all that its review's claims go
+    /// by of a snapshot.
+    pub(crate) fn alone(&self, task: &Task) -> Self {
+        let labels = self.labels.get_key_value(task);
+        let workers = of_task(&self.workers, task);
+        Self {
+            labels: labels
+                .map(|(t, l)| (t.clone(), l.clone()))
+                .into_iter()
+                .collect(),
+            workers: workers.map(|(w, h)| (w.clone(), h.clone())).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether [`Self::alone`] gives this.
+    pub(crate) fn is_alone(&self, task: &Task, one: &Self) -> bool {
+        self.labels.get(task) == one.labels.get(task)
+            && of_task(&self.workers, task).eq(&one.workers)
     }
 
     fn hold(
@@ -323,7 +354,8 @@ impl Snapshot {
     /// A worker of an earlier lifetime holds nothing of this one. Its bridge
     /// may not have cleared it yet. `again`: this is not the task's first.
     pub(crate) fn set_aside(&mut self, task: &Task, prior: &BTreeMap<String, u64>, again: bool) {
-        for (w, h) in self.workers.iter_mut().filter(|(w, _)| w.task == *task) {
+        let own = self.workers.range_mut(task.worker("")..);
+        for (w, h) in own.take_while(|(w, _)| w.task == *task) {
             h.again = again;
             if !h.cleared
                 && prior
@@ -355,8 +387,7 @@ impl Snapshot {
     /// on: a worker of it asked, or a question of any seat holds it. A worker
     /// whose document cannot be read is in doubt, and so at work.
     pub(crate) fn waits_for_owner(&self, task: &Task) -> bool {
-        let own = self.workers.iter();
-        let own = own.filter(|(w, h)| w.task == *task && !h.cleared);
+        let own = of_task(&self.workers, task).filter(|(_, h)| !h.cleared);
         let mut asks = self.asked.contains(task);
         for (_, h) in own {
             asks |= h.asks_owner;
@@ -367,9 +398,9 @@ impl Snapshot {
     /// Whether a worker of the task runs a turn, waits for a build, a test run or
     /// a helper, or is about to be bound.
     pub(crate) fn at_work(&self, task: &Task) -> bool {
-        let mut own = self.workers.iter().filter(|(w, _)| w.task == *task);
+        let mut own = of_task(&self.workers, task);
         own.any(|(w, h)| !h.cleared && (h.busy || self.ask_open(w)))
-            || self.pending.keys().any(|w| w.task == *task)
+            || of_task(&self.pending, task).next().is_some()
     }
 
     /// The tasks with a worker bound or about to be. The implementor's binding
