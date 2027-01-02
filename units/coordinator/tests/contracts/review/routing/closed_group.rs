@@ -254,7 +254,8 @@ async fn a_look_is_not_put_off_for_ever() {
 }
 
 /// The lander refuses each change of a group that is on main already. That says
-/// nothing of the other changes, unless it names a main that is new.
+/// nothing of the other changes, unless it names a main that is new — and even
+/// then only the tasks waiting on `main` are routed.
 #[tokio::test]
 async fn a_refusal_looks_at_the_others_only_for_a_new_main() {
     let open = Open::new(10, 1).await;
@@ -270,7 +271,43 @@ async fn a_refusal_looks_at_the_others_only_for_a_new_main() {
         assert!(others.count() <= 1, "{n}: {rows:?}");
     }
     let (_, rows) = open.handled(&refused(1010, FIRST, &"b".repeat(40))).await;
-    assert_eq!(rows.range(FIRST..QUEUED).count(), 10, "{rows:?}");
+    let routed: Vec<_> = rows.range(FIRST..QUEUED).copied().collect();
+    assert_eq!(routed, (FIRST..FIRST + 5).collect::<Vec<_>>(), "{rows:?}");
+}
+
+/// "refused: already on main" with a new main routes only tasks waiting on main,
+/// leaving unrelated open reviews and queued tasks untouched.
+#[tokio::test]
+async fn already_on_main_refusal_routes_only_main_waiters() {
+    let open = Open::new(20, 30).await;
+    let already = |seq: u64, issue: u64, main: &str| {
+        let mut m = super::sendbacks::refused(seq, "BLOCKED", "blocked");
+        m.env.about.as_mut().unwrap().pr = Some(issue + PULLS);
+        m.body["main"] = json!(main);
+        m.body["line"] = json!("already on main");
+        m
+    };
+    // Close FIRST so its late "already on main" refusal has no open own task to route.
+    for m in open.closed(990, FIRST) {
+        open.handled(&m).await;
+    }
+    // With no task waiting on main, a new main routes nothing.
+    let (_, rows) = open.handled(&already(1000, FIRST, &"c".repeat(40))).await;
+    assert_eq!(open.judged(), [0, 0, 0, 0]);
+    assert!(rows.range(FIRST + 1..QUEUED).next().is_none(), "{rows:?}");
+
+    // Give FIRST + 2 a refusal on the current main so it waits on main.
+    let mut waiter = super::sendbacks::refused(1001, "WAIT", "blocked");
+    waiter.env.about.as_mut().unwrap().pr = Some(FIRST + 2 + PULLS);
+    waiter.body["main"] = json!("c".repeat(40));
+    open.handled(&waiter).await;
+
+    // A later "already on main" naming a newer main routes only FIRST + 2.
+    let (_, rows) = open.handled(&already(1002, FIRST, &"d".repeat(40))).await;
+    assert_eq!(open.judged()[..3], [1, 1, 0]);
+    let reviews: Vec<_> = rows.range(FIRST + 1..QUEUED).copied().collect();
+    assert_eq!(reviews, [FIRST + 2], "{rows:?}");
+    assert_eq!(open.d.kept.touch_check().detail, "none");
 }
 
 /// A rule about places alone is the same as an end. Any other rule is for each review.
@@ -370,8 +407,13 @@ async fn a_copy_of_the_last_end_does_not_put_the_look_off() {
 async fn a_round_between_two_ends_takes_over_their_reviews() {
     for round in [false, true] {
         let open = Open::new(10, 3).await;
+        // FIRST + 1 waits on main; FIRST + 9 waits for room; the rest wait on neither.
+        let mut waiter = super::sendbacks::refused(999, "WAIT", "blocked");
+        waiter.env.about.as_mut().unwrap().pr = Some(FIRST + 1 + PULLS);
+        waiter.body["main"] = json!(MAIN);
+        open.handled(&waiter).await;
         upgrade(&open.p, 1000);
-        // Main moved with the first, which is for each review of the repository.
+        // Main moved with the first, which owes a pass over main waiters and room waiters.
         let mut landed = event("lander/evt.lander.landed.v1.examples/ok/by-rules", 0);
         let about = landed.env.about.as_mut().unwrap();
         about.repo = Some("demo".into());
@@ -398,8 +440,13 @@ async fn a_round_between_two_ends_takes_over_their_reviews() {
             open.handled(m).await;
         }
         let (_, rows) = open.handled(&last).await;
-        let reviews = rows.range(FIRST + 1..QUEUED).count();
-        assert_eq!(reviews, if round { 0 } else { 9 }, "{round}: {rows:?}");
+        let reviews: Vec<_> = rows.range(FIRST + 1..QUEUED).copied().collect();
+        let expected = if round {
+            vec![]
+        } else {
+            vec![FIRST + 1, FIRST + 9]
+        };
+        assert_eq!(reviews, expected, "{round}: {rows:?}");
         assert!(!open.of_kind("note.assign").is_empty());
     }
 }

@@ -43,6 +43,20 @@ pub(super) fn item(task: &Task) -> Key {
 }
 
 impl Row {
+    /// Whether a moved `main` of this row's repository can change its route.
+    pub(super) fn waits_for_main(&self) -> bool {
+        if self.work.ended || self.review.step.is_none() {
+            return false;
+        }
+        let Some(now) = self.review.visit() else {
+            return false;
+        };
+        self.review.unmergeable().is_some()
+            || self.proofs.has_review_receipt(now.pr)
+            || self.refusals.has_ended(&now)
+            || self.routing.land_waits_for_main(&now)
+    }
+
     pub(super) fn waits(&self) -> BTreeSet<Key> {
         let mut keys = BTreeSet::from([Key::any_rule(), Key::Fold(self.task.clone())]);
         let has_review = self.review.step.is_some() || self.has_pin_correction();
@@ -67,7 +81,10 @@ impl Row {
             keys.insert(Key::Rules("start_labels".into()));
             keys.insert(Key::Rules(format!("start_labels.{}", self.task.repo)));
         }
-        if has_review {
+        if self.review.step.is_some() {
+            keys.insert(Key::Rules(format!("lander.hold_labels.{}", self.task.repo)));
+        }
+        if self.waits_for_main() {
             keys.insert(Key::Main(self.task.repo.clone()));
         }
         if admission_wait || self.repo_full || waits_place || self.routing.waits_for_a_rule() {
@@ -297,7 +314,10 @@ pub(super) fn rule_keys(changed: &[String]) -> BTreeSet<Key> {
                 }
             },
             "lander" => match field {
-                Some(("hold_labels" | "group_conflict", Some(repo))) if !repo.is_empty() => {
+                Some(("hold_labels", Some(repo))) if !repo.is_empty() => {
+                    keys.insert(Key::Rules(format!("lander.hold_labels.{repo}")));
+                }
+                Some(("group_conflict", Some(repo))) if !repo.is_empty() => {
                     keys.insert(Key::Main(repo.into()));
                 }
                 Some((sub, _)) if NO_TASK_LANDER.contains(&sub) => {}

@@ -1654,6 +1654,12 @@ async fn five_moves_for_sixty_waiting_changes() {
     let (p, _, ctx, _answering) = answered().await;
     let d = service();
     sixty_waiting(&p, &ctx, &d, "ordinary").await;
+    // Task 101 (PR 201) waits for a moved main; the other 59 queued changes do not.
+    let mut waiter = sendbacks::refused(900, "WAIT", "blocked");
+    waiter.env.about.as_mut().unwrap().pr = Some(201);
+    waiter.body["main"] = json!("a".repeat(40));
+    inject(&p, &mut waiter);
+    assert_eq!(d.handle(&ctx, &waiter).await, Handled::Done);
     let mut backlog = Vec::new();
     for tip in 1..=5 {
         for n in 0..60 {
@@ -1684,7 +1690,8 @@ async fn five_moves_for_sixty_waiting_changes() {
         );
         match index {
             0..240 => assert_eq!(main_reads(&calls), 1),
-            240 => assert_eq!(main_reads(&calls), 61),
+            // 1 prepare + 1 own PR 200 + 2 for PR 201 (refused waiter renewing on the new main).
+            240 => assert_eq!(main_reads(&calls), 4),
             _ => assert_eq!(main_reads(&calls), 2),
         }
         total += calls.len();
@@ -1840,19 +1847,17 @@ async fn live_rules_during_sixty_reviews() {
         let old = ctx.hub.doc_get(key).await.unwrap().unwrap().revision.0;
         let prior = decisions(&p, "escalate").len();
         let (counting, calls) = altered::counted(&ctx);
-        let mut m = status(1000, MAIN);
-        m.env.about.as_mut().unwrap().pr = Some(200);
-        m.body["pr"] = json!(200);
+        let mut m = changed(1000);
+        m.body["keys"] = json!(["review"]);
         inject(&p, &mut m);
-        // The first main read prepares the write. Task 31 has its rules
-        // in hand when its main read starts.
-        let gates: Vec<_> = (0..32)
+        // Task 31 has its rules in hand when its main read starts.
+        let gates: Vec<_> = (0..31)
             .map(|_| p.hub.gate("get:doc.coordinator.main.demo"))
             .collect();
         let edit = async {
             for (i, gate) in gates.into_iter().enumerate() {
                 gate.reached().await;
-                if i == 31 {
+                if i == 30 {
                     revise(&p, "rules", key, |r| {
                         if review {
                             r["review"]["rule"][0]["id"] = json!("after");
@@ -1882,7 +1887,7 @@ async fn live_rules_during_sixty_reviews() {
             .iter()
             .filter(|c| *c == "doc_get doc.coordinator.main.demo")
             .count();
-        assert_eq!(attempts, 61 + usize::from(review));
+        assert_eq!(attempts, 60 + usize::from(review));
         let all = decisions(&p, "escalate");
         let pass = &all[prior..];
         assert_eq!(pass.len(), 60);

@@ -32,8 +32,8 @@ pub(super) struct Look {
     all: bool,
     /// Those that wait for a place, which an end can give.
     pub(super) waiting: bool,
-    /// Each of these repositories.
-    repos: BTreeSet<String>,
+    /// Repositories whose `main` moved, routed via `Key::Main` waiters.
+    mains: BTreeSet<String>,
     /// What the event touches, for the comparison with the waiters index.
     keys: BTreeSet<super::touch::Key>,
 }
@@ -53,17 +53,15 @@ impl Look {
         }
     }
 
-    pub(super) fn repo(repo: &str) -> Self {
-        Self {
-            repos: [repo.to_owned()].into(),
-            ..Self::default()
-        }
+    pub(super) fn moved_main(mut self, repo: &str) -> Self {
+        self.mains.insert(repo.to_owned());
+        self
     }
 
     pub(super) fn and(mut self, other: Self) -> Self {
         self.all |= other.all;
         self.waiting |= other.waiting;
-        self.repos.extend(other.repos);
+        self.mains.extend(other.mains);
         self.keys.extend(other.keys);
         self
     }
@@ -83,9 +81,7 @@ impl Look {
     }
 
     pub(super) fn covers(&self, row: &Row) -> bool {
-        self.all
-            || self.repos.contains(&row.task.repo)
-            || (self.waiting && row.routing.waits_for_place())
+        self.all || (self.waiting && row.routing.waits_for_place())
     }
 }
 
@@ -141,7 +137,13 @@ impl Handling<'_> {
             return Ok(());
         }
         let look = self.owed().await;
-        boxed(|| self.route_reviews(hub, at, look, None, None)).await?;
+        let mains: BTreeSet<_> = look.mains.iter().cloned().map(touch::Key::Main).collect();
+        if !mains.is_empty() {
+            boxed(|| self.route_waiters(hub, at, &mains, None, None)).await?;
+        }
+        if look.waiting || look.each() {
+            boxed(|| self.route_reviews(hub, at, look, None, None)).await?;
+        }
         boxed(|| self.fill_room(hub, at, false)).await?;
         self.looked().await;
         Ok(())
