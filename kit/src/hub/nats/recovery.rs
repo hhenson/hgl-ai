@@ -13,20 +13,21 @@ pub(super) struct Recovery {
 
 impl Recovery {
     pub fn read(file: Option<PathBuf>) -> Self {
-        let seconds = |key, default, max| {
-            let mut setting = Every::new(file.clone(), key, default, max);
+        // Each key is a literal at its reader, where the settings inventory finds it.
+        let seconds = |mut setting: Every| {
             if let Some(why) = setting.reread() {
                 tracing::warn!(%why, "hub recovery");
             }
             Duration::from_secs(setting.secs)
         };
         // Stay well within the layout's one-day duplicate window.
-        let limit = seconds("hub_away", 60, 3600);
-        let cap = seconds("hub_retry_max", 8, 60).min(limit / 2);
-        let first = seconds("hub_retry", 1, 60).min(cap);
+        let limit = seconds(Every::new(file.clone(), "hub_away", 60, 3600));
+        let cap = seconds(Every::new(file.clone(), "hub_retry_max", 8, 60)).min(limit / 2);
+        let first = seconds(Every::new(file.clone(), "hub_retry", 1, 60)).min(cap);
         // Applied only with strict creation. A legacy durable keeps its wait.
-        let serial_wait = seconds("serial_ack_wait", ACK_WAIT.as_secs(), ACK_WAIT.as_secs());
-        let progress = seconds("serial_progress", 5, 100).min(serial_wait / 3);
+        let most = ACK_WAIT.as_secs();
+        let serial_wait = seconds(Every::new(file.clone(), "serial_ack_wait", most, most));
+        let progress = seconds(Every::new(file, "serial_progress", 5, 100)).min(serial_wait / 3);
         Self {
             first,
             cap,

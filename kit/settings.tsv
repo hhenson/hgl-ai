@@ -2,4 +2,9 @@
 kit	bucket_gb	10	service	file	hub: bucket size warning	kit/service/bucket:Count
 kit	bucket_keys	150000	service	file	hub: bucket size warning	kit/service/bucket:Count
 kit	create_for	60s	service	file	hub: reader creation deadline	kit/hub/nats:Every
+kit	hub_away	60s	service	no	hub: outage limit of a call	kit/hub/nats/recovery:Every
+kit	hub_retry	1s	service	no	hub: first pause before a repeat	kit/hub/nats/recovery:Every
+kit	hub_retry_max	8s	service	no	hub: longest pause before a repeat	kit/hub/nats/recovery:Every
 kit	return_after_s	2	service	file	move: shared timing #7665	kit/service/standby:Count
+kit	serial_ack_wait	300s	service	no	hub: redelivery wait of a serial reader	kit/hub/nats/recovery:Every
+kit	serial_progress	5s	service	no	hub: interval that extends a held delivery	kit/hub/nats/recovery:Every

@@ -2092,6 +2092,76 @@ async fn a_custom_wait_returns_a_lost_revision_reply_to_the_caller() {
     );
 }
 
+/// The hub stored the write and its answer was lost. The repeat finds the document past the
+/// revision, and that is no conflict with another writer (hgl-ai#8600).
+#[tokio::test]
+async fn a_write_whose_answer_was_lost_is_no_conflict() {
+    let f = Nats::start().await;
+    let docs = f.connect("docs").await;
+    let (known, gone) = ("doc.docs.known", "doc.docs.gone");
+    let at = docs.doc_create(known, json!(1)).await.unwrap();
+    let old = docs.doc_create(gone, json!(1)).await.unwrap();
+    docs.doc_delete(gone, old).await.unwrap();
+    let writer = async || {
+        let mark = r#""stream":"KV_doc_docs""#;
+        let fault = Fault::LoseReply(Arc::default());
+        let (url, lost) = line(f.hub.url(), mark, None, fault).await;
+        let key = f.hub.credential("docs");
+        let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()));
+        (hub.await.unwrap(), lost)
+    };
+
+    // The same value again, as a lease is renewed.
+    let (hub, lost) = writer().await;
+    let renewed = hub.doc_update(known, json!(1), at).await.unwrap();
+    assert!(lost.load(Ordering::SeqCst) && renewed > at);
+    let live = docs.doc_get(known).await.unwrap().unwrap();
+    assert_eq!((live.revision, live.value), (renewed, json!(1)));
+
+    for name in ["doc.docs.new", gone] {
+        let (hub, lost) = writer().await;
+        let made = hub.doc_create(name, json!(2)).await.unwrap();
+        assert!(lost.load(Ordering::SeqCst), "{name}");
+        let live = docs.doc_get(name).await.unwrap().unwrap();
+        assert_eq!((live.revision, live.value), (made, json!(2)), "{name}");
+    }
+
+    let (hub, lost) = writer().await;
+    hub.doc_delete(known, renewed).await.unwrap();
+    assert!(lost.load(Ordering::SeqCst));
+    assert_eq!(docs.doc_get(known).await.unwrap(), None);
+}
+
+/// Another writer came between the lost write and its repeat: that is a conflict.
+#[tokio::test]
+async fn a_write_replaced_after_its_answer_was_lost_is_a_conflict() {
+    let f = Nats::start().await;
+    let docs = f.connect("docs").await;
+    let name = "doc.docs.known";
+    let at = docs.doc_create(name, json!(1)).await.unwrap();
+    let sent = Arc::new(tokio::sync::Notify::new());
+    let mark = r#""stream":"KV_doc_docs""#;
+    let (url, _) = line(f.hub.url(), mark, None, Fault::LoseReply(sent.clone())).await;
+    let hub = NatsHub::connect_with(&url, f.hub.credential("docs"), Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    let write = hub.doc_update(name, json!(2), at);
+    tokio::pin!(write);
+    tokio::select! {
+        _ = sent.notified() => {}
+        result = &mut write => panic!("expected a lost reply, got {result:?}"),
+    }
+    let live = docs.doc_get(name).await.unwrap().unwrap();
+    docs.doc_update(name, json!(3), live.revision)
+        .await
+        .unwrap();
+    let lost = write.await;
+    assert!(
+        matches!(lost, Err(HubError::Conflict { expected, .. }) if expected == at.0),
+        "{lost:?}"
+    );
+}
+
 /// A read of a revision that was lost on its way does not say that it is gone, also where a
 /// later one came (hgl-ai#6675). A unit that reads some keys only has a reader of it.
 #[tokio::test]

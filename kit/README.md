@@ -596,7 +596,8 @@ is spent the call returns `Unreachable` (exit 10 if propagated). Other traffic
 cannot reset its budget. Permission, validation and revision errors return
 immediately. Initial connection failure still goes to the caller.
 The budget includes the first call. A batch starts a fresh budget only when it
-advances past the previous scan position. Replaying earlier batches successfully
+advances past the previous scan position. A held set counts the messages since its
+last fill began. Replaying earlier batches successfully
 preserves the remaining budget and retry pause for the missing batch.
 The first pull reserves time for a pause and another idle expiry. A retry
 shortens the server wait to at most half the time left. A request deadline covers publishing and
@@ -607,8 +608,11 @@ waiting for a reply. An immediate deadline still sends once without retry.
   retains its own ID across attempts. The layout remembers IDs for a day.
   Tail conditions and first-reply conditions stay on the publish.
 - Document creates compare against zero or the original deletion marker.
-  Updates and purges compare against the supplied live revision. Losing
-  confirmation of a committed write can therefore yield a conflict.
+  Updates and purges compare against the supplied live revision. Where a
+  repeat conflicts, the kit reads the document. If it has this very value
+  past that revision, or is gone for a purge, the lost write succeeded.
+  Else it is a conflict. Two writers of the same value are not told apart,
+  so a claim has to name its holder.
   A reconnect during lookup stops the write before publication. After
   publication the outcome may be unknown. A restored bucket can reuse a
   revision, so read the document again before deciding what to do.

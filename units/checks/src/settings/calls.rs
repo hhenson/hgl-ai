@@ -1,10 +1,11 @@
 //! Settings accessed through calls and named descriptors.
 use super::records::{Records, Targets, join};
 use super::{
-    Readers, literal,
+    LIST, RULE, Readers, literal,
     metadata::{Discovered, Setting, scalar},
     test_only,
 };
+use crate::finding::Finding;
 use std::collections::BTreeSet;
 use syn::{Expr, visit::Visit};
 
@@ -124,6 +125,20 @@ impl Calls<'_> {
             });
         } else if let Some(key) = literal(expr) {
             self.record(reader, &key, receiver, setting);
+        } else {
+            self.unresolved(reader);
+        }
+    }
+
+    // Else a setting could be read with no row. `get` and `hint` are only
+    // followed in a registered module, whose constants have the rows.
+    fn unresolved(&mut self, reader: &str) {
+        let module = self.module();
+        if !self.manual.contains_key(&format!("{module}:@")) {
+            let why = format!(
+                "cannot resolve a key of {module}:{reader}, give a literal or a constant, or register {module}:@"
+            );
+            self.out.push(Finding::new(RULE, LIST, why));
         }
     }
 
@@ -131,7 +146,11 @@ impl Calls<'_> {
     pub fn finish(mut self) {
         for usage in std::mem::take(&mut self.pending) {
             self.scope = usage.scope;
-            for key in self.records.keys(&self.scope, &usage.path, usage.active) {
+            let keys = self.records.keys(&self.scope, &usage.path, usage.active);
+            if keys.is_empty() && usage.receiver.is_empty() {
+                self.unresolved(&usage.reader);
+            }
+            for key in keys {
                 self.record(&usage.reader, &key, &usage.receiver, usage.setting.clone());
             }
         }

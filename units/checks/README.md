@@ -237,7 +237,8 @@ entry advisory. Rules, repository and constant rows pass through unchanged.
 
 The check follows typed `settings::load_from` calls with a local record and
 literal table, named wait, count and switch descriptors, and literal or constant keys in
-`Every::new` and `Count::new`. [Service readers](service-readers.tsv) lists
+`Every::new` and `Count::new`. Any other key there fails the gate, unless its
+module is registered as `module:@`. [Service readers](service-readers.tsv) lists
 entry points independently of the settings rows. Register indirect readers
 and ambiguous imports there or in the unit's own `service-readers.tsv`.
 Give the reader and its table prefix separated by a tab. Use `-` for the

@@ -2006,8 +2006,40 @@ impl NatsHub {
                 revision = 0;
                 continue;
             }
-            return written;
+            let Err(HubError::Conflict { .. }) = written else {
+                return written;
+            };
+            if attempts == 1 {
+                return written;
+            }
+            // An earlier send can be what moved the document on.
+            let live = self.entry(&bucket, key, name).await?;
+            let live = live.as_ref().map(|e| {
+                let put = e.operation == kv::Operation::Put;
+                (Revision(e.revision), put.then_some(&e.value[..]))
+            });
+            let Some(landed) = landed(live, Revision(revision), value.as_deref()) else {
+                return written;
+            };
+            check_write_line(name, line, connects(conn))?;
+            tracing::info!(name, "the document has the write whose answer was lost");
+            return Ok(landed);
         }
+    }
+}
+
+/// The revision of a write at `after` whose answer was lost, where the document has it:
+/// `live` is its last entry, with no value for a marker, and `value` is what was written,
+/// none for a deletion. Another writer of the very same value is not told from this one.
+fn landed(
+    live: Option<(Revision, Option<&[u8]>)>,
+    after: Revision,
+    value: Option<&[u8]>,
+) -> Option<Revision> {
+    match live {
+        Some((at, is)) => (at > after && is == value).then_some(at),
+        // A sweep can have taken the marker out.
+        None => value.is_none().then_some(after),
     }
 }
 
@@ -4546,6 +4578,25 @@ mod tests {
                 assert_eq!(result, Ok(()));
                 assert_eq!(calls, 2);
             }
+        }
+    }
+
+    #[test]
+    fn a_lost_write_landed_only_where_the_document_has_it() {
+        let (r7, r8) = (Revision(7), Revision(8));
+        let (ours, theirs) = (Some(&b"1"[..]), Some(&b"2"[..]));
+        for (live, value, want) in [
+            (Some((r8, ours)), ours, Some(r8)),
+            (Some((r8, theirs)), ours, None),
+            (Some((r8, None)), ours, None),
+            (Some((r7, ours)), ours, None),
+            (None, ours, None),
+            (Some((r8, None)), None, Some(r8)),
+            (None, None, Some(r7)),
+            (Some((r8, theirs)), None, None),
+            (Some((r7, theirs)), None, None),
+        ] {
+            assert_eq!(landed(live, r7, value), want, "{live:?} {value:?}");
         }
     }
 

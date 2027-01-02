@@ -161,6 +161,8 @@ impl<B: Bucket> Recovering<B> {
                 url,
                 backoff: recovery.begin(),
                 failed_pull: false,
+                from: 0,
+                read: 0,
             }),
         }
     }
@@ -171,6 +173,7 @@ impl<B: Bucket> Source for Recovering<B> {
     async fn catch_up(&mut self, copy: &mut HeldCopy) -> Result<()> {
         let following = &mut self.following;
         following.bucket.backoff = self.recovery.begin();
+        following.bucket.read = 0;
         loop {
             following.bucket.failed_pull = false;
             match following.catch_up(copy).await {
@@ -188,12 +191,18 @@ impl<B: Bucket> Source for Recovering<B> {
 }
 
 // After a failed pull, all work to resume it shares the remaining
-// deadline. A successful metadata request cannot reset the pull budget.
+// deadline. A successful metadata request cannot reset the pull budget, nor
+// can a batch that only repeats what a reader before it gave.
 struct Bounded<B> {
     bucket: B,
     url: String,
     backoff: Backoff,
     failed_pull: bool,
+    /// Where the reader began: the anchor that it gives again, or 0 for a fill.
+    from: u64,
+    /// How many messages this read has given since its last fill began. A count,
+    /// as under writes the same batch of a new fill ends at a later sequence.
+    read: u64,
 }
 
 #[async_trait]
@@ -217,20 +226,28 @@ impl<B: Bucket> Bucket for Bounded<B> {
     }
 
     async fn open(&mut self, from: Option<u64>) -> Result<u64> {
-        self.backoff
+        let due = self
+            .backoff
             .attempt(&self.url, "opening held documents", self.bucket.open(from))
-            .await
+            .await?;
+        self.from = from.unwrap_or_default();
+        if from.is_none() {
+            self.read = 0;
+        }
+        Ok(due)
     }
 
     async fn pull(&mut self) -> Result<(Vec<Given>, End)> {
         let what = "reading held documents";
         let result = self
             .backoff
-            .attempt(&self.url, what, self.bucket.pull())
+            .scan_attempt(&self.url, what, Some(self.read), self.bucket.pull())
             .await;
         self.failed_pull = result.is_err();
-        if result.is_ok() {
-            self.backoff.answered(what);
+        if let Ok((given, _)) = &result {
+            let new = given.iter().filter(|g| g.at.0 > self.from);
+            self.read += new.count() as u64;
+            self.backoff.progressed(what, self.read);
         }
         result
     }
@@ -723,6 +740,12 @@ mod tests {
         /// Written at each pull.
         flood: bool,
         silent_on_pull: bool,
+        /// Which pull of a reader gets no answer, for one reader after the other. The
+        /// connection is then made again.
+        silent: VecDeque<usize>,
+        /// Write a key anew with each of those, so that a first batch ends further on.
+        moves: bool,
+        pulls: usize,
         moving_directory: bool,
         /// Done as the names are asked for.
         at_directory: Option<Hook>,
@@ -887,6 +910,7 @@ mod tests {
                 };
                 s.reader = (list, next);
                 s.missed = false;
+                s.pulls = 0;
                 due.len() as u64
             }))
         }
@@ -894,6 +918,23 @@ mod tests {
         async fn pull(&mut self) -> Result<(Vec<Given>, End)> {
             if self.on(|s| s.silent_on_pull) {
                 self.on(|s| s.missed = true);
+                tokio::time::advance(Duration::from_secs(5)).await;
+                return Err(away("no pull reply"));
+            }
+            let silent = self.on(|s| {
+                s.pulls += 1;
+                let silent = s.silent.front() == Some(&s.pulls);
+                if silent {
+                    s.silent.pop_front();
+                    s.life.1 += 1;
+                    if s.moves {
+                        let first = s.messages.values().next().unwrap().1.clone();
+                        s.put(&first, Some(json!(1)));
+                    }
+                }
+                silent
+            });
+            if silent {
                 tokio::time::advance(Duration::from_secs(5)).await;
                 return Err(away("no pull reply"));
             }
@@ -987,6 +1028,47 @@ mod tests {
             assert!(fake.on(|s| s.missed));
             assert_eq!(start.elapsed(), policy.limit);
         }
+    }
+
+    /// Each new connection fills the copy from its start. The batch that comes again is no
+    /// progress, also where it ends further on, as a key before it was written anew.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_that_comes_again_cannot_extend_a_failed_held_pull() {
+        for moves in [false, true] {
+            let fake = Fake::default();
+            for key in ["a", "b", "c", "d", "z"] {
+                fake.put(key, 1);
+            }
+            // Far more than the limit has room for. Then the hub answers, and the read ends.
+            fake.on(|s| (s.silent, s.moves) = (vec![2; 30].into(), moves));
+            let mut policy = Recovery::read(None);
+            policy.limit = Duration::from_secs(20);
+            let held = Held::new(Recovering::new(policy, "fake".into(), fake.clone()));
+            let start = tokio::time::Instant::now();
+            let read = held.newest().await;
+            assert!(
+                matches!(read, Err(HubError::Unreachable { .. })),
+                "{moves}: {read:?}"
+            );
+            assert_eq!(start.elapsed(), policy.limit, "{moves}");
+        }
+    }
+
+    /// A batch further on than any before is progress: the next failure has the whole limit.
+    #[tokio::test(start_paused = true)]
+    async fn each_new_batch_of_a_held_read_renews_the_limit() {
+        let fake = Fake::default();
+        for n in 0..3 * BATCH as u64 {
+            fake.put(&format!("k{n}"), n);
+        }
+        fake.on(|s| s.silent = [1, 2, 3].into());
+        let mut policy = Recovery::read(None);
+        policy.limit = Duration::from_secs(7);
+        let held = Held::new(Recovering::new(policy, "fake".into(), fake.clone()));
+        let start = tokio::time::Instant::now();
+        assert_eq!(held.newest().await.unwrap().len(), 3 * BATCH);
+        // Three times an answer that did not come in 5 s, and the first pause.
+        assert_eq!(start.elapsed(), Duration::from_secs(18));
     }
 
     fn bad() -> HubError {
