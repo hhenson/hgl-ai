@@ -2012,7 +2012,11 @@ impl MemoryClient {
                 && match write {
                     ReplyWrite::Replace => false,
                     ReplyWrite::IfEmpty => true,
-                    ReplyWrite::Once => target.answered_by(last.seq, last.reply.accepted_at()),
+                    ReplyWrite::Once => target.answered_by(
+                        last.seq,
+                        last.reply.accepted_at(),
+                        Some(last.binding.as_str()),
+                    ),
                 }
             {
                 return Ok(());

@@ -1536,8 +1536,9 @@ impl NatsHub {
                     None => Some(0),
                     Some(last) => {
                         let at = stored_place(REPLIES, last.sequence, last.time)?.accepted_at;
+                        let bound = last.headers.get(REQUEST_HEADER).map(|v| v.as_str());
                         match request_seq(Some(&last.headers)) {
-                            Ok(seq) if target.answered_by(seq, at) => return Ok(()),
+                            Ok(seq) if target.answered_by(seq, at, bound) => return Ok(()),
                             // No asker takes one whose sequence cannot be read.
                             _ => Some(last.sequence),
                         }

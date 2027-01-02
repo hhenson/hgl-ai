@@ -1738,8 +1738,10 @@ async fn hears_older_programs(f: &dyn Fixture) {
     let unit = f.connect("answerer").await;
     let until = || f.clock().now() + chrono::Duration::minutes(1);
     let value = |id: &str, v: &str| Reply::value(json!(v)).body(id);
-    let answer = async |target: &ReplyTarget, body: Value| {
-        let (env, body) = Draft::new("reply.answerer.add", body).stamp("answerer", f.clock());
+    let legacy_reply = async |target: &ReplyTarget, body: Value| {
+        let unit = crate::hub::unit_of(&target.kind).unwrap_or("answerer");
+        let (env, body) =
+            Draft::new(crate::hub::reply_kind(&target.kind), body).stamp(unit, f.clock());
         let place = Place::new("", 0);
         let reply = Message { env, body, place };
         f.inject_reply(target.subject(), &target.binding, &reply)
@@ -1755,7 +1757,7 @@ async fn hears_older_programs(f: &dyn Fixture) {
             let request = delivery.message.as_ref().unwrap();
             let target = request.reply_target().unwrap();
             if id == "older-reply" {
-                answer(&target, value(id, "older")).await;
+                legacy_reply(&target, value(id, "older")).await;
                 // Given again to this program, the record has its answer.
                 unit.answer_once(request, value(id, "newer")).await.unwrap();
             } else {
@@ -1786,7 +1788,7 @@ async fn hears_older_programs(f: &dyn Fixture) {
     delivery.ack().await.unwrap();
     drop(requests);
     f.clock().advance(chrono::Duration::seconds(1));
-    answer(&target, value(id, "older")).await;
+    legacy_reply(&target, value(id, "older")).await;
     f.expire_requests(stored).await;
     let other = asker.request(ask(8), until()).await;
     assert!(matches!(other, Err(HubError::Invalid(_))), "{other:?}");
@@ -1859,8 +1861,10 @@ async fn hears_older_programs(f: &dyn Fixture) {
         .await
     };
     let long_until = || f.clock().now() + chrono::Duration::minutes(10);
-    {
-        let id = "older-pass-retry-old-first";
+    for (id, old_before_retry) in [
+        ("older-pass-retry-old-first", true),
+        ("older-pass-retry-new-first", false),
+    ] {
         let ask = || Draft::new("req.per-host.work.item", json!({})).id(id);
         let stored = f.clock().now();
         let serve = async {
@@ -1874,18 +1878,23 @@ async fn hears_older_programs(f: &dyn Fixture) {
             // Lost ack on the old router: the original is redelivered.
             original.nak(Duration::ZERO).await.unwrap();
 
-            // Host B answers the legacy pass at t=1, before the upgraded router retries.
-            f.clock().advance(chrono::Duration::seconds(1));
-            let old_copy = next(&mut copies).await;
-            assert_eq!(old_copy.place(), &old_sent.place);
-            let old_msg = old_copy.message.as_ref().unwrap();
-            assert_eq!(old_msg.env.origin, None);
-            assert_eq!(old_msg.env.origin_accepted_at, None);
-            host.answer_once(old_msg, value(id, "old")).await.unwrap();
-            old_copy.ack().await.unwrap();
+            let mut old_copy = None;
+            if old_before_retry {
+                // Host B answers the legacy pass at t=1, before the upgraded router retries.
+                f.clock().advance(chrono::Duration::seconds(1));
+                let copy = next(&mut copies).await;
+                assert_eq!(copy.place(), &old_sent.place);
+                let old_msg = copy.message.as_ref().unwrap();
+                assert_eq!(old_msg.env.origin, None);
+                assert_eq!(old_msg.env.origin_accepted_at, None);
+                host.answer_once(old_msg, value(id, "old")).await.unwrap();
+                copy.ack().await.unwrap();
+                f.clock().advance(chrono::Duration::seconds(299));
+            } else {
+                f.clock().advance(chrono::Duration::seconds(300));
+            }
 
             // Upgraded router receives the redelivered original at t=300 and passes it.
-            f.clock().advance(chrono::Duration::seconds(299));
             let redelivered = next(&mut shared).await;
             assert_eq!(redelivered.place(), &orig_place);
             let req = redelivered.message.as_ref().unwrap();
@@ -1896,95 +1905,126 @@ async fn hears_older_programs(f: &dyn Fixture) {
             assert!(new_dup.duplicate && new_dup.place == new_sent.place);
             redelivered.ack().await.unwrap();
 
-            let new_copy = next(&mut copies).await;
+            let new_copy = if old_before_retry {
+                next(&mut copies).await
+            } else {
+                let first_copy = next(&mut copies).await;
+                let second_copy = next(&mut copies).await;
+                if first_copy.place() == &old_sent.place {
+                    old_copy = Some(first_copy);
+                    second_copy
+                } else {
+                    old_copy = Some(second_copy);
+                    first_copy
+                }
+            };
             assert_eq!(new_copy.place(), &new_sent.place);
             let new_msg = new_copy.message.as_ref().unwrap();
             assert_eq!(new_msg.env.origin, Some(orig_place.seq));
             assert_eq!(new_msg.env.origin_accepted_at, req.accepted_at());
-            // The untagged reply at t=1 predates the pass copy at t=300, but postdates
-            // the original record at t=0, so `answer_once` preserves "old".
+            // When `old_before_retry`, the untagged reply at t=1 predates the pass copy
+            // at t=300, but postdates the original record at t=0 with matching binding,
+            // so `answer_once` preserves "old".
             host.answer_once(new_msg, value(id, "new")).await.unwrap();
             new_copy.ack().await.unwrap();
+            if let Some(old_copy) = old_copy {
+                let old_msg = old_copy.message.as_ref().unwrap();
+                assert_eq!(old_msg.env.origin, None);
+                host.answer_once(old_msg, value(id, "old")).await.unwrap();
+                old_copy.ack().await.unwrap();
+            }
         };
+        let want = if old_before_retry { "old" } else { "new" };
         let (answer, ()) = tokio::join!(asker.request(ask(), long_until()), serve);
-        assert_eq!(reply(answer).body, value(id, "old"));
+        assert_eq!(reply(answer).body, value(id, want));
         let again = asker.request(ask(), long_until()).await;
-        assert_eq!(reply(again).body, value(id, "old"));
+        assert_eq!(reply(again).body, value(id, want));
 
-        // After the original's duplicate window expires, a new record under the same ID
-        // still supersedes that untagged reply.
-        drop(shared);
-        drop(copies);
-        f.expire_requests(stored).await;
-        shared = router.requests("per-host").await.unwrap();
-        copies = host.addressed_requests("per-host").await.unwrap();
-        let serve = async {
-            let original = next(&mut shared).await;
-            let req = original.message.as_ref().unwrap();
-            let sent = router.pass(req, "host-b").await.unwrap();
-            assert!(!sent.duplicate);
-            original.ack().await.unwrap();
-            let copy = next(&mut copies).await;
-            assert_eq!(copy.place(), &sent.place);
-            let passed = copy.message.as_ref().unwrap();
-            assert_eq!(passed.env.origin, Some(req.place.seq));
-            assert_eq!(passed.env.origin_accepted_at, req.accepted_at());
-            host.answer_once(passed, value(id, "later")).await.unwrap();
-            copy.ack().await.unwrap();
-        };
-        let (answer, ()) = tokio::join!(asker.request(ask(), long_until()), serve);
-        // The first ask can read the untagged legacy reply before `host` supersedes it;
-        // once `host` answers the later record, retries read "later".
-        let first_body = reply(answer).body;
-        assert!(
-            first_body == value(id, "old") || first_body == value(id, "later"),
-            "{first_body:?}"
-        );
-        let again = asker.request(ask(), long_until()).await;
-        assert_eq!(reply(again).body, value(id, "later"));
-    }
-
-    {
-        let id = "older-pass-retry-new-first";
-        let ask = || Draft::new("req.per-host.work.item", json!({})).id(id);
-        let serve = async {
-            let original = next(&mut shared).await;
-            let orig_place = original.place().clone();
-            let req = original.message.as_ref().unwrap();
-            let old_sent = legacy_pass(req, "host-b").await;
-            assert!(!old_sent.duplicate);
-            original.nak(Duration::ZERO).await.unwrap();
-
-            f.clock().advance(chrono::Duration::seconds(300));
-            let redelivered = next(&mut shared).await;
-            assert_eq!(redelivered.place(), &orig_place);
-            let req = redelivered.message.as_ref().unwrap();
-            let new_sent = router.pass(req, "host-b").await.unwrap();
-            assert!(!new_sent.duplicate);
-            assert_ne!(new_sent.place, old_sent.place);
-            redelivered.ack().await.unwrap();
-
-            let first_copy = next(&mut copies).await;
-            let second_copy = next(&mut copies).await;
-            let (old_copy, new_copy) = if first_copy.place() == &old_sent.place {
-                (first_copy, second_copy)
-            } else {
-                (second_copy, first_copy)
+        if old_before_retry {
+            // After the original's duplicate window expires, a new record under the same ID
+            // still supersedes that untagged reply.
+            drop(shared);
+            drop(copies);
+            f.expire_requests(stored).await;
+            shared = router.requests("per-host").await.unwrap();
+            copies = host.addressed_requests("per-host").await.unwrap();
+            let serve = async {
+                let original = next(&mut shared).await;
+                let req = original.message.as_ref().unwrap();
+                let sent = router.pass(req, "host-b").await.unwrap();
+                assert!(!sent.duplicate);
+                original.ack().await.unwrap();
+                let copy = next(&mut copies).await;
+                assert_eq!(copy.place(), &sent.place);
+                let passed = copy.message.as_ref().unwrap();
+                assert_eq!(passed.env.origin, Some(req.place.seq));
+                assert_eq!(passed.env.origin_accepted_at, req.accepted_at());
+                host.answer_once(passed, value(id, "later")).await.unwrap();
+                copy.ack().await.unwrap();
             };
-            let old_msg = old_copy.message.as_ref().unwrap();
-            let new_msg = new_copy.message.as_ref().unwrap();
-            assert_eq!(old_msg.env.origin, None);
-            assert_eq!(new_msg.env.origin, Some(orig_place.seq));
-            host.answer_once(new_msg, value(id, "new")).await.unwrap();
-            host.answer_once(old_msg, value(id, "old")).await.unwrap();
-            old_copy.ack().await.unwrap();
-            new_copy.ack().await.unwrap();
-        };
-        let (answer, ()) = tokio::join!(asker.request(ask(), long_until()), serve);
-        assert_eq!(reply(answer).body, value(id, "new"));
-        let again = asker.request(ask(), long_until()).await;
-        assert_eq!(reply(again).body, value(id, "new"));
+            let (answer, ()) = tokio::join!(asker.request(ask(), long_until()), serve);
+            // The first ask can read the untagged legacy reply before `host` supersedes it;
+            // once `host` answers the later record, retries read "later".
+            let first_body = reply(answer).body;
+            assert!(
+                first_body == value(id, "old") || first_body == value(id, "later"),
+                "{first_body:?}"
+            );
+            let again = asker.request(ask(), long_until()).await;
+            assert_eq!(reply(again).body, value(id, "later"));
+        }
     }
+
+    // A delayed untagged legacy reply for request A (different content) arriving at t=1
+    // after request B under the same ID was accepted at t=0 and before B is passed at
+    // t=300 must not suppress B's answer.
+    let id = "older-pass-other-content";
+    let ask = |n: u32| Draft::new("req.per-host.work.item", json!({"n": n})).id(id);
+    let stored = f.clock().now();
+    assert_eq!(
+        asker
+            .request(ask(1), stored - chrono::Duration::seconds(1))
+            .await
+            .unwrap(),
+        Answer::NoAnswer { id: id.into() }
+    );
+    let first = next(&mut shared).await;
+    let target_a = first.message.as_ref().unwrap().reply_target().unwrap();
+    first.ack().await.unwrap();
+    drop(shared);
+    drop(copies);
+    f.expire_requests(stored).await;
+
+    shared = router.requests("per-host").await.unwrap();
+    copies = host.addressed_requests("per-host").await.unwrap();
+    // Accept B at t=0 (after A's duplicate window).
+    assert_eq!(
+        asker
+            .request(ask(2), f.clock().now() - chrono::Duration::seconds(1))
+            .await
+            .unwrap(),
+        Answer::NoAnswer { id: id.into() }
+    );
+    let original_b = next(&mut shared).await;
+    // Delayed untagged legacy reply for A arrives at t=1.
+    f.clock().advance(chrono::Duration::seconds(1));
+    legacy_reply(&target_a, value(id, "A")).await;
+    // B is passed at t=300; its `origin_accepted_at` is t=0 <= t=1, so only the
+    // binding check distinguishes A's reply from an answer to B.
+    f.clock().advance(chrono::Duration::seconds(299));
+    let req_b = original_b.message.as_ref().unwrap();
+    let sent_b = router.pass(req_b, "host-b").await.unwrap();
+    assert!(!sent_b.duplicate);
+    original_b.ack().await.unwrap();
+    let copy_b = next(&mut copies).await;
+    assert_eq!(copy_b.place(), &sent_b.place);
+    let passed_b = copy_b.message.as_ref().unwrap();
+    assert_eq!(passed_b.env.origin, Some(req_b.place.seq));
+    assert_eq!(passed_b.env.origin_accepted_at, req_b.accepted_at());
+    host.answer_once(passed_b, value(id, "B")).await.unwrap();
+    copy_b.ack().await.unwrap();
+    let again = asker.request(ask(2), long_until()).await;
+    assert_eq!(reply(again).body, value(id, "B"));
 }
 
 pub async fn rejects_malformed_binding_without_replacing_reply(f: &dyn Fixture) {

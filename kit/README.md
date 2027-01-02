@@ -78,9 +78,12 @@ There `answer_once` keeps a reply stored since the record was. A sequence-tagged
 pass also carries the original request's acceptance time (`Hgl-Request-Accepted-At`)
 so an untagged reply to that same record is preserved even if a router upgrades
 between a lost ack and redelivery and stores a sequence-tagged pass beside the
-older `pass:<kind>:<id>` pass. A sequence or acceptance time that cannot be read
-is not a missing one: the reply is skipped, the pass malformed. Refusing those
-without is a change of its own, for when no host runs an older version.
+older `pass:<kind>:<id>` pass. A sequence that cannot be read is not a missing one: the reply is skipped,
+the pass malformed.
+On a pass, an acceptance time that cannot be read makes the pass malformed
+too.
+Refusing those without is a change of its own, for when no host runs an older
+version.
 
 `Hub::event_next(filters, &after, &through)` reads the events up to a fixed place with
 no consumer and no acknowledgement. Take `through` once from `Hub::events_tail()`, begin

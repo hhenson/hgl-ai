@@ -647,12 +647,14 @@ impl ReplyWrite {
 }
 
 impl ReplyTarget {
-    /// Whether [`Hub::answer_once`] leaves the reply that is there, to the request `seq`
-    /// and stored `at`. Where an older program wrote no sequence on either side, only the
-    /// times are there to go by: a reply since this record was stored is to it or a later.
-    fn answered_by(&self, seq: Option<u64>, at: Option<Time>) -> bool {
+    /// Whether [`Hub::answer_once`] leaves the reply that is there, to the request `seq`,
+    /// stored `at`, and bound to `binding`. Where an older program wrote no sequence on
+    /// either side, only the times are there to go by: an untagged reply to a different
+    /// binding never answers this request, and one since this record was stored does.
+    fn answered_by(&self, seq: Option<u64>, at: Option<Time>, binding: Option<&str>) -> bool {
         match (self.origin, seq) {
             (Some(own), Some(seq)) => seq >= own,
+            (_, None) if binding != Some(self.binding.as_str()) => false,
             _ => self
                 .origin_accepted_at
                 .or(self.place.accepted_at)
@@ -2318,10 +2320,17 @@ mod tests {
         assert_eq!(saved.origin, Some(original.place.seq));
         assert_eq!(saved.origin_accepted_at, Some(t0));
         // An untagged reply stored after the original record (t=1) still counts as an
-        // answer to this pass even though the pass copy was stored later (t=300).
+        // answer to this pass even though the pass copy was stored later (t=300), only
+        // when its binding matches this request.
         let t_reply = t0 + chrono::Duration::seconds(1);
-        assert!(saved.answered_by(None, Some(t_reply)));
-        assert!(!saved.answered_by(None, Some(t0 - chrono::Duration::seconds(1))));
+        assert!(saved.answered_by(None, Some(t_reply), Some(&saved.binding)));
+        assert!(!saved.answered_by(None, Some(t_reply), Some("other")));
+        assert!(!saved.answered_by(None, Some(t_reply), None));
+        assert!(!saved.answered_by(
+            None,
+            Some(t0 - chrono::Duration::seconds(1)),
+            Some(&saved.binding)
+        ));
         // An older program passes no sequence: that of the copy is not the asker's.
         passed.env.origin = None;
         passed.env.origin_accepted_at = None;
