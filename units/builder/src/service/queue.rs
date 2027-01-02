@@ -232,6 +232,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn equal_builds_start_by_the_time_asked_after_a_move() {
+        let places = Places::new(1);
+        let ask = |id: &str, purpose: &str, issue: u64, at: &str| {
+            let about = json!({"request": {"env": {"about": {"issue": issue}}}});
+            let r = json!({"id": id, "repo": "demo", "purpose": purpose, "issue": issue,
+                "asked": about, "started_at": at});
+            places.build(places.number(), &r).unwrap()
+        };
+        let now = crate::parse_stamp("20261218T100500Z").unwrap();
+        for purpose in ["ready", "gate", "main"] {
+            let later = ask("later", purpose, 1, "20261218T100100Z");
+            let earlier = ask("earlier", purpose, 2, "20261218T100000Z");
+            for (asker, expected) in [(&earlier, 1), (&later, 2)] {
+                let (position, _, rule, _) = asker.position(&places.0.borrow(), now);
+                assert_eq!(position, expected, "{purpose}");
+                assert_eq!(rule.ends_with(", then time asked"), purpose == "gate");
+            }
+            assert!(later.take().is_none(), "{purpose}");
+            drop(earlier.take().unwrap());
+            drop(later.take().unwrap());
+        }
+        // The empty order keeps to arrival.
+        let ranks = Order::read(&json!({"queue_order": {"a": []}}), "a").unwrap();
+        places.configure(1, BTreeMap::new(), ranks);
+        let later = ask("later", "ready", 1, "20261218T100100Z");
+        let earlier = ask("earlier", "ready", 2, "20261218T100000Z");
+        assert!(earlier.take().is_none());
+        assert!(later.take().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_predecessors_gate_counts_until_its_place_returns() {
         let places = Places::new(2);
         let old = gate("a", 1);

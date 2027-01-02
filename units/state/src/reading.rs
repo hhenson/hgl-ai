@@ -1,13 +1,13 @@
 //! How far the first read of the history is, for health, and the gate that
 //! keeps the events and the unit's `up` back until it ends. Requests are
 //! answered meanwhile.
-use crate::{HostVersion, Projector, late, policy::Policy, saved::Fold, usual::Shown};
+use crate::{HostVersion, Projector, late, policy::Policy, redact, saved::Fold, usual::Shown};
 use async_trait::async_trait;
 use chrono::Duration;
 use futures::{StreamExt, stream};
 use hgl_ai_kit::{
-    Answer, Check, Clock, Deliveries, Doc, Draft, EventStep, Hub, Message, NoteInbox, Place,
-    Revision, Revisions, Seat, SendReceipt, StreamState, Time, hub::EVENTS, hub::Result,
+    Answer, Check, Clock, Deliveries, Doc, Draft, EventStep, Hub, KeyPart, Message, NoteInbox,
+    Place, Revision, Revisions, Seat, SendReceipt, StreamState, Time, hub::EVENTS, hub::Result,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -165,6 +165,8 @@ struct Now {
     invalid_rules: bool,
     /// The place of the entry for which no picture is saved.
     unsettled: Option<u64>,
+    /// Why the last handoff failed, while the writer serves on.
+    handoff: Option<String>,
     /// The history is read beside the writer.
     beside: bool,
     /// The pace of the last rules that were read, which a round in work takes too.
@@ -339,6 +341,7 @@ impl Reading {
         now.busy = true;
         now.starting = true;
         now.step = "the index is listed".into();
+        now.handoff = None;
     }
     pub fn end(&self) {
         let mut now = self.now();
@@ -408,6 +411,19 @@ impl Reading {
     pub fn unsettled(&self, place: Option<u64>) {
         self.now().unsettled = place;
     }
+    pub fn handoff_failed(&self, why: Option<&str>) {
+        self.now().handoff = why.map(|why| {
+            let why = why.trim();
+            let text = if why.is_empty() {
+                std::borrow::Cow::Borrowed("handoff failed")
+            } else if why.starts_with("standby: ") {
+                std::borrow::Cow::Owned(format!("handoff failed: {why}"))
+            } else {
+                std::borrow::Cow::Borrowed(why)
+            };
+            redact::single_line(&text, 256)
+        });
+    }
     /// `done` of `total` are done. The fold itself waits for nothing, so this
     /// also lets the service answer.
     pub async fn step(&self, what: &str, done: usize, total: usize) {
@@ -469,6 +485,14 @@ impl Reading {
                 ),
                 "it is tried again when it comes again; one that state cannot get past is set \
                  aside with `hgl-ai state override skip ID --reason TEXT`",
+            ));
+        }
+        if let Some(why) = &now.handoff {
+            checks.push(Check::warn(
+                "handoff",
+                why,
+                "check the standby's health and logs; start a replacement if needed and send \
+                 SIGTERM again",
             ));
         }
         checks
@@ -649,6 +673,9 @@ impl Hub for Gated {
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
         self.hub.answer(request, body).await
     }
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        self.hub.answer_once(request, body).await
+    }
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
         self.hub.note_inbox(durable, seat).await
     }
@@ -705,6 +732,9 @@ impl Hub for Gated {
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
     }
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<KeyPart> {
+        self.hub.doc_keys_from(prefix, from).await
+    }
 }
 
 #[cfg(test)]
@@ -746,6 +776,44 @@ mod tests {
         assert_eq!(told(), listing);
         drop(beside);
         assert_eq!(told(), "standby: reading");
+    }
+
+    #[test]
+    fn handoff_warning_formats_one_line_without_standby_prefix_and_clears() {
+        let reading = Reading::default();
+        let handoff = || reading.checks().into_iter().find(|c| c.name == "handoff");
+        assert_eq!(handoff(), None);
+
+        reading.handoff_failed(Some("standby did not catch up in time"));
+        let check = handoff().unwrap();
+        assert_eq!(check.level, hgl_ai_kit::Level::Warn);
+        assert_eq!(check.detail, "standby did not catch up in time");
+        assert!(!check.detail.starts_with("standby: "));
+        assert!(check.fix.is_some());
+
+        // Holding and releasing the picture for an event keeps the handoff warning.
+        drop(reading.hold());
+        assert_eq!(
+            handoff().unwrap().detail,
+            "standby did not catch up in time"
+        );
+
+        reading.handoff_failed(Some("first line\nsecond line"));
+        let check = handoff().unwrap();
+        assert!(!check.detail.contains('\n'));
+        assert!(!check.detail.contains('\r'));
+        assert_eq!(check.detail, r"first line\nsecond line");
+
+        reading.handoff_failed(Some("standby: hub refused"));
+        let check = handoff().unwrap();
+        assert!(!check.detail.starts_with("standby: "));
+        assert!(check.detail.contains("standby: hub refused"));
+
+        reading.handoff_failed(Some("   "));
+        assert_eq!(handoff().unwrap().detail, "handoff failed");
+
+        reading.handoff_failed(None);
+        assert_eq!(handoff(), None);
     }
 
     #[test]
@@ -874,5 +942,45 @@ mod tests {
         );
         assert_eq!(hub.doc_get(&name).await.unwrap(), Some(newer));
         running.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gated_forwards_doc_keys_from_and_answer_once() {
+        let (bus, _) = MemoryHub::scripted();
+        let part = KeyPart {
+            names: vec!["doc.state.event.00000000000000000002".into()],
+            next: Some("doc.state.event.00000000000000000003".into()),
+        };
+        let spy = crate::forward::ForwardSpy::new(Arc::new(bus.connect("state")), part.clone());
+        let (gated, _gate) = gate(spy.clone(), Projector::default(), false);
+
+        let got = gated
+            .doc_keys_from(
+                "doc.state.event.",
+                Some("doc.state.event.00000000000000000002"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, part);
+        assert_eq!(
+            spy.key_calls(),
+            vec![(
+                "doc.state.event.".into(),
+                Some("doc.state.event.00000000000000000002".into())
+            )]
+        );
+
+        let id = "req-1";
+        let first = hgl_ai_kit::Reply::value(json!("first")).body(id);
+        let second = hgl_ai_kit::Reply::value(json!("second")).body(id);
+        crate::forward::assert_answer_once_keeps_first(
+            &bus,
+            gated.as_ref(),
+            Draft::new("req.state.ping", json!({})).id(id),
+            first,
+            second,
+        )
+        .await;
+        assert_eq!(spy.answer_once_calls(), 2);
     }
 }

@@ -60,9 +60,16 @@ fn carry_attempt(h: &dyn Hub, row: &Value, r: &mut Value, resolved: Value, misma
     if !resolved.is_null() {
         r["resolved"] = resolved;
     }
-    let mut moved = row["moved"].as_array().cloned().unwrap_or_default();
-    let mut movement = json!({"from":row["host"],"at":utc_stamp(h.clock().now())});
-    if mismatch || row["compile_return"].is_string() {
+    r["moved"] = row["moved"].clone();
+    let mismatch = mismatch || row["compile_return"].is_string();
+    moves(h, r, &row["host"], mismatch);
+}
+
+/// Note in `r` that it moves away from the host `from`.
+pub(super) fn moves(h: &dyn Hub, r: &mut Value, from: &Value, mismatch: bool) {
+    let mut moved = r["moved"].as_array().cloned().unwrap_or_default();
+    let mut movement = json!({"from":from,"at":utc_stamp(h.clock().now())});
+    if mismatch {
         movement["sdk_mismatch"] = true.into();
     }
     moved.push(movement);

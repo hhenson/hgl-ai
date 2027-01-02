@@ -34,12 +34,12 @@ impl Held {
         if gate {
             let running = self.running_gates();
             let running = running.get(build.repo.as_str()).copied().unwrap_or(0);
-            let last = match self.ranks.gates_only() {
+            let tie = match self.ranks.gates_only() {
                 true => "arrival",
-                false => "the time asked",
+                false => "time asked",
             };
             rule.push_str(&format!(
-                ", fewer running gates first ({running} in repo), then {last}"
+                ", fewer running gates first ({running} in repo), then {tie}"
             ));
         }
         (rule, deadline)
