@@ -260,11 +260,34 @@ impl Fleet {
         let clock = ScriptedClock::at_epoch();
         let idle = Arc::new(Idle::default());
         let hub = memory(Watched(clock.clone(), seconds(wait), idle.clone()));
+        let (fleet, hub) = Self::with_watched(work, clock, hub).await?;
+        Ok((fleet, hub, idle))
+    }
+
+    /// Its clock tells of both an error retry wait and a quiet wait of [QUIET] seconds.
+    async fn watched_both(work: Work) -> Result<(Self, MemoryHub, Arc<Idle>, Arc<Idle>)> {
+        let clock = ScriptedClock::at_epoch();
+        let retry = Arc::new(Idle::default());
+        let quiet = Arc::new(Idle::default());
+        let watched = Watched(
+            Watched(clock.clone(), seconds(RETRY), retry.clone()),
+            seconds(QUIET),
+            quiet.clone(),
+        );
+        let (fleet, hub) = Self::with_watched(work, clock, memory(watched)).await?;
+        Ok((fleet, hub, retry, quiet))
+    }
+
+    async fn with_watched(
+        work: Work,
+        clock: ScriptedClock,
+        hub: MemoryHub,
+    ) -> Result<(Self, MemoryHub)> {
         let of = hub.clone();
         let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
         let fleet = Self::new(connect, clock, work).await?;
         fleet.figures(&format!("retry_seconds={RETRY}"))?;
-        Ok((fleet, hub, idle))
+        Ok((fleet, hub))
     }
 
     pub fn figures(&self, figures: &str) -> Result<()> {
@@ -1023,11 +1046,10 @@ const QUIET: u32 = 40;
 
 /// Once the change has landed and the lander is at rest with nothing left to clean up. The
 /// outcome is stated and the queue is empty before the journal is saved for the last time.
-/// Each look deletes one staged ref, so a rest that still owes one is over at once. `wait`:
-/// the length of the rest that `idle` tells of.
-async fn settled(fleet: &Fleet, hub: &MemoryHub, idle: &Idle, wait: u32) {
+/// Each look deletes one staged ref, so a rest that still owes one is over at once.
+async fn settled(fleet: &Fleet, hub: &MemoryHub, quiet: &Idle) {
     loop {
-        idle.notified().await;
+        quiet.notified().await;
         if !landed(hub) {
             continue;
         }
@@ -1035,7 +1057,7 @@ async fn settled(fleet: &Fleet, hub: &MemoryHub, idle: &Idle, wait: u32) {
         if owed.as_array().is_none_or(Vec::is_empty) {
             return;
         }
-        fleet.clock.advance(seconds(wait));
+        fleet.clock.advance(seconds(QUIET));
     }
 }
 
@@ -1044,7 +1066,7 @@ async fn settled(fleet: &Fleet, hub: &MemoryHub, idle: &Idle, wait: u32) {
 enum Cut {
     /// The lander is gone before it, and nothing follows.
     Gone,
-    /// It fails, and the lander goes on until it rests or has landed.
+    /// It fails, and the lander goes on until it rests or has settled.
     Fails,
 }
 
@@ -1079,14 +1101,10 @@ async fn stopped_at(point: &str) -> Result<usize> {
     Ok(cuts)
 }
 
-/// Whether the lander was interrupted before it was done: [settled] where it would be gone,
-/// landed where a write fails. A cut that is left then fails a write of the next lander.
+/// Whether the lander was interrupted before it was [settled]. A failing write that the first
+/// lander never reached can still fire on the next lander.
 async fn cut_at(point: &str, after: usize, cut: Cut) -> Result<bool> {
-    let wait = match cut {
-        Cut::Gone => QUIET,
-        Cut::Fails => RETRY,
-    };
-    let (fleet, hub, idle) = Fleet::watched_for(Work::Pass, wait).await?;
+    let (fleet, hub, retry, quiet) = Fleet::watched_both(Work::Pass).await?;
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     let reply = fleet.ask("coordinator", fleet.landing()).await?;
@@ -1108,19 +1126,13 @@ async fn cut_at(point: &str, after: usize, cut: Cut) -> Result<bool> {
         match (cut, &mut write) {
             (Cut::Gone, Some(write)) => held_before(&hub, &held, after, write).await,
             (Cut::Gone, None) => hub.until(|h| !stated(h, GATE).is_empty()).await,
-            (Cut::Fails, _) => idle.notified().await,
-        }
-    };
-    let done = async {
-        match cut {
-            Cut::Gone => settled(&fleet, &hub, &idle, wait).await,
-            Cut::Fails => hub.until(landed).await,
+            (Cut::Fails, _) => retry.notified().await,
         }
     };
     let stopped = tokio::select! {
         biased;
         () = interrupted => true,
-        () = done => false,
+        () = settled(&fleet, &hub, &quiet) => false,
         ended = lander.work() => panic!("{ended:?}"),
     };
     running.stop().await?;
@@ -1132,18 +1144,27 @@ async fn cut_at(point: &str, after: usize, cut: Cut) -> Result<bool> {
     let at = format!("{point} {after} {cut:?}");
     let taken = |hub: &MemoryHub| hub.writes().iter().filter(|w| w.name == KEY).count();
     let before = taken(&hub);
-    // With this lease its rest after a quiet round is one that `idle` tells of.
-    fleet.figures(&format!(
-        "retry_seconds={RETRY}\nlease_seconds={}",
-        3 * wait
-    ))?;
     fleet.clock.advance(seconds(600));
     let (lander, running) = fleet.start(fleet.site()).await?;
-    // It can have landed before the restart. So the next lander has a whole round after
-    // that, with the journal in its hands, before anything is counted.
+    // It can have settled before the restart. So the next lander has a whole quiet round
+    // after that, with the journal in its hands, before anything is counted. If a failing
+    // write was never reached before the restart, it can trigger one retry first.
+    let restart = async {
+        let mut leftover = matches!(cut, Cut::Fails) && !stopped;
+        loop {
+            tokio::select! {
+                biased;
+                () = settled(&fleet, &hub, &quiet) => return,
+                () = retry.notified(), if leftover => {
+                    leftover = false;
+                    fleet.clock.advance(seconds(RETRY));
+                }
+            }
+        }
+    };
     tokio::select! {
         biased;
-        () = settled(&fleet, &hub, &idle, wait) => {}
+        () = restart => {}
         ended = lander.work() => panic!("{ended:?}"),
     }
     assert!(taken(&hub) > before, "{at}: no round after the restart");
@@ -1167,7 +1188,7 @@ async fn cut_at(point: &str, after: usize, cut: Cut) -> Result<bool> {
 
 #[tokio::test]
 async fn a_lander_stopped_at_a_journal_write_still_lands_once() -> Result<()> {
-    // Attempt, settlement and end, with the refreshes between them.
+    // Take, attempt, settlement and end, with the refreshes between them.
     let cuts = stopped_at(KEY).await?;
     assert!(cuts >= 8, "{cuts}");
     Ok(())
@@ -1248,10 +1269,10 @@ async fn a_push_whose_answer_or_outcome_was_lost_is_settled_from_git() -> Result
 /// Tells when a loop waits for a time this far ahead, and takes that back once the wait ends:
 /// whoever hears of it finds the loop at rest. The timer of the risk rechecks does not count.
 #[derive(Clone)]
-struct Watched(ScriptedClock, chrono::Duration, Arc<Idle>);
+struct Watched<C>(C, chrono::Duration, Arc<Idle>);
 
 #[async_trait]
-impl Clock for Watched {
+impl<C: Clock> Clock for Watched<C> {
     fn now(&self) -> Time {
         self.0.now()
     }
