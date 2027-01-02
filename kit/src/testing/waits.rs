@@ -194,15 +194,105 @@ fn real(
 /// It tells on standard output where standard error fails or does not take it in time.
 fn exit(place: impl FnOnce() -> String + Send + 'static) -> impl FnOnce() + Send + 'static {
     move || {
-        let why = format!("the test did not end, so its program exits: {}", place());
+        let why = format!("the test did not end, so its program exits: {}\n", place());
         let again = why.clone();
         tell(
             WORDS,
-            move || writeln!(std::io::stderr(), "{why}"),
-            move || writeln!(std::io::stdout(), "{again}"),
+            move || write_stderr(&why),
+            move || write_stdout(&again),
         );
         std::process::exit(FAILED);
     }
+}
+
+/// Writes `text` directly to a file descriptor, without Rust's stdio lock and without turning
+/// `EBADF` into success.
+#[cfg(unix)]
+fn write_fd(fd: libc::c_int, text: &str) -> std::io::Result<()> {
+    let mut rest = text.as_bytes();
+    while !rest.is_empty() {
+        // SAFETY: `rest` is valid for `rest.len()` readable bytes.
+        let wrote = unsafe { libc::write(fd, rest.as_ptr().cast(), rest.len()) };
+        if wrote > 0 {
+            rest = &rest[wrote as usize..];
+        } else if wrote == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "wrote zero bytes",
+            ));
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_stderr(text: &str) -> std::io::Result<()> {
+    write_fd(libc::STDERR_FILENO, text)
+}
+
+#[cfg(unix)]
+fn write_stdout(text: &str) -> std::io::Result<()> {
+    write_fd(libc::STDOUT_FILENO, text)
+}
+
+/// Writes `text` directly to a Windows handle, without Rust's stdio lock and without turning a
+/// missing or closed standard handle into success.
+#[cfg(windows)]
+fn write_handle(handle: windows_sys::Win32::Foundation::HANDLE, text: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::WriteFile;
+
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "standard handle is absent",
+        ));
+    }
+    let mut rest = text.as_bytes();
+    while !rest.is_empty() {
+        let len = rest.len().min(u32::MAX as usize) as u32;
+        let mut wrote = 0u32;
+        // SAFETY: `rest` has at least `len` readable bytes and `wrote` is a valid out pointer.
+        let ok = unsafe { WriteFile(handle, rest.as_ptr(), len, &mut wrote, std::ptr::null_mut()) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if wrote == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "wrote zero bytes",
+            ));
+        }
+        rest = &rest[wrote as usize..];
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_stderr(text: &str) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    write_handle(std::io::stderr().as_raw_handle(), text)
+}
+
+#[cfg(windows)]
+fn write_stdout(text: &str) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    write_handle(std::io::stdout().as_raw_handle(), text)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn write_stderr(text: &str) -> std::io::Result<()> {
+    std::io::stderr().write_all(text.as_bytes())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn write_stdout(text: &str) -> std::io::Result<()> {
+    std::io::stdout().write_all(text.as_bytes())
 }
 
 /// Tries `first`, and `second` where `first` fails or does not end within `limit`.
@@ -476,6 +566,57 @@ mod tests {
             },
         );
         assert_eq!(none.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_descriptor_fails_with_ebadf_and_falls_back_to_the_second() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        let err = write_fd(-1, "gone\n").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+
+        let (mut read, write) = std::io::pipe().unwrap();
+        let why = "the test did not end\n";
+        tell(
+            HANG,
+            move || write_fd(-1, why),
+            move || {
+                let wrote = write_fd(write.as_raw_fd(), why);
+                drop(write);
+                wrote
+            },
+        );
+        let mut got = String::new();
+        read.read_to_string(&mut got).unwrap();
+        assert_eq!(got, why);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_absent_handle_fails_and_falls_back_to_the_second() {
+        use std::io::Read;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+
+        assert!(write_handle(std::ptr::null_mut(), "gone\n").is_err());
+        assert!(write_handle(INVALID_HANDLE_VALUE, "gone\n").is_err());
+
+        let (mut read, write) = std::io::pipe().unwrap();
+        let why = "the test did not end\n";
+        tell(
+            HANG,
+            move || write_handle(INVALID_HANDLE_VALUE, why),
+            move || {
+                let wrote = write_handle(write.as_raw_handle(), why);
+                drop(write);
+                wrote
+            },
+        );
+        let mut got = String::new();
+        read.read_to_string(&mut got).unwrap();
+        assert_eq!(got, why);
     }
 
     #[tokio::test(start_paused = true)]
