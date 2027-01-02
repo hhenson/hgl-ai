@@ -67,7 +67,7 @@ use Asker::{Controller, Operator, Owner};
 /// is set by [`ANYONE`]. To let another asker set a key, add it to the key's row.
 /// In a row `*` is one name of a map. Its key holds more than that field, so such a row
 /// limits only the field.
-const SETTERS: [(&str, &[Asker]); 21] = [
+const SETTERS: [(&str, &[Asker]); 22] = [
     ("runbook", &[Owner, Operator]),
     ("seat", &[Owner, Operator]),
     ("context", &[Owner, Operator]),
@@ -90,6 +90,8 @@ const SETTERS: [(&str, &[Asker]); 21] = [
     ("roles", &[Owner, Operator]),
     // What a turn may run (hgl-ai#7877).
     ("turn_programs", &[Owner, Operator]),
+    // Places, closures and order (design/v3/hosts.md, hgl-ai#8599).
+    ("hosts", &[Owner, Operator]),
     ("accounts.*.host", &[Owner, Operator]),
     ("accounts.*.user", &[Owner, Operator]),
     ("accounts.*.runtime", &[Owner, Operator]),
@@ -507,6 +509,8 @@ fn view(row: &str, doc: &Value, now: Time) -> Value {
     match row {
         // An empty reviewer group is a valid named selector. Never prune it.
         "review" => doc[row].clone(),
+        // An absent section has other defaults than an empty one (design/v3/hosts.md).
+        "hosts" => prune(&doc[row]),
         "waivers" => waiver::unexpired(&doc[row], now),
         "screen_rules" => effective(screen_rules(doc.get(row)).as_ref().or(doc.get(row))),
         "fleet.bridge_hosts" => {

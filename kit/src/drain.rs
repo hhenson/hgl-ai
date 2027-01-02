@@ -1,4 +1,6 @@
 //! When a Windows job is empty, apart from the calls to Windows.
+//!
+//! setting Every job_look_again: 1s | file | rules: fallback for kit.job_look_again
 use crate::settings::Every;
 use anyhow::{Context, Result};
 use std::{io, path::PathBuf};
