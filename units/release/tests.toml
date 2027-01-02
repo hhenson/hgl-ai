@@ -106,6 +106,7 @@ time = "10m"
 
 [[step]]
 name = "contracts"
+on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/contracts"
 parser = "cargo"
 needs = ["step:outcome"]

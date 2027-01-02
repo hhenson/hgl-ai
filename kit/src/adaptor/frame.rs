@@ -528,3 +528,324 @@ pub fn main<V: Vendor>(
     }
     command::run_parsed(&Frame::<V>::default(), &flags, parsed, &mut input, out, err)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct StandIn;
+
+    struct Config {
+        host: std::path::PathBuf,
+    }
+
+    impl Vendor for StandIn {
+        const RUNTIME: &'static str = "codex";
+        const PROVEN: &[(&str, &str, &str)] = &[
+            ("full", "old", "old"),
+            ("replay", "old", "new"),
+            ("full", "other", "other"),
+        ];
+        type Config = Config;
+
+        fn load(host_file: &Path, _ctx: &Ctx) -> anyhow::Result<Self::Config> {
+            Ok(Config {
+                host: host_file.to_path_buf(),
+            })
+        }
+
+        fn version(cfg: &Self::Config) -> Result<String, NotInstalled> {
+            Ok(cfg
+                .host
+                .file_name()
+                .expect("the test host file has a name")
+                .to_string_lossy()
+                .into_owned())
+        }
+
+        fn turn(
+            _cfg: &Self::Config,
+            args: &[String],
+            prompt: &str,
+            line: &mut dyn FnMut(&Value),
+        ) -> (bool, Value) {
+            line(&json!({"line": "started", "args": args}));
+            (
+                true,
+                json!({"line": "result", "result_ok": true, "prompt": prompt}),
+            )
+        }
+
+        fn sign_in(
+            _cfg: &Self::Config,
+            account: &str,
+            by: &str,
+            line: &mut dyn FnMut(&Value),
+        ) -> Result<Value, Refusal> {
+            line(&json!({"line": "code", "code": "ABCD-EFGH"}));
+            if by == "pasted" {
+                return Err(Refusal {
+                    code: Some("not-signed-in"),
+                    error: "the pasted code was refused".into(),
+                });
+            }
+            Ok(json!({"account": account, "by": by, "signed_in": true}))
+        }
+
+        fn usage(_cfg: &Self::Config, account: &str) -> anyhow::Result<Value> {
+            if account == "missing" {
+                return Err(refuse(Some("no-login"), "no login for the account"));
+            }
+            Ok(json!({"account": account, "observed": "20270102T000000Z"}))
+        }
+
+        fn export(_cfg: &Self::Config, req: &Value) -> anyhow::Result<Value> {
+            Ok(json!({"exported": req["session"], "out": req["out"]}))
+        }
+
+        fn import(_cfg: &Self::Config, req: &Value) -> anyhow::Result<Value> {
+            Ok(json!({"session": "new-session", "level": req["level"]}))
+        }
+
+        fn place(_cfg: &Self::Config, account: &str, binding: &Binding) -> anyhow::Result<Value> {
+            Ok(json!({
+                "dir": format!("sessions/{}", binding.key()),
+                "account": account,
+                "login_files": ["/login/auth.json"],
+            }))
+        }
+
+        fn forget(_cfg: &Self::Config, account: &str, binding: &Binding) -> anyhow::Result<Value> {
+            Ok(json!({"account": account, "forgotten": binding.key()}))
+        }
+
+        fn checks(cfg: anyhow::Result<Self::Config>) -> Vec<Check> {
+            match cfg {
+                Ok(cfg) => vec![Check::ok("settings", cfg.host.display().to_string())],
+                Err(error) => vec![Check::fail("settings", format!("{error:#}"), "fix it")],
+            }
+        }
+    }
+
+    fn call(args: &[&str], input: &[u8]) -> (i32, Vec<Value>, String) {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = main::<StandIn>(
+            &args,
+            Box::new(io::Cursor::new(input.to_vec())),
+            &mut out,
+            &mut err,
+        );
+        let lines = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        (code, lines, String::from_utf8(err).unwrap())
+    }
+
+    fn binding() -> Value {
+        json!({
+            "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12},
+            "number": 2,
+        })
+    }
+
+    fn tags(model: &str) -> Value {
+        json!({
+            "runtime": "codex",
+            "runtime_version": "1",
+            "model": model,
+            "account": "codex-a",
+        })
+    }
+
+    #[test]
+    fn the_vendor_table_is_embedded_with_its_login_data() {
+        let rows = vendors();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.runtime.as_str())
+                .collect::<Vec<_>>(),
+            ["claude", "codex", "agy", "kimi"]
+        );
+        let codex = rows.iter().find(|row| row.runtime == "codex").unwrap();
+        assert_eq!(codex.program, "seat-codex");
+        assert_eq!(codex.family, "gpt");
+        assert_eq!(codex.login_dir.as_deref(), Some("CODEX_HOME"));
+        assert_eq!(codex.login_files, ["auth.json"]);
+        let agy = rows.iter().find(|row| row.runtime == "agy").unwrap();
+        assert_eq!(agy.login_dir, None);
+        assert_eq!(agy.login_files.len(), 3);
+    }
+
+    #[test]
+    fn describe_and_accepts_use_the_vendor_row_and_proven_levels() {
+        let (code, lines, err) = call(&["--host-file", "host.toml", "describe"], b"");
+        assert_eq!((code, lines.len(), err.as_str()), (0, 1, ""));
+        assert_eq!(
+            lines[0],
+            json!({
+                "runtime": "codex",
+                "version": "host.toml",
+                "login_dir": {"available": true, "how": "env", "name": "CODEX_HOME"},
+                "proven": [
+                    {"level": "full", "from": "old", "to": "old"},
+                    {"level": "replay", "from": "old", "to": "new"},
+                    {"level": "full", "from": "other", "to": "other"},
+                ],
+                "fork": false,
+            })
+        );
+
+        let request =
+            json!({"account": "codex-b", "tags": tags("old"), "model": "new"}).to_string();
+        let (code, lines, _) = call(
+            &["accepts", "--host-file", "host.toml", "--request", "-"],
+            request.as_bytes(),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(lines, [json!({"levels": ["replay", "task-only"]})]);
+
+        let request =
+            json!({"account": "codex-b", "tags": tags("old"), "model": "old"}).to_string();
+        let (code, lines, _) = call(
+            &["accepts", "--host-file", "host.toml", "--request", "-"],
+            request.as_bytes(),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(lines, [json!({"levels": ["full", "task-only"]})]);
+    }
+
+    #[test]
+    fn run_reads_the_prompt_and_streams_json_without_a_json_flag() {
+        let (code, lines, err) = call(
+            &["--host-file", "host.toml", "run", "--model", "m"],
+            b"a prompt",
+        );
+        assert_eq!((code, lines.len(), err.as_str()), (0, 2, ""));
+        assert_eq!(
+            lines[0],
+            json!({"line": "started", "args": ["--model", "m"]})
+        );
+        assert_eq!(
+            lines[1],
+            json!({"line": "result", "result_ok": true, "prompt": "a prompt"})
+        );
+    }
+
+    #[test]
+    fn login_streams_its_code_and_preserves_a_refusal() {
+        let request = json!({"account": "codex-a", "by": "device"}).to_string();
+        let (code, lines, _) = call(
+            &["login", "--request", "-", "--host-file", "host.toml"],
+            request.as_bytes(),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            lines,
+            [
+                json!({"line": "code", "code": "ABCD-EFGH"}),
+                json!({"account": "codex-a", "by": "device", "signed_in": true}),
+            ]
+        );
+
+        let request = json!({"account": "codex-a", "by": "pasted"}).to_string();
+        let (code, lines, err) = call(
+            &["login", "--request", "-", "--host-file", "host.toml"],
+            request.as_bytes(),
+        );
+        assert_eq!((code, lines.len()), (1, 2));
+        assert_eq!(lines[0]["line"], "code");
+        assert_eq!(lines[1]["code"], "not-signed-in");
+        assert!(err.contains("the pasted code was refused"));
+    }
+
+    #[test]
+    fn session_commands_receive_the_request_and_parsed_binding() {
+        let request = json!({
+            "account": "codex-a",
+            "session": "old-session",
+            "out": "bundle.json",
+            "binding": binding(),
+        })
+        .to_string();
+        let (code, lines, _) = call(
+            &["export", "--request", "-", "--host-file", "host.toml"],
+            request.as_bytes(),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            lines,
+            [json!({"exported": "old-session", "out": "bundle.json"})]
+        );
+
+        let request = json!({
+            "account": "codex-b",
+            "binding": binding(),
+            "tags": tags("old"),
+            "in": "bundle.json",
+            "level": "replay",
+        })
+        .to_string();
+        let (code, lines, _) = call(
+            &["import", "--request", "-", "--host-file", "host.toml"],
+            request.as_bytes(),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            lines,
+            [json!({"session": "new-session", "level": "replay"})]
+        );
+
+        let request = json!({"account": "codex-a", "binding": binding()}).to_string();
+        let (code, lines, _) = call(
+            &["where", "--request", "-", "--host-file", "host.toml"],
+            request.as_bytes(),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            lines,
+            [json!({
+                "dir": "sessions/worker.impl.demo.12.2",
+                "account": "codex-a",
+                "login_files": ["/login/auth.json"],
+            })]
+        );
+
+        let (code, lines, _) = call(
+            &["forget", "--request", "-", "--host-file", "host.toml"],
+            request.as_bytes(),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            lines,
+            [json!({"account": "codex-a", "forgotten": "worker.impl.demo.12.2"})]
+        );
+    }
+
+    #[test]
+    fn usage_errors_keep_run_and_usage_out_of_exit_two() {
+        let (code, lines, err) = call(&["run", "--host-file"], b"");
+        assert_eq!((code, lines.len()), (1, 1));
+        assert_eq!(lines[0]["ended"]["kind"], "cannot-start");
+        assert!(err.contains("usage"));
+
+        let (code, lines, err) = call(&["login", "--host-file"], b"");
+        assert_eq!((code, lines.len()), (command::EXIT_USAGE, 0));
+        assert!(err.contains("usage"));
+
+        let (code, lines, _) = call(&["usage", "--host-file", "host.toml"], b"");
+        assert_eq!((code, lines.len()), (1, 1));
+        assert!(lines[0]["error"].as_str().unwrap().contains("usage"));
+
+        let (code, lines, _) = call(
+            &["usage", "--host-file", "host.toml", "--account", "missing"],
+            b"",
+        );
+        assert_eq!(code, 1);
+        assert_eq!(lines[0]["code"], "no-login");
+    }
+}

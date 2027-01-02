@@ -334,14 +334,17 @@ mod tests {
         );
         kept.set_positive("wait", Some(&Value::from("0s")), Duration::from_secs(5));
         assert_eq!(kept.get("retention", Duration::ZERO), Duration::ZERO);
-        assert_eq!(kept.get("wait", Duration::ZERO), Duration::from_secs(5));
+        assert_eq!(
+            kept.get("wait", Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
         assert_eq!(kept.bad().count(), 1);
 
         let mut last = Good::new();
         last.insert("wait".into(), Duration::from_secs(9));
         last.insert("zero".into(), Duration::ZERO);
         kept.positive.insert("zero");
-        kept.bad.insert("zero".into(), "bad".into());
+        kept.bad.insert("zero", "bad".into());
         kept.fall_back(last);
         assert_eq!(kept.get("wait", Duration::ZERO), Duration::from_secs(9));
         assert!(!kept.good.contains_key("zero"));

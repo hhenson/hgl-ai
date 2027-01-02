@@ -469,14 +469,25 @@ fn write(
             .filter(|(field, _)| {
                 matches!(
                     *field,
-                    "batch" | "group_conflict" | "review_wait" | "figures"
+                    "batch" | "group_conflict" | "review_wait" | "compile_ahead" | "figures"
                 )
             })
-            .context("use lander.batch.REPO or lander.group_conflict.REPO, or lander.review_wait.REPO; figures use lander.figures.FIELD")?;
+            .context("use lander.batch.REPO or lander.group_conflict.REPO, lander.review_wait.REPO or lander.compile_ahead.REPO; figures use lander.figures.FIELD")?;
         if field == "figures" {
             return lander_figure(doc, name, value);
         }
         ensure!(hub::is_repo(name), "invalid repository in lander.{field}");
+        if field == "compile_ahead" && !value.is_null() {
+            operating::check_fields(
+                &shape["properties"]["compile_ahead"]["additionalProperties"],
+                value,
+                key,
+            )?;
+            ensure!(
+                schema::section("lander", &json!({"compile_ahead":{(name):value}})),
+                "invalid lander.compile_ahead.{name}: expected \"off\" or a complete compile_ahead entry"
+            );
+        }
     }
     let operating = operating::SECTIONS.contains(&section);
     let Some(sub) = sub else {
@@ -659,6 +670,30 @@ pub fn authorize_change(m: &Message, old: &Value, doc: &Value, now: Time) -> Res
     Ok(())
 }
 
+/// Explicit `"off"` stops compile ahead without needing a lander answer (contracts/README.md).
+/// Enabling, changing to an entry, or removing an override exposes a service default and does.
+fn compile_ahead_needs_lander(old: &Value, new: &Value) -> bool {
+    if old == new {
+        return false;
+    }
+    if (!old.is_null() && !old.is_object()) || (!new.is_null() && !new.is_object()) {
+        return true;
+    }
+    let old_map = old.as_object();
+    let new_map = new.as_object();
+    let repos: BTreeSet<&str> = old_map
+        .into_iter()
+        .flatten()
+        .chain(new_map.into_iter().flatten())
+        .map(|(k, _)| k.as_str())
+        .collect();
+    repos.into_iter().any(|repo| {
+        let before = old_map.and_then(|m| m.get(repo));
+        let after = new_map.and_then(|m| m.get(repo));
+        before != after && after != Some(&Value::String("off".into()))
+    })
+}
+
 /// The event lacks only the revision, which is assigned by the bucket.
 pub fn plan(old: &Value, m: &Message, reverted: Option<Value>) -> Result<(Value, Value)> {
     let b = &m.body;
@@ -670,9 +705,13 @@ pub fn plan(old: &Value, m: &Message, reverted: Option<Value>) -> Result<(Value,
         write(&mut doc, k, &b["value"], m.env.sender == "deploy", name)?;
     }
     ensure!(
-        ["train_repositories", "compile_ahead", "group_proof"]
+        ["train_repositories", "group_proof"]
             .iter()
-            .all(|field| old["lander"][field] == doc["lander"][field]),
+            .all(|field| old["lander"][field] == doc["lander"][field])
+            && !compile_ahead_needs_lander(
+                &old["lander"]["compile_ahead"],
+                &doc["lander"]["compile_ahead"],
+            ),
         "changes to lander train membership or compile modes need the active lander's answer"
     );
     let mut event = json!({"request":m.env.id,"by":b["by"],"reason":b["reason"]});
