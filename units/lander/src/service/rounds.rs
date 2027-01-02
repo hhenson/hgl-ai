@@ -11,10 +11,12 @@ impl Lander {
     /// No worker may outlive the run whose EVT places it holds.
     pub async fn work(self: &Arc<Self>) -> Result<()> {
         let mut workers = tokio::task::JoinSet::new();
+        let figures = || self.settings.current().figures;
         let result = tokio::select! {
             biased;
             ended = self.watch_evt() => ended,
             ended = self.merges() => ended,
+            ended = self.cancellations.redeliver(&self.hub, figures) => ended,
             ended = self.serve(&mut workers) => ended,
         };
         workers.shutdown().await;

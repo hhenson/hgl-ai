@@ -207,7 +207,7 @@ pub(super) async fn waive_tests(run: &Run, pr: u64) -> Result<()> {
     waive_test_need(run, pr).await
 }
 
-async fn waive_test_need(run: &Run, pr: u64) -> Result<()> {
+pub(super) async fn waive_test_need(run: &Run, pr: u64) -> Result<()> {
     let rules = run.fleet.hub("rules");
     let key = "doc.rules.rules";
     let mut doc = rules.doc_get(key).await?.unwrap();
