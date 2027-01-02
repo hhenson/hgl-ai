@@ -13,7 +13,7 @@ use crate::{
     soft_limit,
 };
 use anyhow::{Context, Result, bail, ensure};
-use hgl_ai_kit::hub::relay::RELAY_ENV;
+use hgl_ai_kit::{cap, hub::relay::RELAY_ENV};
 use serde_json::{Value, json};
 use std::{
     ffi::OsStr,
@@ -21,6 +21,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Output, Stdio},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
@@ -43,11 +44,10 @@ fn file(value: &Value) -> Result<tempfile::NamedTempFile> {
     Ok(f)
 }
 
-fn command(env: &Env, name: &str) -> Result<Command> {
+fn with_env(env: &Env, mut cmd: Command) -> Result<Command> {
     let path = env
         .get(OsStr::new("PATH"))
         .context("missing command path")?;
-    let mut cmd = Command::new(name);
     cmd.env_clear().env("PATH", path).kill_on_drop(true);
     // Do not pass a bridge's hub or forge credentials to a model.
     for key in [
@@ -66,6 +66,10 @@ fn command(env: &Env, name: &str) -> Result<Command> {
         }
     }
     Ok(cmd)
+}
+
+fn command(env: &Env, name: &str) -> Result<Command> {
+    with_env(env, Command::new(name))
 }
 
 /// The refusal of a command of another unit, with its code.
@@ -235,13 +239,14 @@ fn cap(
     // Cap names no control role. Its seat profile is the reviewer's sandbox.
     let profile = if j.control() { "seat" } else { &j.role };
     let limits = Limits::read(env);
-    let gib = limits.count(&TURN_GIB);
-    let mut cmd = command(env, "hgl-ai")?;
+    let ask = cap::Ask {
+        limit: limits.count(&TURN_GIB) << 30,
+        expect: None,
+        rank: cap::DEFAULT_RANK,
+        time: Some(Duration::from_secs(soft_limit::HARD_SECS)),
+    };
+    let mut cmd = with_env(env, Command::from(cap::command(OsStr::new("hgl-ai"), &ask)))?;
     cmd.args([
-        "cap",
-        &format!("{gib}G"),
-        "--time",
-        &soft_limit::HARD_SECS.to_string(),
         "--soft-time",
         &format!("{}m", soft_limit::SOFT_MINS),
         "--profile",
@@ -430,50 +435,61 @@ impl Run {
     fn complete_cap(
         &mut self,
         status: Option<i32>,
-        cap: Value,
+        cap: Option<cap::Outcome>,
         diagnostic: Option<String>,
     ) -> Result<i32> {
         let code = status.context("cap killed")?;
-        if cap.is_null() {
-            // Exit 1 can be a supervisor failure after the command started.
-            ensure!(
-                matches!(code, 2 | 125 | 126 | 127),
-                "{}",
-                diagnostic
-                    .as_deref()
-                    .unwrap_or("cap failed without a result")
-            );
-        } else {
-            ensure!(cap["status"] == code, "missing or mismatched cap status");
-            for limit in ["memory", "time"] {
-                if cap[format!("{limit}_limit")] == true {
-                    self.ending = Some(json!({"kind":"limit","limit":limit}));
-                    bail!("{limit} limit reached");
-                }
+        let cap_text = match cap {
+            None => {
+                // Exit 1 can be a supervisor failure after the command started.
+                ensure!(
+                    matches!(code, 2 | 125 | 126 | 127),
+                    "{}",
+                    diagnostic
+                        .as_deref()
+                        .unwrap_or("cap failed without a result")
+                );
+                None
             }
-            ensure!(
-                cap["stopped"] == false
-                    && cap["command_status"] == code
-                    && cap["memory_limit"] == false
-                    && cap["time_limit"] == false,
-                "cap stopped or inconsistent"
-            );
-            if cap["started"] != false {
-                self.host_kill = cap["method"] == "scope"
-                    && cap["oom_kills"].as_u64().is_some_and(|n| n > 0)
-                    && cap["local_oom"] == false;
-                if self.host_kill && code == KILLED {
-                    return Err(self.out_of_host_memory());
+            Some(cap) => {
+                ensure!(cap.status == code, "missing or mismatched cap status");
+                for (hit, limit) in [(cap.memory_limit, "memory"), (cap.time_limit, "time")] {
+                    if hit {
+                        self.ending = Some(json!({"kind":"limit","limit":limit}));
+                        bail!("{limit} limit reached");
+                    }
                 }
-                return Ok(code);
+                if !cap.admitted {
+                    ensure!(
+                        code == 125 && !cap.stopped && cap.command_status.is_none(),
+                        "cap stopped or inconsistent"
+                    );
+                } else {
+                    ensure!(
+                        !cap.stopped && cap.command_status == Some(code),
+                        "cap stopped or inconsistent"
+                    );
+                    if cap.started != Some(false) {
+                        self.host_kill = cap.method == Some(cap::Method::Scope)
+                            && cap.oom_kills.is_some_and(|n| n > 0)
+                            && cap.local_oom == Some(false);
+                        if self.host_kill && code == KILLED {
+                            return Err(self.out_of_host_memory());
+                        }
+                        return Ok(code);
+                    }
+                }
+                cap.text
             }
-        }
+        };
         ensure!(
             code != 0 && !self.adaptor_output,
             "cap start failure contradicts exit or adaptor output"
         );
-        let why =
-            diagnostic.unwrap_or_else(|| format!("cap did not start the command (exit {code})"));
+        let why = cap_text
+            .map(|text| single_line(&text, 512))
+            .or(diagnostic)
+            .unwrap_or_else(|| format!("cap did not start the command (exit {code})"));
         self.ending = Some(json!({"kind":"start-failed","why":why}));
         bail!("{why}");
     }
@@ -485,19 +501,24 @@ impl Run {
     /// Cap says that it ran no adaptor, or the adaptor that it ran no model, whatever else
     /// ended the run, and nothing contradicts it: no model read the prompt. `code` is cap's
     /// own exit.
-    fn unread(&self, code: Option<i32>, cap: &Value) -> bool {
-        let agrees = code.is_some_and(|code| {
-            code != 0
-                && cap["status"] == code
-                && cap["command_status"] == code
-                && cap["stopped"] == false
-                && cap["memory_limit"].is_boolean()
-                && cap["time_limit"].is_boolean()
-        });
-        if !agrees || self.launched {
+    fn unread(&self, code: Option<i32>, cap: Option<&cap::Outcome>) -> bool {
+        let (Some(code), Some(cap)) = (code, cap) else {
+            return false;
+        };
+        if code == 0 || cap.status != code || cap.stopped || self.launched {
             return false;
         }
-        if cap["started"] == false {
+        if !cap.admitted {
+            return code == 125
+                && cap.command_status.is_none()
+                && !cap.memory_limit
+                && !cap.time_limit
+                && !self.adaptor_output;
+        }
+        if cap.command_status != Some(code) {
+            return false;
+        }
+        if cap.started == Some(false) {
             return !self.adaptor_output;
         }
         let ended = self.result["ended"]["kind"].as_str();
@@ -573,6 +594,42 @@ impl Run {
                 500
             )
         );
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct CapStderr {
+    result: Option<cap::Outcome>,
+    diagnostic: Option<String>,
+}
+
+impl CapStderr {
+    fn line(&mut self, bytes: Option<&[u8]>, tx: &mpsc::Sender<soft_limit::Passed>) -> Result<()> {
+        let Some(bytes) = bytes else { return Ok(()) };
+        if let Ok(text) = std::str::from_utf8(bytes)
+            && let Some(parsed) = cap::read_line(text)
+        {
+            match parsed {
+                cap::Line::Soft(soft) => {
+                    let _ = tx.try_send(soft_limit::Passed::from_soft(&soft));
+                }
+                cap::Line::Waiting(_) => {}
+                cap::Line::Result(outcome) => {
+                    ensure!(self.result.is_none(), "duplicate cap result");
+                    self.result = Some(outcome);
+                }
+            }
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(bytes);
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            if v["cap"] == "result" {
+                bail!("invalid cap result");
+            }
+        } else if !text.trim().is_empty() {
+            self.diagnostic = Some(single_line(text.trim(), 512));
+        }
         Ok(())
     }
 }
@@ -811,8 +868,7 @@ pub async fn run_with(
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    let mut cap_result = Value::Null;
-    let mut diagnostic = None;
+    let mut cap_stderr = CapStderr::default();
     let (tx, limits) = mpsc::channel(8);
     let stop = || {
         // Cap and the command are a new process group. Cap owns reaping
@@ -837,23 +893,7 @@ pub async fn run_with(
             anyhow::Ok(())
         };
         let seat = lines(stdout, |line| run.seat_line(line));
-        let cap = lines(stderr, |line| {
-            let Some(bytes) = line else { return Ok(()) };
-            let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
-                let text = String::from_utf8_lossy(bytes);
-                if !text.trim().is_empty() {
-                    diagnostic = Some(single_line(text.trim(), 512));
-                }
-                return Ok(());
-            };
-            if let Some(passed) = soft_limit::Passed::read(&v) {
-                let _ = tx.try_send(passed);
-            } else if v["cap"] == "result" {
-                ensure!(cap_result.is_null(), "duplicate cap result");
-                cap_result = v;
-            }
-            Ok(())
-        });
+        let cap = lines(stderr, |line| cap_stderr.line(line, &tx));
         tokio::join!(child.wait(), write, seat, cap)
     };
     let ((status, written, seat, cap), end) = tokio::select! {
@@ -861,9 +901,10 @@ pub async fn run_with(
         err=endpoint.serve(handler,bridge.as_ref())=>{stop();child.wait().await?;err?;bail!("listener stopped");}
     };
     // Of two cap results neither is proof.
-    let end = control.settle(end, cap.is_ok() && cap_result["time_limit"] == true);
+    let timed_out = cap.is_ok() && cap_stderr.result.as_ref().is_some_and(|c| c.time_limit);
+    let end = control.settle(end, timed_out);
     let exit = status.as_ref().ok().and_then(|status| status.code());
-    let unread = cap.is_ok() && seat.is_ok() && run.unread(exit, &cap_result);
+    let unread = cap.is_ok() && seat.is_ok() && run.unread(exit, cap_stderr.result.as_ref());
     let ended = (|| -> Result<i32> {
         if let Some(reason) = end {
             run.ending = Some(json!({"kind":"controller-ended","reason":reason}));
@@ -872,7 +913,7 @@ pub async fn run_with(
         // Reject duplicate cap results before interpreting a single one.
         cap?;
         // A hard limit can truncate the adaptor stream.
-        let code = run.complete_cap(status?.code(), cap_result, diagnostic)?;
+        let code = run.complete_cap(status?.code(), cap_stderr.result, cap_stderr.diagnostic)?;
         seat?;
         run.validate_adaptor(code)?;
         Ok(code)
@@ -992,14 +1033,41 @@ mod tests {
             );
         }
     }
+    fn outcome(status: i32) -> cap::Outcome {
+        cap::Outcome {
+            status,
+            command_status: Some(status),
+            admitted: true,
+            waited_ms: 0,
+            method: None,
+            memory_limit: false,
+            time_limit: false,
+            stopped: false,
+            killed: None,
+            oom_kills: None,
+            local_oom: None,
+            scope_kills_reported: None,
+            peak_bytes: None,
+            held_peak_bytes: None,
+            mem_bytes: None,
+            started: None,
+            forwarded: None,
+            text: None,
+        }
+    }
+
     #[test]
     fn hard_limits_take_precedence_over_a_reported_non_start() {
         for (limit, code) in [("memory", 137), ("time", 143)] {
             let mut run = Run::default();
-            let cap = json!({"started":false,"status":code,"command_status":code,
-                "memory_limit":limit=="memory","time_limit":limit=="time","stopped":false});
-            assert!(run.unread(Some(code), &cap));
-            run.complete_cap(Some(code), cap, None).unwrap_err();
+            let cap = cap::Outcome {
+                started: Some(false),
+                memory_limit: limit == "memory",
+                time_limit: limit == "time",
+                ..outcome(code)
+            };
+            assert!(run.unread(Some(code), Some(&cap)));
+            run.complete_cap(Some(code), Some(cap), None).unwrap_err();
             assert_eq!(run.ending.unwrap(), json!({"kind":"limit","limit":limit}));
         }
     }
@@ -1010,10 +1078,14 @@ mod tests {
                 cap_spawned: true,
                 ..Run::default()
             };
-            let cap = json!({"started":false,"status":code,"command_status":command,
-                "memory_limit":false,"time_limit":false,"stopped":stopped});
-            assert!(!run.unread(Some(code), &cap));
-            let err = run.complete_cap(Some(code), cap, None).unwrap_err();
+            let cap = cap::Outcome {
+                started: Some(false),
+                command_status: Some(command),
+                stopped,
+                ..outcome(code)
+            };
+            assert!(!run.unread(Some(code), Some(&cap)));
+            let err = run.complete_cap(Some(code), Some(cap), None).unwrap_err();
             run.failed(err);
             assert_eq!(run.ending.unwrap()["kind"], "crashed");
         }
@@ -1035,10 +1107,13 @@ mod tests {
             let line = json!({"line":"result","result_ok":false,"input_tokens":tokens,
                 "ended":{"kind":"spawn-failed","why":"waiting failed"}});
             run.observe(line).unwrap();
-            let cap = json!({"started":started,"status":1,"command_status":command,
-                "memory_limit":false,"time_limit":false,"stopped":false});
+            let cap = cap::Outcome {
+                started: Some(started),
+                command_status: Some(command),
+                ..outcome(1)
+            };
             assert_eq!(
-                run.unread(Some(exit), &cap),
+                run.unread(Some(exit), Some(&cap)),
                 unread,
                 "{started} {tokens} {exit} {command}"
             );
@@ -1047,15 +1122,16 @@ mod tests {
     #[test]
     fn a_stop_at_the_time_limit_is_not_success() {
         let mut run = Run::default();
-        assert!(
-            run.complete_cap(Some(143), json!({"status":143,"time_limit":true}), None)
-                .is_err()
-        );
+        let cap = cap::Outcome {
+            time_limit: true,
+            ..outcome(143)
+        };
+        assert!(run.complete_cap(Some(143), Some(cap), None).is_err());
         assert_eq!(run.ending.unwrap()["limit"], "time");
     }
 
     /// A run as [`launch`] judges it: cap's status and result, then the adaptor's line.
-    fn judged(code: i32, cap: &Value, ended: Option<i32>) -> Run {
+    fn judged(code: i32, cap: Option<cap::Outcome>, ended: Option<i32>) -> Run {
         let mut run = Run {
             cap_spawned: true,
             ..Run::default()
@@ -1067,41 +1143,100 @@ mod tests {
             )
             .unwrap();
         }
-        let done = run
-            .complete_cap(Some(code), cap.clone(), None)
-            .and_then(|code| {
-                run.validate_adaptor(code)?;
-                run.model_outcome(code)
-            });
+        let done = run.complete_cap(Some(code), cap, None).and_then(|code| {
+            run.validate_adaptor(code)?;
+            run.model_outcome(code)
+        });
         if let Err(e) = done {
             run.failed(e);
         }
         run
     }
 
-    fn scope(code: i32, oom_kills: u64) -> Value {
-        json!({"started":true,"status":code,"command_status":code,"method":"scope",
-            "memory_limit":false,"time_limit":false,"stopped":false,
-            "oom_kills":oom_kills,"local_oom":false})
+    fn scope(code: i32, oom_kills: u64) -> cap::Outcome {
+        cap::Outcome {
+            started: Some(true),
+            method: Some(cap::Method::Scope),
+            oom_kills: Some(oom_kills),
+            local_oom: Some(false),
+            ..outcome(code)
+        }
     }
 
     #[test]
     fn exit_125_is_a_non_start_only_without_a_result() {
-        let run = judged(125, &Value::Null, None);
+        let run = judged(125, None, None);
         assert_eq!(run.ending.unwrap()["kind"], "start-failed");
         let mut run = Run::default();
         assert_eq!(
-            run.complete_cap(Some(125), scope(125, 0), None).unwrap(),
+            run.complete_cap(Some(125), Some(scope(125, 0)), None)
+                .unwrap(),
             125
         );
         assert!(run.ending.is_none());
+    }
+
+    #[tokio::test]
+    async fn cap_stderr_uses_the_kit_client_for_v2_v3_and_errors() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut stderr = CapStderr::default();
+        let data = concat!(
+            "{\"cap\":\"waiting\",\"why\":\"available\",\"ask\":1024,\"counted\":0,\"total\":2048,\"available\":512,\"ahead\":0,\"waited_ms\":1000}\n",
+            "{\"cap\":\"soft\",\"limit\":\"time\",\"soft\":\"90m\",\"hard_at_ms\":70000}\n",
+            "{\"other\":\"json\"}\n",
+            "{\"cap\":\"result\",\"status\":125,\"admitted\":false,\"waited_ms\":1800000,\"memory_limit\":false,\"time_limit\":false,\"stopped\":false,\"text\":\"hgl-ai cap: alone on the host\"}\n",
+        );
+        lines(data.as_bytes(), |line| stderr.line(line, &tx))
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        assert!(stderr.diagnostic.is_none());
+        let cap = stderr.result.expect("v3 not-admitted result");
+        assert!(!cap.admitted);
+
+        let mut run = Run {
+            cap_spawned: true,
+            ..Run::default()
+        };
+        assert!(run.unread(Some(125), Some(&cap)));
+        let err = run.complete_cap(Some(125), Some(cap), None).unwrap_err();
+        run.failed(err);
+        assert_eq!(
+            run.ending.as_ref().unwrap(),
+            &json!({"kind":"start-failed","why":"hgl-ai cap: alone on the host"})
+        );
+        assert!(!run.can_write());
+
+        // A malformed cap result line fails the stream rather than looking like a missing result.
+        let mut bad = CapStderr::default();
+        let invalid = b"{\"cap\":\"result\",\"status\":125,\"command_status\":126,\"memory_limit\":false,\"time_limit\":false,\"stopped\":false}\n";
+        let err = lines(invalid.as_slice(), |line| bad.line(line, &tx))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid cap result"), "{err}");
+
+        // A waiting line followed by a plain-text error preserves the diagnostic.
+        let mut waiting_err = CapStderr::default();
+        let data = concat!(
+            "{\"cap\":\"waiting\",\"why\":\"line\",\"ask\":1024,\"counted\":1024,\"total\":2048,\"available\":1024,\"ahead\":1,\"waited_ms\":0}\n",
+            "hgl-ai cap: stopped while it waited for the host; the command did not run\n",
+        );
+        lines(data.as_bytes(), |line| waiting_err.line(line, &tx))
+            .await
+            .unwrap();
+        assert!(waiting_err.result.is_none());
+        assert_eq!(
+            waiting_err.diagnostic.as_deref(),
+            Some("hgl-ai cap: stopped while it waited for the host; the command did not run")
+        );
     }
 
     #[test]
     fn a_run_the_kernel_killed_below_its_limit_names_the_host_memory() {
         // The adaptor itself, before and after its result, and the vendor CLI under it.
         for (code, ended) in [(137, None), (137, Some(0)), (1, Some(137))] {
-            let run = judged(code, &scope(code, 1), ended);
+            let run = judged(code, Some(scope(code, 1)), ended);
             assert_eq!(
                 run.ending.as_ref().unwrap(),
                 &json!({"kind":"crashed","exit":137,"why":"host out of memory"}),
@@ -1124,7 +1259,7 @@ mod tests {
             line[key] = value.clone();
         }
         run.observe(line).unwrap();
-        run.complete_cap(Some(1), scope(1, 0), None).unwrap();
+        run.complete_cap(Some(1), Some(scope(1, 0)), None).unwrap();
         let done = run.validate_adaptor(1).and_then(|()| run.model_outcome(1));
         if let Err(e) = done {
             run.failed(e);
@@ -1170,10 +1305,10 @@ mod tests {
 
     #[test]
     fn a_memory_kill_that_did_not_end_the_run_changes_nothing() {
-        let clean = judged(0, &scope(0, 1), Some(0));
+        let clean = judged(0, Some(scope(0, 1)), Some(0));
         assert!(clean.ending.is_none() && clean.error.is_none());
         // The CLI failed by itself, after one of its builds was killed.
-        let own = judged(1, &scope(1, 1), Some(1));
+        let own = judged(1, Some(scope(1, 1)), Some(1));
         assert_eq!(
             own.ending.unwrap(),
             json!({"kind":"crashed","exit":1,"why":"no successful model result"})
@@ -1182,25 +1317,31 @@ mod tests {
 
     #[test]
     fn a_kill_without_evidence_of_host_memory_is_an_ordinary_crash() {
-        let mut watchdog = scope(137, 1);
-        watchdog["method"] = "rlimit".into();
-        let mut local = scope(137, 1);
-        local["local_oom"] = true.into();
+        let watchdog = cap::Outcome {
+            method: Some(cap::Method::Rlimit),
+            ..scope(137, 1)
+        };
+        let local = cap::Outcome {
+            local_oom: Some(true),
+            ..scope(137, 1)
+        };
         for cap in [scope(137, 0), watchdog, local] {
             assert_eq!(
-                judged(137, &cap, None).ending.unwrap(),
+                judged(137, Some(cap), None).ending.unwrap(),
                 json!({"kind":"crashed","why":"missing adaptor result"})
             );
         }
         assert_eq!(
-            judged(1, &scope(1, 0), Some(137)).ending.unwrap(),
+            judged(1, Some(scope(1, 0)), Some(137)).ending.unwrap(),
             json!({"kind":"crashed","exit":137,"why":"no successful model result"})
         );
-        let mut limit = scope(137, 1);
-        limit["memory_limit"] = true.into();
-        limit["local_oom"] = true.into();
+        let limit = cap::Outcome {
+            memory_limit: true,
+            local_oom: Some(true),
+            ..scope(137, 1)
+        };
         assert_eq!(
-            judged(137, &limit, None).ending.unwrap(),
+            judged(137, Some(limit), None).ending.unwrap(),
             json!({"kind":"limit","limit":"memory"})
         );
     }
