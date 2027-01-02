@@ -609,6 +609,21 @@ async fn a_test_build_without_a_test_slot_is_refused_at_once_for_missing_key_and
     }
 }
 
+/// Shared assertion for a queued TEST build that ends with a missing/zero `test_slots` fault.
+async fn assert_ended_settings_fault(site: &Site, id: &str, case: &str, detail: &str) {
+    let row = site.ended(id).await;
+    let want = format!(
+        "settings fault: no TEST slot on host-a for hgl-ai: \
+         builder.test_slots.host-a.hgl-ai {detail}"
+    );
+    assert_eq!(row["status"], "not-run", "{case}: {row}");
+    assert_eq!(row["reason"], want, "{case}: {row}");
+    assert!(row["queue_position"].is_null(), "{case}: {row}");
+    assert_eq!(row["note_owed"], true, "{case}: {row}");
+    site.worker.drained().await;
+    site.check_note(id, &want);
+}
+
 /// hgl-ai#8850: a queued TEST build ends at once when `builder.test_slots` drops to 0 or is
 /// removed, clearing its queue position and notifying the task's seat.
 #[tokio::test(start_paused = true)]
@@ -623,17 +638,7 @@ async fn a_queued_test_build_ends_at_once_when_test_slots_drop_to_zero_or_are_re
         assert_eq!(site.saved(OLD).await["queue_position"], 1);
 
         site.worker.slots.resize(2, next_slots);
-        let row = site.ended(OLD).await;
-        let want = format!(
-            "settings fault: no TEST slot on host-a for hgl-ai: \
-             builder.test_slots.host-a.hgl-ai {detail}"
-        );
-        assert_eq!(row["status"], "not-run", "{case}: {row}");
-        assert_eq!(row["reason"], want, "{case}: {row}");
-        assert!(row["queue_position"].is_null(), "{case}: {row}");
-        assert_eq!(row["note_owed"], true, "{case}: {row}");
-        site.worker.drained().await;
-        site.check_note(OLD, &want);
+        assert_ended_settings_fault(&site, OLD, case, detail).await;
     }
 }
 
@@ -660,17 +665,7 @@ async fn unloaded_rules_at_startup_hold_test_builds_until_rules_apply() {
         site.take(&ask(OLD, HEAD, |_| {})).await;
         site.waits(OLD, "waits for rules to load on host-a").await;
         site.worker.slots.resize(2, slots);
-        let row = site.ended(OLD).await;
-        let want = format!(
-            "settings fault: no TEST slot on host-a for hgl-ai: \
-             builder.test_slots.host-a.hgl-ai {detail}"
-        );
-        assert_eq!(row["status"], "not-run", "{case}: {row}");
-        assert_eq!(row["reason"], want, "{case}: {row}");
-        assert!(row["queue_position"].is_null(), "{case}: {row}");
-        assert_eq!(row["note_owed"], true, "{case}: {row}");
-        site.worker.drained().await;
-        site.check_note(OLD, &want);
+        assert_ended_settings_fault(&site, OLD, case, detail).await;
     }
 }
 
