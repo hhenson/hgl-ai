@@ -22,6 +22,8 @@ enum Change {
     HoldToldOnly,
     /// The event of it is late.
     HoldReadOnly,
+    /// A label that only keeps a gate from starting.
+    Wait,
     /// The labels are not read again yet, and no event names any.
     Comment,
     NoRisk,
@@ -84,11 +86,16 @@ async fn changes(run: &Run, change: Change, pr: u64) -> Result<()> {
                     .await?;
             }
         }
-        Change::Hold | Change::HoldToldOnly => {
+        Change::Hold | Change::HoldToldOnly | Change::Wait => {
             let facts = run.fleet.facts().await?;
-            let mut hold = crate::risk::pull_labelled(&facts, "hold-late", &["tier-2", "hold"]);
+            let name = if change == Change::Wait {
+                "later"
+            } else {
+                "hold"
+            };
+            let mut hold = crate::risk::pull_labelled(&facts, "hold-late", &["tier-2", name]);
             hold.env.about = Some(about(pr, Some(head)));
-            if change == Change::Hold {
+            if change != Change::HoldToldOnly {
                 run.fleet.publish(&[hold]).await?;
             } else {
                 forge.publish(jetstream::draft(&hold)).await?;
@@ -128,6 +135,10 @@ async fn formed_without(change: Change, why: &str) -> Result<()> {
     let (run, _) = trial(4).await?;
     forge_list(&run, true)?;
     one_by_one(&run)?;
+    let file = run.fleet.dir.path().join("host.toml");
+    let text = std::fs::read_to_string(&file)?;
+    let list = "[lander]\nwait_labels=['later']\n";
+    std::fs::write(file, text.replacen("[lander]\n", list, 1))?;
     let base = run.fleet.on(MAIN).await?;
     let old = run.fleet.on("refs/pull/35/head").await?;
     {
@@ -196,6 +207,11 @@ async fn a_group_forms_without_a_member_whose_head_moved_since_the_look() -> Res
 #[tokio::test]
 async fn a_group_forms_without_a_member_that_was_held_since_the_look() -> Result<()> {
     forms_without(Change::Hold, HELD).await
+}
+
+#[tokio::test]
+async fn a_group_forms_without_a_member_that_may_start_no_gate_since_the_look() -> Result<()> {
+    forms_without(Change::Wait, "no new gate under the label later").await
 }
 
 #[tokio::test]
