@@ -12,6 +12,7 @@
 //! on. The build stamp, the start time and the stop between units of work are v2's
 //! (`crates/bus/src/upgrade.rs`).
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::PathBuf;
@@ -171,7 +172,8 @@ pub trait Unit: Send + Sync + 'static {
     /// One request of the unit's own, `req.<unit>.<name>`. It may come twice, and again
     /// after its `until` where it was first given in time, unless it only reads
     /// ([`Service::read_only`]): key the work by its id, and answer what was done.
-    /// [`Message::accepted_at`] gives the REQ record's original hub time.
+    /// [`Message::accepted_at`] gives the REQ record's original hub time, and
+    /// [`Message::original_accepted_at`] that of the request before it was passed here.
     /// Order requests by `msg.place.seq`, even when times tie or go backwards.
     async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
         Reply::refused(format!("{} is not a request of this unit", msg.env.kind))
@@ -402,9 +404,10 @@ impl Service {
 
     /// Start beside the service that this one replaces. Until `open` is true it takes no
     /// work: it publishes `up`, answers `health` with the check `standby` and the unit's
-    /// own, gives every other request that it can read back to the hub after
-    /// `[kit] return_after_s`, and opens no consumer of events. Once seen true it stays open.
-    /// A sender that is dropped before that leaves it a standby.
+    /// own, gives every other request that it can read back to the hub, and opens no consumer of
+    /// events. A request given back comes again after the live rule `kit.return_after_s` of the
+    /// host, or where there is none after `[kit] return_after_s` of the host file. Once seen
+    /// true it stays open. A sender that is dropped before that leaves it a standby.
     pub fn standby(mut self, open: watch::Receiver<bool>) -> Self {
         self.standby = Some(open);
         self
@@ -421,7 +424,8 @@ impl Service {
         let waits = keep::Waits::read(self.host_file.clone());
         let timing = self.hub.kit_timing();
         let standby = self.standby.take();
-        let standby = standby.map(|open| standby::Standby::new(open, self.host_file.clone()));
+        let standby =
+            standby.map(|open| standby::Standby::new(open, self.host_file.clone(), timing.clone()));
         let standby = standby.filter(|s| !s.is_open());
         let former = Former::default();
         let (requests, messages) = settings::SERVICE_TIMING
@@ -867,6 +871,10 @@ struct At {
 }
 
 impl Route {
+    /// Keep at most this many later original records per request id so the route document
+    /// stays bounded.
+    const MAX_ORIGINS: usize = 64;
+
     fn to(self) -> To {
         match self.refused {
             Some(refused) => To::Refused(refused.why),
@@ -877,6 +885,43 @@ impl Route {
             },
             None => To::Here,
         }
+    }
+
+    /// Record when the hub took an original other than [`Self::from`] before passing it
+    /// on this choice. Returns whether the route changed.
+    fn record_origin(&mut self, m: &Message) -> bool {
+        let Some(at) = m.accepted_at() else {
+            return false;
+        };
+        if self.from.as_ref() == Some(&m.place) {
+            return false;
+        }
+        if self.origins.get(&m.place.seq) == Some(&at) {
+            return false;
+        }
+        if self.origins.len() >= Self::MAX_ORIGINS
+            && self
+                .origins
+                .first_key_value()
+                .is_some_and(|(&oldest, _)| m.place.seq < oldest)
+        {
+            return false;
+        }
+        self.origins.insert(m.place.seq, at);
+        while self.origins.len() > Self::MAX_ORIGINS {
+            self.origins.pop_first();
+        }
+        true
+    }
+
+    /// When the hub took the original record at `origin` (`Message::env.origin`), if this
+    /// route recorded it.
+    fn accepted_at_for(&self, origin: Option<u64>) -> Option<crate::Time> {
+        let seq = origin?;
+        if self.from.as_ref().is_some_and(|from| from.seq == seq) {
+            return self.accepted_at;
+        }
+        self.origins.get(&seq).copied()
     }
 }
 
@@ -974,6 +1019,14 @@ struct Route {
     /// record under the id. An earlier kit did not write it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     from: Option<Place>,
+    /// When the hub took that original, which its place does not write. An earlier kit did
+    /// not write it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepted_at: Option<crate::Time>,
+    /// When the hub took other originals forwarded on this choice, by REQ sequence. Kept
+    /// separate from `from` so an untaken copy of an earlier record is not dropped.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    origins: BTreeMap<u64, crate::Time>,
     /// No host has it: refused, as the one that it is for is away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused: Option<Unserved>,
@@ -1616,7 +1669,13 @@ impl<U: Unit> Runner<U> {
                 Some(refused) if refused.place >= m.place => return Ok(route.to()),
                 Some(_) => self.choose(m, here, route.moves + 1).await?,
                 None if route.passed => match self.moved(m, here, &route).await? {
-                    Some(next) => next,
+                    Some(mut next) => {
+                        if next.refused.is_none() {
+                            next.record_origin(m);
+                        }
+                        next
+                    }
+                    None if route.record_origin(m) => route,
                     None => return Ok(route.to()),
                 },
                 None if route.host == here => return Ok(To::Here),
@@ -1626,6 +1685,7 @@ impl<U: Unit> Runner<U> {
                 // It may have acted, so its copy counts as taken.
                 None => {
                     route.passed = true;
+                    route.record_origin(m);
                     route
                 }
             };
@@ -1652,6 +1712,8 @@ impl<U: Unit> Runner<U> {
             host,
             moves,
             from: Some(m.place.clone()),
+            accepted_at: m.accepted_at(),
+            origins: BTreeMap::new(),
             refused: None,
         })
     }
@@ -1736,10 +1798,10 @@ impl<U: Unit> Runner<U> {
     }
 
     /// Whether this host acts on its copy of a request passed to it: it says so before it
-    /// does, at the revision that it read. `false`: the request was moved meanwhile, or the
-    /// copy is of an earlier record under its id, which was refused before a later one was
-    /// passed here.
-    async fn take(&self, m: &Message, here: &str) -> Result<bool> {
+    /// does, at the revision that it read, and gets the choice as it stands then. `None`: the
+    /// request was moved meanwhile, or the copy is of an earlier record under its id, which
+    /// was refused before a later one was passed here.
+    async fn take(&self, m: &Message, here: &str) -> Result<Option<Route>> {
         let key = self.route_name(m);
         loop {
             let found = self.read_at::<Route>(&key).await?;
@@ -1749,16 +1811,21 @@ impl<U: Unit> Runner<U> {
                 taken: true,
                 moves: found.as_ref().map_or(0, |(route, _)| route.moves),
                 from: found.as_ref().and_then(|(route, _)| route.from.clone()),
+                accepted_at: found.as_ref().and_then(|(route, _)| route.accepted_at),
+                origins: found
+                    .as_ref()
+                    .map(|(route, _)| route.origins.clone())
+                    .unwrap_or_default(),
                 refused: None,
             };
             let written = match found {
                 Some((route, _)) if route.host != here || route.refused.is_some() => {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 Some((route, _)) if route.from.as_ref().is_some_and(|from| m.place <= *from) => {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                Some((route, _)) if route.taken => return Ok(true),
+                Some((route, _)) if route.taken => return Ok(Some(route)),
                 Some((_, revision)) => self.put_at(&key, &own, revision).await?.is_some(),
                 None => match self.ctx.hub.doc_create(&key, to_value(&own)).await {
                     Ok(_) => true,
@@ -1767,7 +1834,7 @@ impl<U: Unit> Runner<U> {
                 },
             };
             if written {
-                return Ok(true);
+                return Ok(Some(own));
             }
         }
     }
@@ -1779,7 +1846,7 @@ impl<U: Unit> Runner<U> {
     }
 
     async fn request_kept(&mut self, d: &Delivery, expired: bool) -> Result<()> {
-        let m = match d.message.clone() {
+        let mut m = match d.message.clone() {
             Ok(m) => m,
             Err(bad) => {
                 tracing::warn!(unit = %self.ctx.unit, subject = %bad.subject, why = %bad.reason,
@@ -1793,7 +1860,8 @@ impl<U: Unit> Runner<U> {
         };
         let id = m.env.id.clone();
         let own = format!("req.{}.", self.ctx.unit);
-        let name = m.env.kind.strip_prefix(&own).unwrap_or_default();
+        let kind = m.env.kind.clone();
+        let name = kind.strip_prefix(&own).unwrap_or_default();
         let kit = matches!(name, "override" | "health");
         let read_only = self.read_only.iter().any(|r| r == name);
         let here = self.ctx.hub.host();
@@ -1837,12 +1905,16 @@ impl<U: Unit> Runner<U> {
             && !read_only
             && m.env.passed
             && let Some(here) = here
-            && !self.take(&m, here).await?
         {
-            tracing::info!(unit = %self.ctx.unit, %id, "a copy that is no longer this host's to act on");
-            d.ack().await?;
-            self.note(|s| s.settled.push(m.place));
-            return Ok(());
+            let Some(route) = self.take(&m, here).await? else {
+                tracing::info!(unit = %self.ctx.unit, %id, "a copy that is no longer this host's to act on");
+                d.ack().await?;
+                self.note(|s| s.settled.push(m.place));
+                return Ok(());
+            };
+            if let Some(at) = route.accepted_at_for(m.env.origin) {
+                m = m.with_original_accepted_at(at);
+            }
         }
         // Its `until` is a whole second, as the envelope carries it and its sender waits
         // to it: late once the clock is there, where the sender's wait ends.
@@ -4036,6 +4108,69 @@ mod tests {
         assert_eq!(
             until_stopped(&gate, async { 7 }, std::future::pending()).await,
             Some(7)
+        );
+    }
+
+    #[test]
+    fn route_origins_match_by_origin_round_trip_and_stay_bounded() {
+        let base = crate::Time::UNIX_EPOCH + chrono::Duration::nanoseconds(123_456_789);
+        let msg = |seq: u64, at: Option<crate::Time>| {
+            let mut place = Place::new("REQ", seq);
+            if let Some(t) = at {
+                place = place.with_accepted_at(t);
+            }
+            let wire = json!({
+                "env": {
+                    "id": "r1",
+                    "kind": "req.worker.work",
+                    "v": 1,
+                    "time": utc_stamp(base),
+                    "sender": "asker",
+                },
+                "body": {},
+            });
+            Message::from_value(wire, place).unwrap()
+        };
+        let mut route = Route {
+            host: "host-a".into(),
+            passed: true,
+            taken: true,
+            moves: 0,
+            from: Some(Place::new("REQ", 1)),
+            accepted_at: Some(base),
+            origins: BTreeMap::new(),
+            refused: None,
+        };
+        // `from` itself is not duplicated into `origins`, and a missing time makes no write.
+        assert!(!route.record_origin(&msg(1, Some(base))));
+        assert!(!route.record_origin(&msg(2, None)));
+        assert!(route.origins.is_empty());
+        assert_eq!(route.accepted_at_for(Some(1)), Some(base));
+        assert_eq!(route.accepted_at_for(Some(2)), None);
+        assert_eq!(route.accepted_at_for(None), None);
+
+        // Recording later originals is idempotent and survives JSON round-trip.
+        let t5 = base + chrono::Duration::seconds(5);
+        assert!(route.record_origin(&msg(5, Some(t5))));
+        assert!(!route.record_origin(&msg(5, Some(t5))));
+        let encoded = serde_json::to_value(&route).unwrap();
+        let decoded: Route = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, route);
+        assert_eq!(decoded.accepted_at_for(Some(1)), Some(base));
+        assert_eq!(decoded.accepted_at_for(Some(5)), Some(t5));
+
+        // Filling past `MAX_ORIGINS` evicts the oldest kept sequences and ignores older ones.
+        for n in 10..(10 + Route::MAX_ORIGINS as u64 + 5) {
+            let t = base + chrono::Duration::seconds(n as i64);
+            assert!(route.record_origin(&msg(n, Some(t))));
+        }
+        assert_eq!(route.origins.len(), Route::MAX_ORIGINS);
+        assert_eq!(route.accepted_at_for(Some(5)), None);
+        assert!(!route.record_origin(&msg(5, Some(t5))));
+        let newest = 10 + Route::MAX_ORIGINS as u64 + 4;
+        assert_eq!(
+            route.accepted_at_for(Some(newest)),
+            Some(base + chrono::Duration::seconds(newest as i64))
         );
     }
 }

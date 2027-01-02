@@ -3,6 +3,7 @@ unit = "builder"
 
 [[step]]
 name = "engine"
+on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/hgl_ai_builder"
 time = "40m"
 
@@ -13,10 +14,12 @@ time = "10m"
 
 [[step]]
 name = "parsers"
+on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/parsers"
 time = "10m"
 
 [[step]]
 name = "recipes"
+on = ["main", "nightly", "release", "workflow-dispatch"]
 run = "tests/recipes"
 time = "20m"
