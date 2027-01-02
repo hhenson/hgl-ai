@@ -527,6 +527,7 @@ row has them all. The service answers between two messages; the command waits 60
 
 - `GROUP` is a command group with the unit's own name, such as `coordinator`, or one that the
   program declares with `Command::groups`. Anywhere else the word `handled` is the unit's.
+  A program that declares none gets the words itself, also after another group of its unit.
 - Without `--unit` it asks the program's own unit, and with it any other service, whose program
   then need not have the command: `hgl-ai coordinator handled --unit lander` asks the lander.
   On a Mac, where no coordinator is installed, `bridge` has it. The forge's program on macOS
