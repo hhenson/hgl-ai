@@ -34,6 +34,7 @@ fn usable(duration: &Duration) -> bool {
 
 impl Kept {
     /// Take a duration; zero is allowed.
+    // new-copy: exception: the four adaptors move to this shared code one by one after hgl-ai#8855.
     pub fn set(&mut self, name: &'static str, value: Option<&Value>, default: Duration) {
         self.set_with(name, value, default, false);
     }
@@ -189,6 +190,7 @@ fn open_lock_file(file: &Path, create: bool) -> io::Result<fs::File> {
 }
 
 /// A logins root that is safe for reading and persisting kept settings.
+// new-copy: exception: the four adaptors move to this shared code one by one after hgl-ai#8855.
 pub fn safe_root(logins: &Logins) -> Option<PathBuf> {
     let clean: PathBuf = logins.root.components().collect();
     if !plain_absolute(&clean) {
@@ -300,6 +302,7 @@ pub fn read(file: &Path) -> io::Result<Good> {
     Ok(serde_json::from_slice(&read_checked(file)?)?)
 }
 
+// new-copy: exception: the four adaptors move to this shared code one by one after hgl-ai#8855.
 pub fn read_checked(path: &Path) -> io::Result<Vec<u8>> {
     let file = fs::OpenOptions::new()
         .read(true)

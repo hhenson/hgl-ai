@@ -25,6 +25,7 @@ impl Default for Cleanup {
     }
 }
 
+// new-copy: exception: the four adaptors move to this shared code one by one after hgl-ai#8855.
 pub struct Cli {
     pub child: tokio::process::Child,
     group: Option<i32>,
@@ -58,6 +59,7 @@ impl Cli {
     }
 
     /// Observe the exit without collecting the child. Can be cancelled.
+    // new-copy: exception: the four adaptors move to this shared code one by one after hgl-ai#8855.
     pub async fn exited(&self) -> io::Result<()> {
         use tokio::signal::unix::{SignalKind, signal};
 
@@ -132,6 +134,7 @@ impl Drop for Cli {
     }
 }
 
+// new-copy: exception: the four adaptors move to this shared code one by one after hgl-ai#8855.
 fn reap_plan(
     alive: bool,
     group: Option<i32>,
@@ -167,6 +170,7 @@ pub struct Output {
 }
 
 /// Run to exit within `timeout`, with at most `limit` bytes of each output.
+// new-copy: exception: the four adaptors move to this shared code one by one after hgl-ai#8855.
 pub async fn output(
     cmd: Command,
     limit: usize,
@@ -207,6 +211,7 @@ pub async fn output(
     })
 }
 
+// new-copy: exception: the four adaptors move to this shared code one by one after hgl-ai#8855.
 async fn read(
     (stdout, stderr): &mut (ChildStdout, Option<ChildStderr>),
     (out, err): &mut (Vec<u8>, Vec<u8>),

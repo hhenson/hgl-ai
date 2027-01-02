@@ -306,6 +306,7 @@ pub fn usage_account(rest: &[String]) -> Option<&str> {
     account_ok(account).then_some(account)
 }
 
+// new-copy: exception: the four adaptors move to this frame one by one after hgl-ai#8855.
 fn usage<V: Vendor>(ctx: &Ctx) -> Result<(), String> {
     let verb = ctx.args.first().map(String::as_str).unwrap_or("");
     let rest = &ctx.args[ctx.args.len().min(1)..];
