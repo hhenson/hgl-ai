@@ -1459,6 +1459,20 @@ impl Bench {
         }
     }
 
+    /// Wait until `doc.release.run.<repo>` has been written with `id`.
+    pub async fn wait_run_id(&self, repo: &str, id: &str) {
+        let key = run::key(repo).unwrap();
+        let id = id.to_owned();
+        self.bus
+            .until(move |hub| {
+                hub.writes()
+                    .iter()
+                    .rfind(|w| w.name == key)
+                    .is_some_and(|w| w.value["id"] == id)
+            })
+            .await;
+    }
+
     /// The run's document, which its contract accepts.
     pub async fn run(&self, repo: &str) -> Value {
         let doc = run::of(&self.unit(), repo).await.unwrap().unwrap();

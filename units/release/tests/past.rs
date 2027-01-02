@@ -1450,6 +1450,65 @@ async fn a_withdrawal_does_not_wait_for_what_the_forge_said_to_be_taken() {
     heard(&bench, 3, 0).await;
 }
 
+/// Within one process, `override base` and `start` serialize their final writes under the
+/// repository turn and revalidate both `doc.release.base.REPO` and `doc.release.run.REPO`:
+/// neither commits against a superseded base or an already-opened run.
+#[tokio::test]
+async fn a_base_override_and_a_start_in_one_process_revalidate_both_documents() {
+    // 1. `override base` passes the open-run check and blocks in its fetch; meanwhile a run
+    // starts. Once the fetch finishes, `base` revalidates under the turn and is refused.
+    let (bench, [first, second, _]) = unknown(false);
+    assert_eq!(
+        says(&bench, &word("say-1", 1, &second, "0.9.41")).await,
+        Ok(())
+    );
+    let unit = bench.preparer();
+    let fetches = bench.world.hold_fetches("hgraph");
+    let w = word("say-2", 2, &first, "0.9.41");
+    let mut saying = Box::pin(unit.base(&w));
+    tokio::select! {
+        done = &mut saying => panic!("base finished while fetch held: {done:?}"),
+        () = fetches.came() => {}
+    }
+    fetches.stay_open();
+    assert_eq!(
+        unit.start("hgraph", "ask-1", None).await.unwrap(),
+        Started::Yes
+    );
+    let refused = saying.await.unwrap().unwrap_err();
+    assert!(refused.contains("has a run that is not over"), "{refused}");
+    unit.advance_all().await;
+    assert!(bench.run("hgraph").await["stop"].is_null());
+
+    // 2. `start` reads the old base and blocks in its fetch; meanwhile `override base` updates
+    // `doc.release.base.REPO`. Once the fetch finishes, `start` revalidates under the turn,
+    // recomputes from the new base, and commits with no withdrawal at `hold`.
+    let (bench, [first, second, third]) = unknown(false);
+    assert_eq!(
+        says(&bench, &word("say-1", 1, &second, "0.9.41")).await,
+        Ok(())
+    );
+    let unit = bench.preparer();
+    let fetches = bench.world.hold_fetches("hgraph");
+    let mut starting = Box::pin(unit.start("hgraph", "ask-1", None));
+    tokio::select! {
+        done = &mut starting => panic!("start finished while fetch held: {done:?}"),
+        () = fetches.came() => {}
+    }
+    fetches.stay_open();
+    assert_eq!(
+        unit.base(&word("say-2", 2, &first, "0.9.41"))
+            .await
+            .unwrap(),
+        Ok(())
+    );
+    assert_eq!(starting.await.unwrap(), Started::Yes);
+    let run = bench.run("hgraph").await;
+    assert_eq!(landings(&run), [&second, &third]);
+    unit.advance_all().await;
+    assert!(bench.run("hgraph").await["stop"].is_null());
+}
+
 /// While `override base` is held at a forge fetch, `health` and commands on the same repository
 /// (such as `override review-renew`) do not wait; once the fetch completes, the next retry
 /// delivers the `done` outcome.
@@ -1606,15 +1665,7 @@ async fn is_set_aside_and_given_again(id: &str, word: &str) {
         "{}",
         done.text
     );
-    bench
-        .bus
-        .until(|hub| {
-            hub.writes()
-                .iter()
-                .rfind(|w| w.name == RUN)
-                .is_some_and(|w| w.value["id"] == id)
-        })
-        .await;
+    bench.wait_run_id("hgraph", id).await;
     assert_eq!(bench.run("hgraph").await["id"], id);
 }
 
@@ -1666,15 +1717,7 @@ async fn a_skip_that_the_last_version_left_half_done_is_finished() {
     let words = ["unskip", "tick-a", "--reason", "It can be read again."];
     let done = way::send(&operator, &way::parse(&words).unwrap()).await;
     assert!(done.unwrap().text.starts_with("unskip tick-a: done"));
-    bench
-        .bus
-        .until(|hub| {
-            hub.writes()
-                .iter()
-                .rfind(|w| w.name == RUN)
-                .is_some_and(|w| w.value["id"] == "tick-a")
-        })
-        .await;
+    bench.wait_run_id("hgraph", "tick-a").await;
     assert_eq!(bench.run("hgraph").await["id"], "tick-a");
     // `base` came with v3.
     let item = json!({ "repo": "hgraph", "head": "a".repeat(40), "tag": "0.9.41" });

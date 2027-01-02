@@ -22,6 +22,8 @@ pub struct Due {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct After {
     pub id: String,
+    /// The repository whose release event created this wish.
+    pub from: String,
     pub at: Time,
     pub until: Time,
 }
@@ -69,6 +71,42 @@ async fn update(hub: &dyn Hub, repo: &str, mut edit: impl FnMut(&mut Wants) -> b
     }
 }
 
+async fn set_slot<T: Clone>(
+    hub: &dyn Hub,
+    repo: &str,
+    slot: impl Fn(&mut Wants) -> &mut Option<T>,
+    value: T,
+    keep_old: impl Fn(&T, &T) -> bool,
+) -> Result<()> {
+    update(hub, repo, |wants| {
+        let target = slot(wants);
+        if target.as_ref().is_some_and(|old| keep_old(old, &value)) {
+            return false;
+        }
+        *target = Some(value.clone());
+        true
+    })
+    .await
+}
+
+async fn clear_slot<T>(
+    hub: &dyn Hub,
+    repo: &str,
+    slot: impl Fn(&mut Wants) -> &mut Option<T>,
+    matches: impl Fn(&T) -> bool,
+) -> Result<()> {
+    update(hub, repo, |wants| {
+        let target = slot(wants);
+        if target.as_ref().is_some_and(&matches) {
+            *target = None;
+            true
+        } else {
+            false
+        }
+    })
+    .await
+}
+
 /// What is wanted for `repo` now.
 pub async fn read(hub: &dyn Hub, repo: &str) -> Result<Wants> {
     Ok(read_at(hub, &key(repo)?).await?.0)
@@ -76,59 +114,35 @@ pub async fn read(hub: &dyn Hub, repo: &str) -> Result<Wants> {
 
 /// Record a due-check wish from `evt.scheduler.tick`. A redelivered or older tick changes nothing.
 pub async fn set_due(hub: &dyn Hub, repo: &str, due: Due) -> Result<()> {
-    update(hub, repo, |wants| {
-        if wants
-            .due
-            .as_ref()
-            .is_some_and(|old| old.id == due.id || old.until > due.until)
-        {
-            return false;
-        }
-        wants.due = Some(due.clone());
-        true
-    })
+    set_slot(
+        hub,
+        repo,
+        |wants| &mut wants.due,
+        due,
+        |old, new| old.id == new.id || old.until > new.until,
+    )
     .await
 }
 
 /// Record a follow-check wish from `evt.release.published`. A redelivered or older release changes
 /// nothing.
 pub async fn set_after(hub: &dyn Hub, repo: &str, after: After) -> Result<()> {
-    update(hub, repo, |wants| {
-        if wants
-            .after
-            .as_ref()
-            .is_some_and(|old| old.id == after.id || old.at > after.at)
-        {
-            return false;
-        }
-        wants.after = Some(after.clone());
-        true
-    })
+    set_slot(
+        hub,
+        repo,
+        |wants| &mut wants.after,
+        after,
+        |old, new| old.id == new.id || old.at > new.at,
+    )
     .await
 }
 
 /// Clear the due-check wish `id`, leaving a newer tick in place.
 pub async fn clear_due(hub: &dyn Hub, repo: &str, id: &str) -> Result<()> {
-    update(hub, repo, |wants| {
-        if wants.due.as_ref().is_some_and(|old| old.id == id) {
-            wants.due = None;
-            true
-        } else {
-            false
-        }
-    })
-    .await
+    clear_slot(hub, repo, |wants| &mut wants.due, |old| old.id == id).await
 }
 
 /// Clear the follow-check wish `id`, leaving a newer release in place.
 pub async fn clear_after(hub: &dyn Hub, repo: &str, id: &str) -> Result<()> {
-    update(hub, repo, |wants| {
-        if wants.after.as_ref().is_some_and(|old| old.id == id) {
-            wants.after = None;
-            true
-        } else {
-            false
-        }
-    })
-    .await
+    clear_slot(hub, repo, |wants| &mut wants.after, |old| old.id == id).await
 }

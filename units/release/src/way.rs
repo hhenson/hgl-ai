@@ -196,7 +196,8 @@ pub fn parse(words: &[&str]) -> Result<Order> {
         }
     }
     let wait = match wait {
-        // The first look at a repository copies it.
+        // External reads run beside the messages and settle on the kit's retry interval (30s by
+        // default), and the first look at a repository copies it.
         None if *way == BASE => Duration::minutes(15),
         None => Duration::minutes(5),
         Some(given) => duration(given).map_err(usage)?,
