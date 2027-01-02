@@ -10,8 +10,8 @@ const SAMPLE: usize = 20;
 /// The TEST slots for one repository at one host, from its live figures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TestSlots {
-    /// Confirmed in-force count for the host's current start.
-    InForce(u64),
+    /// Confirmed in-force count for the host's current start (`None` = key not set in rules).
+    InForce(Option<u64>),
     /// The host has claimed a start epoch whose `doc.builder.resources.<host>`
     /// row is not published yet (e.g. during startup or restart).
     Unavailable,
@@ -20,17 +20,17 @@ pub(super) enum TestSlots {
 impl TestSlots {
     pub(super) fn count(self) -> u64 {
         match self {
-            Self::InForce(n) => n,
-            Self::Unavailable => 0,
+            Self::InForce(Some(n)) => n,
+            Self::InForce(None) | Self::Unavailable => 0,
         }
     }
 
     pub(super) fn confirmed(self) -> bool {
-        matches!(self, Self::InForce(n) if n > 0)
+        matches!(self, Self::InForce(Some(n)) if n > 0)
     }
 
     pub(super) fn may_have_slot(self) -> bool {
-        matches!(self, Self::InForce(n) if n > 0) || matches!(self, Self::Unavailable)
+        self.confirmed() || matches!(self, Self::Unavailable)
     }
 }
 
@@ -216,7 +216,12 @@ impl Worker {
         repo: &str,
     ) -> Result<TestSlots> {
         if host == self.lane.cfg.host {
-            return Ok(TestSlots::InForce(self.slots.test_slots(repo).into()));
+            return Ok(match self.slots.test_slot_setting(repo) {
+                queue::TestSlotSetting::Unknown | queue::TestSlotSetting::Missing => {
+                    TestSlots::InForce(None)
+                }
+                queue::TestSlotSetting::Count(n) => TestSlots::InForce(Some(n.into())),
+            });
         }
         let owner = h.doc_get(&owner::owner_doc(host)).await?;
         let epoch = match &owner {
@@ -231,18 +236,16 @@ impl Worker {
             return Ok(if owner.is_some() || shown.is_some() {
                 TestSlots::Unavailable
             } else {
-                TestSlots::InForce(0)
+                TestSlots::InForce(None)
             });
         };
         match shown {
             Some(d) if d.value["owner"] == epoch => Ok(TestSlots::InForce(
-                d.value["in_force"]["set"]["test_slots"][repo]
-                    .as_u64()
-                    .unwrap_or(0),
+                d.value["in_force"]["set"]["test_slots"][repo].as_u64(),
             )),
             Some(_) => Ok(TestSlots::Unavailable),
             None if owner.is_some() => Ok(TestSlots::Unavailable),
-            None => Ok(TestSlots::InForce(0)),
+            None => Ok(TestSlots::InForce(None)),
         }
     }
 

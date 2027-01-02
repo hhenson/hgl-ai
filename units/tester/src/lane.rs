@@ -924,7 +924,7 @@ impl Lane {
         let shared = (cfg.scratch.as_deref())
             .map(|dir| format!("{:016x}", digest(dir.as_os_str().as_encoded_bytes())));
         let beside = format!(
-            "2 pool={} scratch={}",
+            "3 pool={} scratch={}",
             admission.is_some(),
             shared.as_deref().unwrap_or("none")
         );
@@ -1272,10 +1272,6 @@ impl Lane {
     #[cfg(unix)]
     pub(crate) fn apple_check(&self) -> Option<hgl_ai_kit::Check> {
         self.apple.check()
-    }
-    /// After how long the hub gives a request again that a standby returned.
-    pub(crate) fn standby_return(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.figures().standby_return_seconds.into())
     }
     pub(crate) fn artifact_wait(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.figures().artifact_wait_seconds.into())
@@ -2194,7 +2190,7 @@ pub fn prune_logs(root: &Path, keep: usize) {
             let Some(id) = dir.file_name().and_then(|id| id.to_str()) else {
                 continue;
             };
-            let Ok(Some(_idle)) = live.try_idle(id) else {
+            let Ok(_idle) = live.try_idle(id) else {
                 continue;
             };
             let gone = |r: std::io::Result<()>| match r {
@@ -2203,16 +2199,17 @@ pub fn prune_logs(root: &Path, keep: usize) {
             };
             // The next prune finds a run by its directory with the marker, so the directory
             // goes last, and under another name first: a removal cut short can take the marker
-            // before the rest. Taking the lock made its file anew.
+            // before the rest. `_idle` releases and removes the run's live file on drop.
             let pruned = logs.join(format!("{id}{PRUNED}"));
-            if gone(fs::remove_file(live.dir().join(id)))
-                && gone(fs::remove_file(root.join("index").join(id)))
+            if gone(fs::remove_file(root.join("index").join(id)))
                 && fs::rename(dir, &pruned).is_ok()
             {
                 remove_pruned(&pruned);
             }
         }
     }
+    drop(live);
+    Live::new(&logs).forget_own_idle();
 }
 
 fn remove_pruned(dir: &Path) {

@@ -250,13 +250,15 @@ fn read_result(obj: &Map<String, Value>) -> Option<Outcome> {
         }
         Some(cs)
     } else {
-        if status != 125 || memory_limit || time_limit || stopped {
+        if status != 125
+            || memory_limit
+            || time_limit
+            || stopped
+            || obj.contains_key("command_status")
+        {
             return None;
         }
-        match obj.get("command_status") {
-            None | Some(Value::Null) => None,
-            Some(_) => return None,
-        }
+        None
     };
 
     let method = match obj.get("method") {
@@ -323,14 +325,13 @@ fn parse_size(s: &str) -> Option<u64> {
     };
     let whole: u64 = if int.is_empty() { 0 } else { int.parse().ok()? };
     let mut bytes = whole.checked_shl(shift).filter(|b| b >> shift == whole)?;
-    let frac = frac.trim_end_matches('0');
-    if !frac.is_empty() {
-        let digits: u32 = frac.len().try_into().ok()?;
-        let f: u128 = frac.parse().ok()?;
-        let scale = 10u128.checked_pow(digits)?;
-        let part = f.checked_shl(shift)? / scale;
-        bytes = bytes.checked_add(u64::try_from(part).ok()?)?;
+    let mut part = 0u64;
+    let unit = 1u64 << shift;
+    for &b in frac.as_bytes().iter().rev() {
+        let digit = u64::from(b.checked_sub(b'0').filter(|&d| d < 10)?);
+        part = (digit * unit + part) / 10;
     }
+    bytes = bytes.checked_add(part)?;
     (bytes > 0).then_some(bytes)
 }
 
@@ -725,7 +726,8 @@ mod tests {
             r#"{"cap":"result","status":0,"command_status":0,"admitted":true,"waited_ms":0.0,"memory_limit":false,"time_limit":false,"stopped":false}"#,
             // v3-only held_peak_bytes without admitted/waited_ms.
             r#"{"cap":"result","status":0,"command_status":0,"memory_limit":false,"time_limit":false,"stopped":false,"held_peak_bytes":1024}"#,
-            // Explicit null on non-nullable optional fields.
+            // Explicit null on non-nullable optional fields (including command_status when !admitted).
+            r#"{"cap":"result","status":125,"command_status":null,"admitted":false,"waited_ms":0,"memory_limit":false,"time_limit":false,"stopped":false}"#,
             r#"{"cap":"result","status":0,"command_status":0,"memory_limit":false,"time_limit":false,"stopped":false,"peak_bytes":null}"#,
             r#"{"cap":"result","status":0,"command_status":0,"memory_limit":false,"time_limit":false,"stopped":false,"text":null}"#,
             r#"{"cap":"result","status":0,"command_status":0,"memory_limit":false,"time_limit":false,"stopped":false,"text":""}"#,
@@ -769,11 +771,25 @@ mod tests {
             "1.G",
             " 48gb ",
             "1.0000000000000000000000000000000000000000G",
+            "0.302231454903657293676544P",
+            "0.00000000000000088817841970012523233890533447265625P",
         ] {
             let raw =
                 serde_json::json!({"cap": "soft", "limit": "memory", "soft": soft}).to_string();
             assert!(matches!(read_line(&raw), Some(Line::Soft(_))), "{soft}");
         }
+        assert_eq!(
+            parse_size("0.302231454903657293676544P"),
+            Some(340_282_366_920_938)
+        );
+        assert_eq!(
+            parse_size("0.00000000000000088817841970012523233890533447265625P"),
+            Some(1)
+        );
+        assert_eq!(
+            parse_size("0.00000000000000088817841970012523233890533447265624P"),
+            None
+        );
         for dur in ["240", "0s", " 3m ", "1d"] {
             let raw = serde_json::json!({"cap": "soft", "limit": "time", "soft": dur}).to_string();
             assert!(matches!(read_line(&raw), Some(Line::Soft(_))), "{dur}");

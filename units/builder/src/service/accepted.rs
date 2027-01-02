@@ -248,6 +248,23 @@ impl Worker {
         let pairs = self
             .candidates(hub, request, &Value::Null, wanted, budget)
             .await?;
+        if pairs.is_empty()
+            && let Some(reason) = self.no_test_slot_anywhere(hub, &d.value).await?
+        {
+            if !self.acts_for(hub, &d.value).await?
+                || self.superseded(hub, &d.value).await?.is_some()
+            {
+                return Ok(false);
+            }
+            not_run(hub, &mut d.value, &reason, None);
+            if authors::answerable(&d.value) {
+                d.value["note_owed"] = true.into();
+                authors::takes_note(hub, &mut d.value, &self.lane.cfg.host);
+            }
+            hub.doc_update(name, d.value, d.revision).await?;
+            self.try_publish_ended(hub, &id).await?;
+            return Ok(true);
+        }
         let mut choice = d.value["placing"]["choice"].clone();
         // Everyone goes by the one saved choice, for as long as its host is eligible.
         if !pairs.iter().any(|pair| pair["host"] == choice["host"]) {

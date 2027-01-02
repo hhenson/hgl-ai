@@ -1112,6 +1112,17 @@ async fn way_out(
                 false => stand_in(h, host).await?,
             };
             let on = |host: &str| format!("{end} --host {host}");
+            if status == "queued"
+                && row["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.starts_with(crate::service::SETTINGS_FAULT))
+                && let Some(repo) = crate::service::test_repo(row)
+                && !host.is_empty()
+            {
+                let set =
+                    format!("hgl-ai rules set builder.test_slots.{host}.{repo} 1 --reason TEXT");
+                return Ok(Some((set, other.map(|other| on(&other.host)))));
+            }
             if status == "queued" && matches!(control, Some("draining" | "retired")) {
                 let resume = format!("{over} resume {host} --reason TEXT");
                 return Ok(Some((resume, other.map(|other| on(&other.host)))));
@@ -1141,7 +1152,21 @@ async fn way_out(
             }
         }
         "pass" | "fail" | "not-run" if windows_owner => "ask for a new build".into(),
-        "not-run" => with_settle(row, format!("hgl-ai build again {id}")),
+        "not-run" => {
+            if row["reason"]
+                .as_str()
+                .is_some_and(|r| r.starts_with(crate::service::SETTINGS_FAULT))
+                && let Some(repo) = crate::service::test_repo(row)
+                && let Some(host) = row["host"].as_str().filter(|h| !h.is_empty())
+            {
+                format!(
+                    "hgl-ai rules set builder.test_slots.{host}.{repo} 1 --reason TEXT, then \
+                     hgl-ai build again {id}"
+                )
+            } else {
+                with_settle(row, format!("hgl-ai build again {id}"))
+            }
+        }
         "pass" | "fail" => match is_replaced(h, row).await? {
             true => format!("hgl-ai build again {id}"),
             false => format!("{over} fresh {id} --reason TEXT"),
@@ -1725,6 +1750,25 @@ pub(crate) async fn client(
             };
             if is_unplaced(&row) {
                 row["reason"] = "it waits for a builder and tester pair".into();
+            } else if row["status"] == "queued"
+                && !windows_owner
+                && !in_turn(h)
+                && let Some(repo) = crate::service::test_repo(&row)
+                && let Some(host) = row["host"].as_str().filter(|s| !s.is_empty())
+                && let Some(res) = h
+                    .doc_get(&format!("{}{host}", crate::service::resources::IN_FORCE))
+                    .await?
+                && let Some(set) = res.value["in_force"]["set"].as_object()
+            {
+                let configured = set
+                    .get("test_slots")
+                    .and_then(|m| m.get(repo))
+                    .and_then(Value::as_u64)
+                    .map(|n| n.min(u32::MAX as u64) as u32);
+                if let Some(why) = crate::service::no_test_slot(host, repo, configured) {
+                    row.as_object_mut().unwrap().remove("queue_position");
+                    row["reason"] = why.into();
+                }
             }
             let state = control.as_ref().and_then(|d| d.value["state"].as_str());
             if let Some((way, if_gone)) = way_out(h, &row, state, windows_owner).await? {
