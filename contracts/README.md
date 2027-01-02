@@ -54,10 +54,10 @@ be named on the way there, that id first needs a ruling of its own, stated here.
 Two exceptions, each by a ruling of the operator:
 
 - By the rulings on hgl-ai#8414 (q-0b1599e3) and hgl-ai#8972 (q-f28b83f2) `evt.watcher.stall`
-  may stand in v2, v4, v6, v9 and v10. The hub holds v2 alone: a count of `EVT` on 2 January
-  2027 found no event of v4, v6 or v9, whose watcher was never installed. So the readers drop
-  v4 and v6 as they take v10 (hgl-ai#8972, hgl-ai#8973). The watcher then writes v10 alone, and
-  v4 and v6 leave this exception (hgl-ai#8970). v2 stays until 14 days, the age of `EVT`, after
+  may stand in v2, v9 and v10. The hub holds v2 alone: a count of `EVT` on 2 January 2027
+  found no event of v4, v6 or v9, whose watcher was never installed. The watcher writes v10
+  alone (hgl-ai#8970), and its readers take v2, v9 and v10 (hgl-ai#8972, hgl-ai#8973).
+  v2 stays until 14 days, the age of `EVT`, after
   that watcher is installed. `units/checks/version-exceptions.tsv` carries the row for
   `version-limit`. hgl-ai#8518 records the date, deletes the old versions and then removes this
   exception and that row.

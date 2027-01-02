@@ -1263,7 +1263,9 @@ async fn a_live_rule_can_send_the_waiting_head_back() {
             r["lander"]["group_conflict"][repo] = json!("turn");
         })
         .await;
-        give(&ctx, &changed(if repo == "demo" { 45 } else { 44 })).await;
+        let mut event = changed(if repo == "demo" { 45 } else { 44 });
+        event.body["keys"] = json!([format!("lander.group_conflict.{repo}")]);
+        give(&ctx, &event).await;
         assert_eq!(all(&p, "note.sendback").len(), usize::from(repo == "demo"));
     }
     let note = &all(&p, "note.sendback")[0].body;
