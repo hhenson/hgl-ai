@@ -423,6 +423,14 @@ impl Lander {
             judged.standing.take::<()>(1, Err(on(1, why)));
         }
         let asked = asked.as_ref().map_err(String::as_str);
+        if let Some(main) = judged.main.as_deref()
+            && lane.stack_libs_main.as_deref() != Some(main)
+            && let Some(remotes) = &lane.remotes
+        {
+            let libs = crate::libs::read_users_for_past(&remotes.ws, &[main]).await;
+            lane.stack.set_libs(libs);
+            lane.stack_libs_main = Some(main.to_owned());
+        }
         judged.standing.word = lane.words.get(&ask.request).cloned();
         let wide = judged
             .change
@@ -839,20 +847,30 @@ impl Lander {
             Ok(file) => match choose(ws, &ask.repo, &file, &paths, [main, &staged.merge]).await? {
                 Err(e) if lane.flow_destination => {
                     unplanned = Some(e);
-                    Ok((plan::REPOSITORY.to_owned(), file))
+                    Ok((
+                        plan::Chosen {
+                            primary: plan::REPOSITORY.to_owned(),
+                            is_library: false,
+                            lib_users: BTreeSet::new(),
+                        },
+                        file,
+                    ))
                 }
-                other => other.map(|unit| (unit, file)),
+                other => other.map(|chosen| (chosen, file)),
             },
             Err(e) => Err(on(5, e.to_string())),
         };
-        let Some((unit, file)) = j.standing.take(1, chosen) else {
+        let Some((chosen, file)) = j.standing.take(1, chosen) else {
             return Ok(j);
         };
+        let unit = chosen.primary.clone();
         j.rows = plan::rows(&file, &ask.repo).clone();
-        j.scope = plan::scope(&unit, &j.rows);
+        j.scope = plan::scope_of(&chosen, &j.rows);
+        j.is_library = chosen.is_library;
         j.change = Some(Changes {
             unit: unit.clone(),
             paths,
+            extra_targets: BTreeSet::new(),
         });
         let source = Source {
             ws,
@@ -873,11 +891,16 @@ impl Lander {
         }
         let gate = match targets {
             Ok(targets) => {
+                if let Some(change) = &mut j.change {
+                    change.extra_targets = targets.iter().skip(1).map(|t| t.unit.clone()).collect();
+                }
+                let target_names: Vec<String> = targets.iter().map(|t| t.unit.clone()).collect();
+                let single_unit = targets.len() == 1 && !j.is_library;
                 j.targets = targets;
                 let own = lane.gates.iter().filter(|row| row.request == ask.request);
                 let own: Vec<_> = own.cloned().collect();
-                let past = Past::new(ws, &staged, &unit, &own);
-                let above = if lane.train.is_some() {
+                let past = Past::for_targets(ws, &staged, target_names, &own);
+                let above = if lane.train.is_some() || !single_unit {
                     Ok(None)
                 } else {
                     Box::pin(self.above(lane, &source, ask, &unit, &own, &mut j)).await
@@ -1067,8 +1090,28 @@ pub(super) async fn changed(
     let (tree, paths) = remotes.merged_paths(main, &ask.head, Stage::Single).await?;
     let paths = paths.combined();
     let file = landing_file(s)?;
-    let unit = choose(ws, &ask.repo, &file, &paths, [main, &tree]).await??;
-    Ok(Changes { unit, paths })
+    let chosen = choose(ws, &ask.repo, &file, &paths, [main, &tree]).await??;
+    let mut extra_targets = BTreeSet::new();
+    if chosen.is_library || !chosen.lib_users.is_empty() {
+        let libs = crate::libs::read_users_for_past(ws, &[main, &tree]).await;
+        for lib in &chosen.lib_users {
+            extra_targets.insert(lib.clone());
+            if let Some(users) = libs.get(lib) {
+                extra_targets.extend(users.iter().cloned());
+            }
+        }
+        if chosen.is_library
+            && let Some(users) = libs.get(&chosen.primary)
+        {
+            extra_targets.extend(users.iter().cloned());
+        }
+        extra_targets.remove(&chosen.primary);
+    }
+    Ok(Changes {
+        unit: chosen.primary,
+        paths,
+        extra_targets,
+    })
 }
 
 /// The gate of these paths. The outer error is git's, the inner says why
@@ -1079,7 +1122,7 @@ pub(super) async fn choose(
     file: &Value,
     paths: &BTreeSet<String>,
     commits: [&str; 2],
-) -> Result<Result<String>> {
+) -> Result<Result<plan::Chosen>> {
     let rows = plan::rows(file, repo);
     if plan::whole(rows) {
         let trees = ["units/ in main", "units/ in the merge"];
@@ -1092,7 +1135,7 @@ pub(super) async fn choose(
             }
         }
     }
-    Ok(plan::unit_of(repo, rows, paths))
+    Ok(plan::choose(repo, rows, paths))
 }
 
 /// Why the record so far ends this ask, whatever git and the gate say: the

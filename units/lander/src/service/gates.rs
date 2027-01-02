@@ -243,7 +243,18 @@ impl Lander {
             }
         };
         let (staged, names) = (&planned.staged, &planned.names);
-        let file = plan::tests_file(&gate.ask.repo, gate.unit, staged);
+        let is_lib = plan::is_unit(gate.unit)
+            && ws
+                .lib_manifests(&staged.merge, "libs/ in the merge", &[])
+                .await?
+                .contains_key(gate.unit);
+        let file = plan::tests_file_in(
+            &gate.ask.repo,
+            gate.unit,
+            is_lib,
+            &staged.main,
+            &staged.merge,
+        );
         let recipe = ws.texts(&[file]).await?.pop().flatten();
         let recipe = recipe.with_context(|| format!("missing tests.toml on top of {names}"))?;
         let past = Past::new(ws, staged, gate.unit, own);
@@ -342,9 +353,25 @@ impl Lander {
         // Area plans are trusted only on published main, never on a
         // preceding member's unlanded change of the builder.
         let main = j.main.as_deref().context("missing main")?;
+        let libs = if targets.iter().any(|t| plan::is_unit(&t.unit)) {
+            remotes
+                .ws
+                .lib_manifests(&staged.merge, "libs/ in the merge", &[])
+                .await?
+        } else {
+            BTreeMap::new()
+        };
         let files: Vec<_> = targets
             .iter()
-            .map(|t| plan::tests_file_at(&ask.repo, &t.unit, main, &staged.merge))
+            .map(|t| {
+                plan::tests_file_in(
+                    &ask.repo,
+                    &t.unit,
+                    libs.contains_key(&t.unit),
+                    main,
+                    &staged.merge,
+                )
+            })
             .collect();
         if lane.train.is_some() {
             j.after = after;

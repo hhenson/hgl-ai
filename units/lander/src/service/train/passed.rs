@@ -47,7 +47,10 @@ impl Lander {
                 return Ok(false);
             };
             let different = |first: &Admission| first.targets != judged.targets;
-            if !plan::is_unit(&target.unit) || members.first().is_some_and(different) {
+            if !plan::is_unit(&target.unit)
+                || judged.is_library
+                || members.first().is_some_and(different)
+            {
                 return Ok(false);
             }
             let unit = target.unit.clone();

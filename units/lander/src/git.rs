@@ -771,45 +771,67 @@ impl GitWorkspace {
         which: &str,
         manifests: &[&str],
     ) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        self.dir_manifests("units", commit, which, manifests).await
+    }
+
+    /// Direct directories under `libs/` in `commit`, and which of `manifests` exist as
+    /// non-directory entries in each.
+    pub(crate) async fn lib_manifests(
+        &self,
+        commit: &str,
+        which: &str,
+        manifests: &[&str],
+    ) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        self.dir_manifests("libs", commit, which, manifests).await
+    }
+
+    async fn dir_manifests(
+        &self,
+        root: &str,
+        commit: &str,
+        which: &str,
+        manifests: &[&str],
+    ) -> Result<BTreeMap<String, BTreeSet<String>>> {
         check_head(commit)?;
         let mut left = MOST_TREE;
-        let args = ["ls-tree", "-z", "--full-tree", commit, "--", "units/"];
+        let prefix = format!("{root}/");
+        let args = ["ls-tree", "-z", "--full-tree", commit, "--", &prefix];
         let listing = self
             .run_budget(&args, None, which, MOST_TREE, &mut left)
             .await?;
-        let mut units = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut dirs = BTreeMap::<String, BTreeSet<String>>::new();
         let mut queries = Vec::new();
         for (kind, oid, path) in parse_tree_entries(&listing)? {
             if kind != "tree" {
                 continue;
             }
-            let Some(unit) = path.strip_prefix("units/") else {
+            let Some(name) = path.strip_prefix(&prefix) else {
                 continue;
             };
-            if unit.is_empty() || unit.contains('/') {
+            if name.is_empty() || name.contains('/') {
                 continue;
             }
-            units.entry(unit.to_owned()).or_default();
-            if unit.contains('\n') {
+            dirs.entry(name.to_owned()).or_default();
+            if name.contains('\n') {
                 let args = ["ls-tree", "-z", oid];
                 let entries = self
                     .run_budget(&args, None, which, MOST_TREE, &mut left)
                     .await?;
-                let found = units.get_mut(unit).expect("inserted");
-                for (kind, _, name) in parse_tree_entries(&entries)? {
-                    if kind != "tree" && manifests.contains(&name) {
-                        found.insert(name.to_owned());
+                let found = dirs.get_mut(name).expect("inserted");
+                for (kind, _, entry) in parse_tree_entries(&entries)? {
+                    if kind != "tree" && manifests.contains(&entry) {
+                        found.insert(entry.to_owned());
                     }
                 }
                 continue;
             }
             for &manifest in manifests {
-                let spec = format!("{commit}:units/{unit}/{manifest}");
-                queries.push((unit.to_owned(), manifest, spec));
+                let spec = format!("{commit}:{root}/{name}/{manifest}");
+                queries.push((name.to_owned(), manifest, spec));
             }
         }
         if queries.is_empty() {
-            return Ok(units);
+            return Ok(dirs);
         }
         let asked: String = queries.iter().map(|(_, _, q)| format!("{q}\n")).collect();
         let args = ["cat-file", "--batch-check=%(objecttype)"];
@@ -818,13 +840,13 @@ impl GitWorkspace {
             .await?;
         let lines: Vec<_> = types.split_terminator('\n').collect();
         anyhow::ensure!(lines.len() == queries.len(), "incomplete Git object types");
-        for (line, (unit, manifest, spec)) in lines.into_iter().zip(queries) {
+        for (line, (name, manifest, spec)) in lines.into_iter().zip(queries) {
             if is_manifest_type(line, &spec) {
-                let found = units.get_mut(&unit).expect("inserted");
+                let found = dirs.get_mut(&name).expect("inserted");
                 found.insert(manifest.to_owned());
             }
         }
-        Ok(units)
+        Ok(dirs)
     }
 
     async fn run_budget(

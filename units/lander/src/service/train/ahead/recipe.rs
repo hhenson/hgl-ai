@@ -89,19 +89,31 @@ impl RecipePlan {
         let tip = gate.tip();
         let base = &gate.members[0].staged.main;
         let whole = unit == plan::REPOSITORY;
-        let own = plan::is_unit(unit)
-            && ws
-                .unit_manifests(base, "units/ in compile base", &[])
-                .await?
-                .contains_key(unit);
-        let reviewed = !whole && !own;
-        let dir = plan::recipe_dir(repo, unit, own);
+        let own = if !plan::is_unit(unit) {
+            plan::OwnDir::Reviewed
+        } else if ws
+            .unit_manifests(base, "units/ in compile base", &[])
+            .await?
+            .contains_key(unit)
+        {
+            plan::OwnDir::Unit
+        } else if ws
+            .lib_manifests(base, "libs/ in compile base", &[])
+            .await?
+            .contains_key(unit)
+        {
+            plan::OwnDir::Lib
+        } else {
+            plan::OwnDir::Reviewed
+        };
+        let reviewed = !whole && own == plan::OwnDir::Reviewed;
+        let dir = plan::recipe_dir_in(repo, unit, own);
         let files = [
             format!("{base}:{dir}recipe.toml"),
             if reviewed {
                 format!("{base}:{dir}tests.toml")
             } else {
-                plan::tests_file_at(repo, unit, base, &tip.merge)
+                plan::tests_file_in(repo, unit, own == plan::OwnDir::Lib, base, &tip.merge)
             },
         ];
         let texts = ws.texts(&files).await?;

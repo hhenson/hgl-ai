@@ -150,6 +150,8 @@ pub(super) struct Decision {
     above_predecessor: bool,
     /// The changed target first.
     targets: Vec<GateUnit>,
+    /// True when the changed target is a shared library (`libs/<name>/`), not deployed.
+    pub(super) library: bool,
     /// Of each target on each of its platforms, in that order.
     passes: Vec<DispatchPass>,
     /// The earlier main of each, if it was not on the staged one.
@@ -997,6 +999,10 @@ impl<M: Borrow<Message>> Gate<'_, M> {
             return (st, None);
         };
         review.judged = flow.judged.clone();
+        let library = self
+            .scope
+            .iter()
+            .any(|s| *s == format!("libs/{}/", self.unit));
         let decision = Decision {
             snapshot,
             signoff: bar.then_some(facts.signed).flatten(),
@@ -1005,6 +1011,7 @@ impl<M: Borrow<Message>> Gate<'_, M> {
             review,
             above_predecessor,
             targets,
+            library,
             passes,
             bases,
             read,
@@ -1246,7 +1253,8 @@ impl<M: Borrow<Message>> Gate<'_, M> {
             plan::REPOSITORY => Some(Change::read(&remote.ws, staged).await?),
             _ => None,
         };
-        let past = Past::new(&remote.ws, staged, self.unit, &[]);
+        let target_names: Vec<String> = targets.iter().map(|t| t.unit.clone()).collect();
+        let past = Past::for_targets(&remote.ws, staged, target_names, &[]);
         let (mut passes, mut bases) = (Vec::new(), Vec::new());
         let each = targets
             .iter()
