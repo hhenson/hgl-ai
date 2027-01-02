@@ -1213,12 +1213,13 @@ async fn a_probe_at_fault_is_named_to_a_person() -> Result<()> {
 
 /// The label `hold` on this pull request, as the operator puts it.
 async fn is_held(play: &Play, pr: u64) -> Result<()> {
+    is_labelled(play, pr, &["tier-2", "hold"]).await
+}
+
+async fn is_labelled(play: &Play, pr: u64, names: &[&str]) -> Result<()> {
     let fleet = &play.run.fleet;
-    let on = pull_labelled(
-        &fleet.facts().await?,
-        &format!("held-{pr}"),
-        &["tier-2", "hold"],
-    );
+    let id = format!("{}-{pr}", names.join("-"));
+    let on = pull_labelled(&fleet.facts().await?, &id, names);
     let head = fleet.on(&format!("refs/pull/{pr}/head")).await?;
     let on = for_other(&[on], &fleet.rig.staged.head, &head, pr - 34);
     fleet.publish(&on).await
@@ -1270,6 +1271,47 @@ async fn a_search_that_a_member_left_is_given_up_and_the_rest_has_its_gate_at_on
         play.stop().await?;
     }
     Ok(())
+}
+
+/// hgl-ai#8493: one platform fails, and the builder of the other is stopped. The search and the
+/// landing go on, and that builder is asked again once it is back, here by another lander.
+#[tokio::test]
+async fn a_landing_goes_on_while_a_stopped_builder_answers_no_cancellation() -> Result<()> {
+    let red: Rule = |prs, _| prs.contains(&35);
+    let mut play = whole_stack_of(&FOUR[..3], Work::BuildFails, 24, red).await?;
+    let silent = requests(&play.run).pop().unwrap();
+    play.done.insert(silent.env.id.clone());
+    let builder = play.run.fleet.hub("builder");
+    let mute = builder.doc_create(MUTE, json!({})).await?;
+    let id = &silent.body["id"];
+    let key = format!("doc.builder.build.{}", id.as_str().unwrap());
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    for field in ["repo", "head", "purpose"] {
+        doc.value[field] = silent.body[field].clone();
+    }
+    doc.value["host"] = json!("build-a");
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    let play = play.lands(&[34, 36]).await?;
+    assert!(is_given_up(&play, &silent).await?);
+    let doc = builder.doc_get(&key).await?.unwrap();
+    assert!(matches!(
+        doc.value["status"].as_str(),
+        Some("queued" | "running")
+    ));
+
+    builder.doc_delete(MUTE, mute).await?;
+    let of = |hub: &MemoryHub| {
+        let all = stated(hub, "req.builder.cancel");
+        all.iter().filter(|m| m.body["id"] == *id).count()
+    };
+    let before = of(&play.run.hub);
+    assert!(before > 0);
+    let sign = json!({"unit":"builder","host":"build-a"});
+    builder
+        .doc_create("doc.builder.alive.build-a", sign)
+        .await?;
+    play.run.until(|hub| of(hub) > before).await?;
+    play.stop().await
 }
 
 /// The red tip is below the one that left, so the search is still of use.
@@ -1377,4 +1419,340 @@ async fn a_search_whose_members_are_all_held_ends_without_a_replacement() -> Res
     assert!(is_given_up(&play, &probe).await?);
     assert_eq!(requests(&play.run).len(), before.len());
     play.stop().await
+}
+
+const LATER: &str = "no new gate under the label later";
+
+/// The label `later` only delays a start here.
+fn delays_a_start(run: &Run) -> Result<()> {
+    let file = run.fleet.dir.path().join("host.toml");
+    let text = std::fs::read_to_string(&file)?;
+    let list = "[lander]\nwait_labels=['later']\n";
+    Ok(std::fs::write(file, text.replacen("[lander]\n", list, 1))?)
+}
+
+/// Two with units under their gate.
+async fn pair_with_a_wait_label() -> Result<Play> {
+    let play = stack_of(&UNITS[..2], Work::Pass, 24, |_, _| false).await?;
+    delays_a_start(&play.run)?;
+    Ok(play)
+}
+
+/// Only the event of the label. The forge's document still has those from before.
+async fn is_told(play: &Play, pr: u64, label: &str) -> Result<()> {
+    let fleet = &play.run.fleet;
+    let on = pull_labelled(&fleet.facts().await?, "told", &["tier-2", label]);
+    let head = fleet.on(&format!("refs/pull/{pr}/head")).await?;
+    for m in for_other(&[on], &fleet.rig.staged.head, &head, pr - 34) {
+        fleet.hub("forge").publish(jetstream::draft(&m)).await?;
+    }
+    Ok(())
+}
+
+async fn is_read(play: &Play, pr: u64) -> Result<()> {
+    let head = play.run.fleet.on(&format!("refs/pull/{pr}/head")).await?;
+    play.run.fleet.adaptor.refresh(pr, &head, None).await?;
+    Ok(())
+}
+
+/// The members of the gate that is saved.
+fn saved(hub: &MemoryHub) -> Vec<u64> {
+    let doc = last_of(hub, KEY);
+    let members = doc["train_gate"]["members"].as_array();
+    let pr = |m: &Value| m["staged"]["pr"].as_u64().unwrap();
+    members.into_iter().flatten().map(pr).collect()
+}
+
+/// #8492: the label comes after the last build and test, and before the look at them.
+#[tokio::test]
+async fn a_passed_group_lands_though_a_member_may_start_no_gate_any_more() -> Result<()> {
+    let mut play = pair_with_a_wait_label().await?;
+    let before = requests(&play.run).len();
+    play.answer().await?;
+    is_labelled(&play, 35, &["tier-2", "later"]).await?;
+    let play = play.lands(&[34, 35]).await?;
+    assert_eq!(requests(&play.run).len(), before);
+    play.stop().await
+}
+
+#[tokio::test]
+async fn a_hold_after_the_last_test_still_keeps_a_passed_group_from_landing() -> Result<()> {
+    let mut play = pair_with_a_wait_label().await?;
+    play.answer().await?;
+    is_held(&play, 35).await?;
+    play.run.until(|hub| saved(hub) == [34]).await?;
+    assert!(pushes(&play.run).is_empty());
+    play.lands(&[34]).await?.stop().await
+}
+
+/// The group falls apart by the hold, so what is left needs a new gate, and that one waits.
+#[tokio::test]
+async fn a_wait_label_counts_again_once_the_group_needs_another_gate() -> Result<()> {
+    let mut play = pair_with_a_wait_label().await?;
+    let before = requests(&play.run).len();
+    is_labelled(&play, 35, &["tier-2", "later"]).await?;
+    is_held(&play, 34).await?;
+    play.answer().await?;
+    let waits = |hub: &MemoryHub| {
+        let last = told(hub, 35).pop();
+        saved(hub).is_empty() && last.is_some_and(|m| row(&m, 7) == ("fails", LATER))
+    };
+    play.run.until(waits).await?;
+    idle(&play.run).await;
+    assert_eq!(requests(&play.run).len(), before);
+    assert!(pushes(&play.run).is_empty());
+    play.stop().await
+}
+
+/// Line 5 says that the finished gate waits for the forge.
+fn stays(hub: &MemoryHub, pr: u64) -> bool {
+    let last = told(hub, pr).pop();
+    last.is_some_and(|m| row(&m, 5).1.contains("stays while the forge reads"))
+}
+
+/// The event comes first, and the forge reads the labels later. The finished gate stays until
+/// then. A hold that is read ends it, and so does a forge that reads nothing in time.
+async fn stays_for_the_forge(label: &str, flow: bool, reads: bool) -> Result<()> {
+    // The played forge takes no units under landing rules.
+    let mut play = match flow {
+        true => whole_stack_of(&FOUR[..2], Work::Pass, 24, |_, _| false).await?,
+        false => stack_of(&UNITS[..2], Work::Pass, 24, |_, _| false).await?,
+    };
+    delays_a_start(&play.run)?;
+    // The clock of the tests moves on by this wait alone.
+    play.run.fleet.figures(&format!(
+        "risk_seconds={}\nretry_seconds={RETRY}\nlease_seconds={}",
+        2 * RETRY,
+        3 * RETRY
+    ))?;
+    if flow {
+        super::flow::flow_needs(&play.run, &["tested", "no-hold"]).await?;
+        idle(&play.run).await;
+    }
+    let before = requests(&play.run).len();
+    play.answer().await?;
+    is_told(&play, 35, label).await?;
+    // The one that is unread says so too.
+    play.run
+        .until(|hub| stays(hub, 34) && stays(hub, 35))
+        .await?;
+    assert_eq!(saved(&play.run.hub), [34, 35]);
+    assert!(pushes(&play.run).is_empty());
+    if reads {
+        is_read(&play, 35).await?;
+    }
+    if reads && label == "later" {
+        play.run.until(|hub| landings(hub) == [34, 35]).await?;
+        assert_eq!(requests(&play.run).len(), before);
+        return play.stop().await;
+    }
+    play.run.until(|hub| saved(hub) == [34]).await?;
+    assert!(pushes(&play.run).is_empty());
+    play.stop().await
+}
+
+#[tokio::test]
+async fn a_passed_group_waits_for_the_forge_to_read_a_label_that_it_told_of() -> Result<()> {
+    stays_for_the_forge("later", false, true).await
+}
+
+/// Where the labels are unread, nothing tells what it has to prove either.
+#[tokio::test]
+async fn a_passed_group_waits_for_the_forge_under_landing_rules_too() -> Result<()> {
+    stays_for_the_forge("later", true, true).await
+}
+
+#[tokio::test]
+async fn a_passed_group_ends_by_a_hold_once_read_or_when_nothing_is_read_in_time() -> Result<()> {
+    stays_for_the_forge("hold", false, true).await?;
+    stays_for_the_forge("later", false, false).await
+}
+
+/// The label of the first is read, and that of the second between two looks.
+#[tokio::test]
+async fn a_passed_group_stays_whole_when_two_labels_come_and_one_is_read_later() -> Result<()> {
+    let mut play = pair_with_a_wait_label().await?;
+    let before = requests(&play.run).len();
+    play.answer().await?;
+    is_labelled(&play, 34, &["tier-2", "later"]).await?;
+    is_told(&play, 35, "later").await?;
+    caught_up(&play.run).await?;
+    play.run.lander.exercise_round("demo").await?;
+    assert_eq!(saved(&play.run.hub), [34, 35]);
+    is_read(&play, 35).await?;
+    play.run
+        .until(|hub| landings(hub) == [34, 35] || saved(hub).len() < 2)
+        .await?;
+    assert_eq!(landings(&play.run.hub), [34, 35]);
+    assert_eq!(requests(&play.run).len(), before);
+    play.stop().await
+}
+
+#[tokio::test]
+async fn the_only_member_of_a_gate_says_that_it_waits_for_the_forge() -> Result<()> {
+    let mut play = stack_of(&UNITS[..1], Work::Pass, 24, |_, _| false).await?;
+    delays_a_start(&play.run)?;
+    play.answer().await?;
+    is_told(&play, 34, "later").await?;
+    play.run.until(|hub| stays(hub, 34)).await?;
+    assert_eq!(saved(&play.run.hub), [34]);
+    is_read(&play, 34).await?;
+    play.run.until(|hub| landings(hub) == [34]).await?;
+    play.stop().await
+}
+
+/// The label comes once the look has read #35, and before the gate of the same members on
+/// another platform is saved.
+#[tokio::test]
+async fn a_wait_label_since_the_look_counts_for_a_gate_on_other_platforms() -> Result<()> {
+    let mut play = whole_stack_of(&FOUR[..3], Work::Pass, 24, |_, _| false).await?;
+    delays_a_start(&play.run)?;
+    play.run.fleet.figures(&format!(
+        "train_reads=1\nretry_seconds={RETRY}\nlease_seconds={}",
+        3 * RETRY
+    ))?;
+    let before = requests(&play.run).len();
+    one_platform(&play)?;
+    play.answer().await?;
+    caught_up(&play.run).await?;
+    let lander = play.run.lander.clone();
+    let hub = play.run.hub.clone();
+    let mut round = Box::pin(async move { lander.exercise_round("demo").await });
+    let last = held_at(&hub, round.as_mut(), "get:doc.forge.risk.demo.36", |_| true).await;
+    is_labelled(&play, 35, &["tier-2", "later"]).await?;
+    last.open();
+    round.await?;
+    play.run.until(|hub| gates(hub).len() > before).await?;
+    assert_eq!(saved(&hub), [34, 36]);
+    for job in &requests(&play.run)[before..] {
+        assert_eq!(play.members(job).await?, BTreeSet::from([34, 36]));
+    }
+    play.stop().await
+}
+
+/// A probe that passed counts no more, so the group starts again from its whole gate.
+#[tokio::test]
+async fn a_wait_label_counts_again_once_the_search_is_stale() -> Result<()> {
+    let red: Rule = |prs, _| prs.contains(&37);
+    let mut play = whole_stack_of(&FOUR, Work::BuildFails, 24, red).await?;
+    delays_a_start(&play.run)?;
+    let passed = |hub: &MemoryHub| {
+        let gate = last_of(hub, KEY)["train_gate"].clone();
+        gate["search"]["passed"]
+            .as_object()
+            .map(|all| all.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    while passed(&play.run.hub).is_empty() {
+        assert!(!play.step(|_| false).await?);
+    }
+    let before = requests(&play.run).len();
+    for key in passed(&play.run.hub) {
+        let hub = play.run.fleet.hub(key.split('.').nth(1).unwrap());
+        let mut doc = hub.doc_get(&key).await?.unwrap();
+        doc.value["replaced"] = json!({"by":"20261220-070100-ab0009"});
+        hub.doc_update(&key, doc.value, doc.revision).await?;
+    }
+    is_labelled(&play, 36, &["tier-2", "later"]).await?;
+    play.answer().await?;
+    play.run.until(|hub| gates(hub).len() > before).await?;
+    assert_eq!(saved(&play.run.hub), [34, 35, 37]);
+    for job in &requests(&play.run)[before..] {
+        assert!(!play.members(job).await?.contains(&36));
+    }
+    play.stop().await
+}
+
+fn one_platform(play: &Play) -> Result<()> {
+    let rows = "tiers.2.review_receipt=false\n\
+                [github.gate.demo.units.repository]\nverdicts=['linux-x86_64']\n";
+    Fleet::rows(play.run.fleet.dir.path(), rows)
+}
+
+/// The platforms of a repository without units are of the gate and not of its members.
+#[tokio::test]
+async fn a_wait_label_counts_again_once_the_gate_has_other_platforms() -> Result<()> {
+    let mut play = whole_stack_of(&FOUR[..2], Work::Pass, 24, |_, _| false).await?;
+    delays_a_start(&play.run)?;
+    let before = requests(&play.run).len();
+    is_labelled(&play, 35, &["tier-2", "later"]).await?;
+    one_platform(&play)?;
+    play.answer().await?;
+    play.run
+        .until(|hub| saved(hub) == [34] && gates(hub).len() > before)
+        .await?;
+    for job in &requests(&play.run)[before..] {
+        assert_eq!(play.members(job).await?, BTreeSet::from([34]));
+    }
+    assert!(pushes(&play.run).is_empty());
+    play.stop().await
+}
+
+/// #34 is held, and the work of the gate ends, after the look at the gate and before the one
+/// at the later asks of the same round.
+#[tokio::test]
+async fn the_look_at_later_asks_saves_no_new_gate_under_a_wait_label() -> Result<()> {
+    let (mut play, later) = stack_with_waiting(&UNITS, 2, Work::Pass, 24, |_, _| false).await?;
+    delays_a_start(&play.run)?;
+    let before = requests(&play.run).len();
+    is_labelled(&play, 35, &["tier-2", "later"]).await?;
+    for ask in later {
+        accepted(&play.run, ask).await?;
+    }
+    caught_up(&play.run).await?;
+    let lander = play.run.lander.clone();
+    let hub = play.run.hub.clone();
+    let mut round = Box::pin(async move { lander.exercise_round("demo").await });
+    // The look at the gate does not read the third.
+    let between = held_at(&hub, round.as_mut(), "get:doc.forge.risk.demo.36", |_| true).await;
+    play.answer().await?;
+    is_held(&play, 34).await?;
+    caught_up(&play.run).await?;
+    between.open();
+    round.await?;
+    assert_ne!(saved(&hub), [35]);
+    play.run
+        .until(|hub| gates(hub).len() > before || saved(hub) == [36])
+        .await?;
+    for job in &requests(&play.run)[before..] {
+        assert_eq!(play.members(job).await?, BTreeSet::from([36]));
+    }
+    play.stop().await
+}
+
+/// #8492: one that needs no tests starts no gate, so the label does not hold it. It is in no
+/// group that needs one.
+#[tokio::test]
+async fn a_change_without_tests_lands_under_a_wait_label_and_in_no_tested_group() -> Result<()> {
+    for (free, first) in [(34, vec![34]), (35, vec![34, 35])] {
+        let (run, _) = repository(&FOUR[..2], 2).await?;
+        enable(&run, 16, 4)?;
+        super::flow::flow_needs(&run, &["tested", "no-hold"]).await?;
+        super::flow::waive_test_need(&run, free).await?;
+        delays_a_start(&run)?;
+        let mut play = Play {
+            base: run.fleet.on(MAIN).await?,
+            run,
+            work: Work::Pass,
+            pass: PASS,
+            mark: 5,
+            red: |_, _| false,
+            done: BTreeSet::new(),
+        };
+        is_labelled(&play, free, &["tier-2", "later"]).await?;
+        play.run.until(|hub| !gates(hub).is_empty()).await?;
+        // It is before the gate, or behind it.
+        let landed = if free == 34 { vec![34] } else { vec![] };
+        assert_eq!(landings(&play.run.hub), landed);
+        for job in requests(&play.run) {
+            assert_eq!(play.members(&job).await?, BTreeSet::from([69 - free]));
+        }
+        let asked = requests(&play.run).len();
+        play.answer().await?;
+        play.run.until(|hub| landings(hub).len() == 2).await?;
+        assert_eq!(requests(&play.run).len(), asked);
+        assert_eq!(landings(&play.run.hub)[..first.len()], first);
+        play.stop().await?;
+    }
+    Ok(())
 }

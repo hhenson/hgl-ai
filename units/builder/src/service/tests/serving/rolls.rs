@@ -137,7 +137,7 @@ async fn the_next_builder_has_a_build_ended_by_the_one_that_runs_it() {
         let ownership = next.start(site.h.clone()).await.unwrap();
         assert!(next.held_beside(FIRST));
         assert_eq!(site.saved(FIRST).await["status"], "running");
-        let ended = next.end(h, FIRST).await.unwrap().value;
+        let ended = next.end(h, FIRST, None).await.unwrap().value;
         assert_eq!(ended["status"], "not-run", "{ended}");
         assert_eq!(ended["reason"], "ended", "{ended}");
         assert!(!next.held_beside(FIRST));
@@ -188,7 +188,7 @@ async fn the_wish_to_end_a_build_stays_until_its_end_is_written() {
     h.doc_create(&key(FIRST), row).await.unwrap();
     let beside = site.worker.look_beside(h).await.unwrap();
     {
-        let mut end = std::pin::pin!(site.worker.end(h, FIRST));
+        let mut end = std::pin::pin!(site.worker.end(h, FIRST, None));
         let mut follows = std::pin::pin!(site.worker.follow_beside(&site.h, beside));
         tokio::select! {
             ended = &mut end => panic!("{ended:?}"),
