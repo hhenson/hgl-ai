@@ -240,9 +240,9 @@ async fn live_tick_stalls_dedup_restart_raised_limits_and_cli() {
         delivery.ack().await.unwrap();
         let msg = delivery.message.unwrap();
         assert_eq!(msg.env.kind, "evt.watcher.stall");
-        assert_eq!(msg.env.v, 9);
+        assert_eq!(msg.env.v, 10);
         assert!(
-            schema::accepts("evt.watcher.stall.v9", &msg.body),
+            schema::accepts("evt.watcher.stall.v10", &msg.body),
             "invalid stall body: {}",
             msg.body
         );
@@ -420,8 +420,8 @@ async fn the_size_of_a_units_bucket_is_read_and_reported_by_the_rights_of_alive(
         .unwrap();
     delivery.ack().await.unwrap();
     let msg = delivery.message.unwrap();
-    assert_eq!(msg.env.v, 9);
-    assert!(schema::accepts("evt.watcher.stall.v9", &msg.body));
+    assert_eq!(msg.env.v, 10);
+    assert!(schema::accepts("evt.watcher.stall.v10", &msg.body));
     assert_eq!(msg.body["unit"], "forge");
     // The deleted one counts while the hub keeps its marker.
     assert_eq!(msg.body["keys"], 3);
@@ -501,7 +501,7 @@ async fn a_real_hubs_store_over_its_share_is_in_the_check() {
     let stalls: Value = serde_json::from_slice(&check.stdout).unwrap();
     assert_eq!(stalls.as_array().map(Vec::len), Some(1), "{stalls}");
     let stall = &stalls[0];
-    assert!(schema::accepts("evt.watcher.stall.v9", stall), "{stall}");
+    assert!(schema::accepts("evt.watcher.stall.v10", stall), "{stall}");
     assert_eq!(stall["kind"], "hub_store");
     assert_eq!(stall["store"], "file");
     assert_eq!(stall["level"], "high");

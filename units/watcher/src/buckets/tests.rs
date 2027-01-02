@@ -105,6 +105,12 @@ impl Farm {
         stalls.map(|m| m.decode().unwrap()).collect()
     }
 
+    fn cleared(&self) -> Vec<Message> {
+        let stored = self.mem.stored();
+        let cleared = stored.iter().filter(|m| m.subject == "evt.watcher.cleared");
+        cleared.map(|m| m.decode().unwrap()).collect()
+    }
+
     async fn active(&self) -> Vec<String> {
         let hub = self.mem.connect("watcher");
         let (ledger, _) = ledger::load(&hub).await.unwrap();
@@ -140,8 +146,9 @@ async fn a_bucket_over_its_limit_is_reported_once_a_day_until_a_read_finds_it_un
     let stalls = farm.stalls();
     assert_eq!(stalls.len(), 3, "three days");
     for stall in &stalls {
-        assert_eq!(stall.env.v, 9);
-        assert!(schema::accepts("evt.watcher.stall.v9", &stall.body));
+        assert_eq!(stall.env.v, 10);
+        assert!(schema::accepts("evt.watcher.stall.v10", &stall.body));
+        assert_eq!(stall.body["key"], forge);
         assert_eq!(stall.body["since"], first);
         assert_eq!(stall.body["unit"], "forge");
         let limit = json!({ "name": "bucket_gb", "gb": 10 });
@@ -149,11 +156,18 @@ async fn a_bucket_over_its_limit_is_reported_once_a_day_until_a_read_finds_it_un
     }
     assert_eq!(stalls[0].body["bytes"], 10 * GB + 1);
     assert_eq!(stalls[2].body["bytes"], 11 * GB);
+    assert!(farm.cleared().is_empty());
 
     farm.mem.weigh("KV_doc_forge", 10 * GB);
     farm.hours(1).await;
     assert!(farm.active().await.is_empty());
     assert_eq!(farm.stalls().len(), 3);
+    let cleared = farm.cleared();
+    assert_eq!(cleared.len(), 1);
+    assert_eq!(cleared[0].env.v, 1);
+    assert!(schema::accepts("evt.watcher.cleared.v1", &cleared[0].body));
+    assert_eq!(cleared[0].body["key"], forge);
+    assert_eq!(cleared[0].body["event"], stalls[2].env.id);
 
     let again = utc_stamp(farm.clock.now());
     farm.mem.weigh("KV_doc_forge", 12 * GB);
