@@ -105,7 +105,7 @@ fn archive_members(unit: &str, script: &str) -> &'static [&'static str] {
 pub(super) fn pin_packers(
     lane: &Lane,
     src: &str,
-    unit: &str,
+    (unit, package_dir): (&str, &str),
     recipe: &mut Recipe,
     platform: Platform,
     whole: Option<&whole::Whole>,
@@ -126,7 +126,7 @@ pub(super) fn pin_packers(
             continue;
         };
         ensure!(archived.is_none(), invalid("ambiguous pack scripts"));
-        let path = crate::unit::path(unit, script.path());
+        let path = crate::unit::path_in(package_dir, script.path());
         // The list pins the exact bytes, also the last line end. Read the raw Git blob
         // bytes without lossy decoding, require valid UTF-8 for execution, and verify
         // those exact bytes against the kit's pin.

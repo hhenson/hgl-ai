@@ -65,6 +65,7 @@ fn from_mark(mark: &str) -> Result<Kept> {
             ask,
             staged,
             unit: train.needs_gate().then_some(target),
+            library: false,
             read: None,
             review: Judgement {
                 judged: m.audit()?,
@@ -112,6 +113,7 @@ fn from_mark(mark: &str) -> Result<Kept> {
             unit: crate::plan::REPOSITORY.into(),
             platforms: vec![],
         }),
+        library: last.library,
         review: last.review,
         read: None,
         state: State::Landed,

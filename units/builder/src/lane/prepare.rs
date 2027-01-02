@@ -146,9 +146,9 @@ impl Lane {
         .map_err(anyhow::Error::msg)
     }
 
-    /// Whether `path` of `unit` is a file of the commit `rev`.
-    pub(crate) fn tracked(&self, src: &str, rev: &str, unit: &str, path: &str) -> bool {
-        let path = crate::unit::path(unit, path);
+    /// Whether `path` below `dir` is a file of the commit `rev`.
+    pub(crate) fn tracked_in(&self, src: &str, rev: &str, dir: &str, path: &str) -> bool {
+        let path = crate::unit::path_in(dir, path);
         let list = ["--literal-pathspecs", "ls-tree", "-z", rev, "--", &path];
         // A directory of that name is none: `tests/unit/main.rs` gives a program `tests/unit`.
         let file = |found: String| found.starts_with("100") || found.starts_with("120000");
@@ -159,13 +159,14 @@ impl Lane {
         &self,
         ws: &Workspace,
         unit: &str,
+        dir: &str,
         compiling: bool,
     ) -> Result<Recipe> {
         let text = self.git(
             &ws.src,
             &[
                 "show",
-                &format!("HEAD:{}", crate::unit::path(unit, "recipe.toml")),
+                &format!("HEAD:{}", crate::unit::path_in(dir, "recipe.toml")),
             ],
         )?;
         let recipe = if compiling {
@@ -295,18 +296,9 @@ impl Lane {
             false
         };
         told("prepare: recipe");
-        let version = self.version(&ws.src, &crate::unit::dir(unit))?;
-        let files = (purpose == "artifact")
-            .then(|| self.landed_files(&ws.src, unit, head))
-            .transpose()?;
-        // Of the artifacts that are compiled with this repository's kit. It is no input of the
-        // work: a person reads it.
-        let kit = stamped(repo, purpose)
-            .then(|| crate::history::kit_at(head, |args| self.git(&ws.src, args)))
-            .transpose()?
-            .flatten();
+        let main_dir = self.dir_at(&ws.src, main, unit)?;
         let package = crate::unit::package(unit);
-        let reviewed = if self.planned_by_main(&ws.src, repo, unit, main)? {
+        let reviewed = if self.planned_by_main_with(repo, unit, main_dir.is_some())? {
             let plan = self.reviewed(&ws.src, repo, unit, main, true)?;
             ensure!(
                 !matches!(purpose, "artifact" | "release"),
@@ -321,19 +313,37 @@ impl Lane {
         } else {
             None
         };
+        let dir = match (&reviewed, main_dir) {
+            (Some(plan), _) => plan.dir.clone(),
+            (None, Some(main_d)) => main_d,
+            (None, None) => self
+                .dir_at(&ws.src, "HEAD", unit)?
+                .unwrap_or_else(|| crate::unit::dir(unit)),
+        };
+        let package_dir = crate::unit::package_dir(unit, &dir);
+        let version = self.version(&ws.src, &dir)?;
+        let files = (purpose == "artifact")
+            .then(|| self.landed_files(&ws.src, unit, &dir, head))
+            .transpose()?;
+        // Of the artifacts that are compiled with this repository's kit. It is no input of the
+        // work: a person reads it.
+        let kit = stamped(repo, purpose)
+            .then(|| crate::history::kit_at(head, |args| self.git(&ws.src, args)))
+            .transpose()?
+            .flatten();
         let compiling = b["compile_only"].is_object();
         let (landed, candidate) = match &reviewed {
             Some(plan) => (plan.recipe.clone(), plan.recipe.clone()),
             None => (
                 self.landed_recipe(&ws.src, repo, unit, main, false)?,
-                self.read_recipe(&ws, unit, compiling)?,
+                self.read_recipe(&ws, unit, &dir, compiling)?,
             ),
         };
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
         self.check_jobs(&candidate)?;
         // A proof reads the change's, so that none lands which no artifact could be built by.
         if stamped(repo, purpose) || proof && stamped(repo, "artifact") {
-            self.keeps_stamp(&ws.src, unit, [&candidate, &landed])?;
+            self.keeps_stamp(&ws.src, &package_dir, [&candidate, &landed])?;
         }
         let omissions = candidate.left_out.clone();
         // A head-only Ready prepares the merge base as its comparison base,
@@ -414,7 +424,7 @@ impl Lane {
                 _ if !named.has_tests() => None,
                 Some(plan) => Some(plan.tests.clone()),
                 None => {
-                    let path = crate::unit::path(unit, "tests.toml");
+                    let path = crate::unit::path_in(&dir, "tests.toml");
                     self.git(&ws.src, &["show", &format!("HEAD:{path}")]).ok()
                 }
             };
@@ -422,7 +432,7 @@ impl Lane {
             let site = named::Site {
                 platform,
                 arch: Some(&self.arch),
-                tracked: &|path| self.tracked(&ws.src, "HEAD", unit, path),
+                tracked: &|path| self.tracked_in(&ws.src, "HEAD", &dir, path),
                 omitted: &|step| omitted(&decisions, step, platform, Some(&self.arch)),
             };
             added = named
@@ -440,7 +450,7 @@ impl Lane {
             .collect();
         let (main_plan, main_tests) = if purpose == "main" {
             let (plan, text) =
-                self.fixed_plan(&ws.src, unit, &recipe, reviewed.as_ref(), &left_out)?;
+                self.fixed_plan(&ws.src, unit, &dir, &recipe, reviewed.as_ref(), &left_out)?;
             (Some(plan), Some(text))
         } else {
             (None, None)
@@ -464,7 +474,7 @@ impl Lane {
             compile_archived = Some(compile::pin_packers(
                 self,
                 &ws.src,
-                package,
+                (package, &package_dir),
                 &mut recipe,
                 platform,
                 whole.as_ref(),
@@ -481,7 +491,7 @@ impl Lane {
             && unit != crate::unit::REPOSITORY
             && !crate::unit::is_area(unit)
             && b["steps"].is_null())
-        .then(|| crate::unit::path(package, "integration.toml"));
+        .then(|| crate::unit::path_in(&package_dir, "integration.toml"));
         let mut list = vec!["ls-tree", "HEAD", "--", "kit"];
         list.extend(marker.as_deref());
         let listed = self.git(&ws.src, &list)?;
@@ -495,14 +505,14 @@ impl Lane {
         if marked && !recipe.steps.is_empty() {
             integration_lint = compile::add_integration_lint(&mut recipe, platform, b)?;
             if let Some(lint) = &mut integration_lint {
-                lint.cwd = crate::unit::dir(package);
+                lint.cwd = package_dir.clone();
             }
         }
         let without = record["without"].as_str();
         let custom = purpose == "custom";
         for step in &mut recipe.steps {
             ensure!(clean(Path::new(&step.cwd)), "invalid working directory");
-            step.cwd = crate::unit::path(package, &step.cwd);
+            step.cwd = crate::unit::path_in(&package_dir, &step.cwd);
             if whole.is_none() {
                 step.paths = None;
             }
@@ -727,6 +737,7 @@ impl Lane {
             env,
             cargo: self.cargo_home(&ws)?,
             log_dir,
+            package_dir: Some(package_dir),
             git_urls: self.cfg.git_urls.clone(),
             keep_going: b["keep_going"] == true,
             admission: (self.admission.as_ref())
@@ -761,6 +772,7 @@ impl Lane {
             packed,
             whole,
             reviewed,
+            dir,
         })
     }
 
@@ -841,11 +853,13 @@ impl Lane {
         refresh: bool,
     ) -> Result<Recipe> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
-        let file = if self.planned_by_main(src, repo, unit, rev)? {
+        let dir = self.dir_at(src, rev, unit)?;
+        let file = if self.planned_by_main_with(repo, unit, dir.is_some())? {
             self.reviewed(src, repo, unit, rev, !refresh)?;
             format!("{}/recipe.toml", crate::unit::plan(repo, unit))
         } else {
-            crate::unit::path(unit, "recipe.toml")
+            let dir = dir.unwrap_or_else(|| crate::unit::dir(unit));
+            crate::unit::path_in(&dir, "recipe.toml")
         };
         let object = self.git(src, &["rev-parse", &format!("{rev}:{file}")])?;
         crate::check_head(&object)?;

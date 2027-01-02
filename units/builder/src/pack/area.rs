@@ -90,6 +90,7 @@ pub(super) fn verify_programs(
     (platform, arch): (Platform, &str),
     packed: &BTreeSet<String>,
     unit: &str,
+    dir: &str,
     archived: &[&str],
 ) -> Result<()> {
     let recipe = Recipe::test_plan(tests)?;
@@ -130,13 +131,12 @@ pub(super) fn verify_programs(
                         "invalid test program {first}"
                     );
                     let path = resolve(first);
-                    let made =
-                        if let Some(name) = path.strip_prefix(&format!("units/{unit}/tests/")) {
-                            unpacked && archived.contains(&name)
-                        } else {
-                            path.starts_with("tests/")
-                                && packed.contains(&format!("artifacts/pack/{path}"))
-                        };
+                    let made = if let Some(name) = path.strip_prefix(&format!("{dir}/tests/")) {
+                        unpacked && archived.contains(&name)
+                    } else {
+                        path.starts_with("tests/")
+                            && packed.contains(&format!("artifacts/pack/{path}"))
+                    };
                     ensure!(made, "missing compiled test program {path}");
                     suite = true;
                 }
@@ -188,7 +188,14 @@ mod tests {
         let files = BTreeSet::from(["artifacts/pack/tests/a".to_owned()]);
         let verify = |run: &str| {
             let tests = format!("repo='demo'\n[[step]]\nname='one'\nrun={run:?}\n");
-            verify_programs(&tests, (Platform::Linux, "x86_64"), &files, "demo", &[])
+            verify_programs(
+                &tests,
+                (Platform::Linux, "x86_64"),
+                &files,
+                "demo",
+                "units/demo",
+                &[],
+            )
         };
         for valid in ["'tests/a'", "tests/a 'one && two'", "cd tests && ./a"] {
             verify(valid).unwrap();
@@ -211,10 +218,20 @@ mod tests {
         let on = (Platform::Linux, "x86_64");
         let mut files = BTreeSet::new();
         for name in ["a", "b"] {
-            assert!(verify_programs(tests, on, &files, "demo", &[]).is_err());
+            assert!(verify_programs(tests, on, &files, "demo", "units/demo", &[]).is_err());
             files.insert(format!("artifacts/pack/tests/{name}"));
         }
-        verify_programs(tests, on, &files, "demo", &[]).unwrap();
+        verify_programs(tests, on, &files, "demo", "units/demo", &[]).unwrap();
+    }
+
+    #[test]
+    fn archived_library_test_programs_verify_under_libs() {
+        let tests = "repo='hgl-ai'\nunit='recipe'\n[[step]]\nname='unit'\n\
+            run='tar -xf artifacts/compile/recipe-tests.tar && libs/recipe/tests/unit'\n";
+        let on = (Platform::Linux, "x86_64");
+        let empty = BTreeSet::new();
+        verify_programs(tests, on, &empty, "recipe", "libs/recipe", &["unit"]).unwrap();
+        assert!(verify_programs(tests, on, &empty, "recipe", "units/recipe", &["unit"]).is_err());
     }
 
     #[test]

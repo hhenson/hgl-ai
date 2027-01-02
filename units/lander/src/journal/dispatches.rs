@@ -38,6 +38,9 @@ pub struct Record {
     pub nonce: String,
     /// What changed. The landed event names it, if it is a unit.
     pub unit: GateUnit,
+    /// True when `unit` is a shared library (`libs/<name>/`), which is not deployed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) library: bool,
     /// All that was proved, which can be more than what changed. A record from
     /// before this field has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -220,6 +223,7 @@ impl Journal {
             train: None,
             scoped: None,
             unit: decision.changed()?.clone(),
+            library: decision.library,
             proofs: decision.proofs(),
             read: decision.read.clone(),
             over: None,
@@ -364,6 +368,7 @@ impl Journal {
                 unit: crate::plan::REPOSITORY.into(),
                 platforms: Vec::new(),
             },
+            library: false,
             proofs: Vec::new(),
             read: None,
             review: Judgement {

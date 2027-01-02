@@ -620,3 +620,97 @@ fn a_batch_runs_the_tests_of_every_unit_that_its_members_touch() {
     gate.rejects("one-area", LIB);
     assert!(!gate.log().contains("cargo test"), "{}", gate.log());
 }
+
+fn lib_fixture(gate: &Gate, name: &str, users: &str) {
+    gate.change(&[
+        (
+            &format!("libs/{name}/lib.toml"),
+            &format!(
+                "name = \"{name}\"\njob = \"Shared {name}.\"\nplatforms = [\"linux-x86_64\"]\nusers = [{users}]\n"
+            ),
+        ),
+        (
+            &format!("libs/{name}/recipe.toml"),
+            &format!(
+                "repo = \"hgl-ai\"\nunit = \"{name}\"\n[[step]]\nname = \"compile\"\nrun = \"cargo build --locked\"\n"
+            ),
+        ),
+        (
+            &format!("libs/{name}/tests.toml"),
+            &format!(
+                "repo = \"hgl-ai\"\nunit = \"{name}\"\n[[step]]\nname = \"unit\"\nrun = \"tests/unit\"\n"
+            ),
+        ),
+        (
+            &format!("libs/{name}/Cargo.toml"),
+            "[package]\n[workspace]\n",
+        ),
+        (
+            &format!("libs/{name}/Cargo.lock"),
+            &lock(&[("serde", "1.0.0")]),
+        ),
+        (&format!("libs/{name}/src/lib.rs"), ""),
+    ]);
+}
+
+#[test]
+fn an_invalid_lib_toml_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    lib_fixture(&gate, "recipe", "");
+    gate.accepts();
+    gate.change(&[(
+        "libs/recipe/lib.toml",
+        "name = \"wrong\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = []\n",
+    )]);
+    gate.rejects("lib-toml", "libs/recipe/lib.toml");
+}
+
+#[test]
+fn a_mismatched_library_user_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    lib_fixture(&gate, "recipe", "");
+    gate.repo
+        .git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    // Unit depends on library without being listed in lib.toml.
+    gate.change(&[(
+        "units/tree/Cargo.toml",
+        "[package]\n[workspace]\n[dependencies]\nhgl-ai-recipe = { path = \"../../libs/recipe\" }\n",
+    )]);
+    gate.rejects("library", "units/tree/Cargo.toml");
+    // Adding only its own name to libs/recipe/lib.toml passes both `one-area` and `library`.
+    gate.change(&[(
+        "libs/recipe/lib.toml",
+        "name = \"recipe\"\njob = \"Shared recipe.\"\nplatforms = [\"linux-x86_64\"]\nusers = [\"tree\"]\n",
+    )]);
+    gate.accepts();
+}
+
+#[test]
+fn a_library_lock_outside_the_root_lock_fails() {
+    let gate = Gate::new();
+    lib_fixture(&gate, "recipe", "");
+    gate.change(&[("libs/recipe/Cargo.lock", &lock(&[("serde", "1.0.1")]))]);
+    gate.rejects("lock-source", "libs/recipe/Cargo.lock");
+}
+
+#[test]
+fn a_new_copy_across_units_or_in_tests_is_rejected_by_its_rule() {
+    let block: String = (0..12)
+        .map(|n| format!("    let item_{n} = compute(input, {n});\n"))
+        .collect();
+    let original = format!("pub fn run(input: usize) {{\n{block}}}\n");
+    let gate = Gate::new();
+    gate.change(&[(LIB, &original)]);
+    gate.repo
+        .git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    // Copy into another unit fails.
+    gate.change(&[("units/checks/src/copy.rs", &original)]);
+    gate.rejects("new-copy", "units/checks/src/copy.rs");
+    // Copy into test code also fails.
+    let gate = Gate::new();
+    gate.change(&[(LIB, &original)]);
+    gate.repo
+        .git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    gate.change(&[("units/tree/tests/copy.rs", &original)]);
+    gate.rejects("new-copy", "units/tree/tests/copy.rs");
+}

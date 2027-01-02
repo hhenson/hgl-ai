@@ -72,6 +72,96 @@ fn areas_that_no_target_has_are_refused_also_with_exit_0() {
     assert_eq!(why, "checks change refuses the change: two areas");
 }
 
+#[test]
+fn library_areas_and_user_list_changes_are_targets() {
+    let of = |areas: Value| targets_of(Some(0), &json!({"areas":areas}));
+    let set = |items: &[&str]| -> BTreeSet<String> { items.iter().map(|s| (*s).into()).collect() };
+
+    let single = of(json!(["libs/recipe"])).unwrap();
+    assert_eq!(single.units, set(&["recipe"]));
+    assert_eq!(single.libs, set(&["recipe"]));
+
+    let unit_edits_lib = of(json!(["units/builder", "libs/recipe"])).unwrap();
+    assert_eq!(unit_edits_lib.units, set(&["builder", "recipe"]));
+    assert_eq!(unit_edits_lib.libs, set(&["recipe"]));
+
+    let lib_edits_lib = of(json!(["libs/engine", "libs/recipe"])).unwrap();
+    assert_eq!(lib_edits_lib.units, set(&["engine", "recipe"]));
+    assert_eq!(lib_edits_lib.libs, set(&["engine", "recipe"]));
+
+    let kit_with_locks = of(json!(["kit", "units/a", "libs/recipe"])).unwrap();
+    assert_eq!(kit_with_locks.units, set(&["kit"]));
+    assert!(kit_with_locks.libs.is_empty());
+
+    for bad in [
+        json!(["libs/kit"]),
+        json!(["libs/contracts"]),
+        json!(["libs/repository"]),
+        json!(["libs/"]),
+        json!(["libs/a/b"]),
+        json!(["libs/recipe", "other"]),
+        json!(["libs/recipe", "contracts"]),
+        json!(["units/recipe", "libs/recipe"]),
+        json!(["units/a", "units/b", "libs/recipe"]),
+        json!(["kit", "libs/kit"]),
+    ] {
+        assert!(of(bad.clone()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn lib_manifest_blobs_preserve_mode_only_and_non_blob_changes() {
+    let manifest = "libs/recipe/lib.toml";
+    let base_toml = "name = 'recipe'\nusers = []\n";
+    let tree_toml = "name = 'recipe'\nusers = ['builder']\n";
+
+    // Content edit populates both sides with the real manifest text.
+    let mut edited = json!({
+        "base": {manifest: "before", "units/builder/Cargo.toml": "before"},
+        "tree": {manifest: "after", "units/builder/Cargo.toml": "after"},
+    });
+    apply_lib_manifests("base", "tree", &mut edited, |rev, _| {
+        Ok(Some(
+            if rev == "base" { base_toml } else { tree_toml }.into(),
+        ))
+    })
+    .unwrap();
+    assert_eq!(edited["base"][manifest], base_toml);
+    assert_eq!(edited["tree"][manifest], tree_toml);
+    assert_eq!(edited["base"]["units/builder/Cargo.toml"], "before");
+    assert_eq!(edited["tree"]["units/builder/Cargo.toml"], "after");
+
+    // Mode-only change (identical blob text) keeps distinct placeholders so the path stays touched.
+    let mut mode_only = json!({"base": {manifest: "before"}, "tree": {manifest: "after"}});
+    apply_lib_manifests("base", "tree", &mut mode_only, |_, _| {
+        Ok(Some(base_toml.into()))
+    })
+    .unwrap();
+    assert_eq!(mode_only["base"][manifest], "before");
+    assert_eq!(mode_only["tree"][manifest], "after");
+
+    // Unreadable non-blob (e.g. gitlink/submodule) keeps placeholders without erroring.
+    let mut gitlink = json!({"base": {manifest: "before"}, "tree": {manifest: "after"}});
+    apply_lib_manifests("base", "tree", &mut gitlink, |rev, _| {
+        Ok((rev == "base").then(|| base_toml.into()))
+    })
+    .unwrap();
+    assert_eq!(gitlink["base"][manifest], "before");
+    assert_eq!(gitlink["tree"][manifest], "after");
+
+    // Added manifest populates tree blob when readable, and keeps placeholder when not.
+    let mut added = json!({"base": {}, "tree": {manifest: "after"}});
+    apply_lib_manifests("base", "tree", &mut added, |_, _| {
+        Ok(Some(tree_toml.into()))
+    })
+    .unwrap();
+    assert_eq!(added["tree"][manifest], tree_toml);
+
+    let mut added_link = json!({"base": {}, "tree": {manifest: "after"}});
+    apply_lib_manifests("base", "tree", &mut added_link, |_, _| Ok(None)).unwrap();
+    assert_eq!(added_link["tree"][manifest], "after");
+}
+
 fn files(paths: &[&str]) -> Files {
     let file = ("100644".to_owned(), "a".repeat(40));
     paths.iter().map(|p| ((*p).into(), file.clone())).collect()

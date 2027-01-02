@@ -86,7 +86,11 @@ impl Train {
             }
             // Even without a reviewed plan, the build recipe comes from
             // published main. This also applies to units in a kit gate.
-            if plan::is_unit(unit) && (changed(format!("units/{unit}/")) || plan_changed()) {
+            if plan::is_unit(unit)
+                && (changed(format!("units/{unit}/"))
+                    || changed(format!("libs/{unit}/"))
+                    || plan_changed())
+            {
                 candidates.push(unit);
             }
         }
@@ -108,11 +112,17 @@ impl Train {
     ) -> Result<Tip> {
         let mut tip = self
             .compatible_tip(judged, ask, async |main| {
-                Ok(ws
+                let mut published: BTreeSet<String> = ws
                     .unit_manifests(main, "units/ in published main", &[])
                     .await?
                     .into_keys()
-                    .collect())
+                    .collect();
+                published.extend(
+                    ws.lib_manifests(main, "libs/ in published main", &[])
+                        .await?
+                        .into_keys(),
+                );
+                Ok(published)
             })
             .await?;
         let staged = &tip.staged;
@@ -257,6 +267,34 @@ impl Tip {
             ensure!(texts.len() == group.len(), "incomplete train tests");
             for text in texts {
                 revisions.push(text.map(|text| plan::recipe_rev(text.as_bytes())));
+            }
+        }
+        // Libraries keep `tests.toml` under `libs/<name>/tests.toml`.
+        let mut missing_libs = Vec::new();
+        for (i, (target, rev)) in targets.iter().zip(&revisions).enumerate() {
+            if rev.is_none() && plan::is_unit(&target.unit) {
+                let file = plan::tests_file_in(
+                    &self.ask.repo,
+                    &target.unit,
+                    true,
+                    &self.staged.main,
+                    &self.staged.merge,
+                );
+                missing_libs.push((i, file));
+            }
+        }
+        if !missing_libs.is_empty() {
+            let lib_files: Vec<String> = missing_libs.iter().map(|(_, f)| f.clone()).collect();
+            let mut lib_texts = Vec::with_capacity(lib_files.len());
+            for group in lib_files.chunks(crate::git::SURE_BATCH) {
+                let texts = read.read(group).await?;
+                ensure!(texts.len() == group.len(), "incomplete train tests");
+                lib_texts.extend(texts);
+            }
+            for ((i, _), text) in missing_libs.into_iter().zip(lib_texts) {
+                if let Some(text) = text {
+                    revisions[i] = Some(plan::recipe_rev(text.as_bytes()));
+                }
             }
         }
         let tip = gate.tip();
