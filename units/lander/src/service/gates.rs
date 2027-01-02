@@ -81,7 +81,7 @@ impl Lander {
         };
         let rows = plan::rows(&file, &lane.repo);
         let repository_only = plan::whole(rows);
-        let mut main_libs: Option<BTreeSet<String>> = None;
+        let mut main_tree: Option<(BTreeSet<String>, BTreeSet<String>)> = None;
         let mut started_rows = Vec::new();
         for (ask, _) in asks {
             let Some(change) = lane.changes.get(&ask.request) else {
@@ -97,23 +97,30 @@ impl Lander {
             {
                 continue;
             }
-            let libs = if change.unit == plan::KIT {
-                if main_libs.is_none() {
+            let (units, libs) = if change.unit == plan::KIT {
+                if main_tree.is_none() {
                     let Some(remotes) = &lane.remotes else {
                         continue;
                     };
-                    match remotes.ws.lib_manifests(main, "libs/ in main", &[]).await {
-                        Ok(dirs) => main_libs = Some(dirs.into_keys().collect()),
+                    let units = match remotes.ws.unit_manifests(main, "units/ in main", &[]).await {
+                        Ok(dirs) => dirs.into_keys().collect(),
                         Err(e) if e.is::<Unmet>() => continue,
                         Err(e) => return Err(e),
-                    }
+                    };
+                    let libs = match remotes.ws.lib_manifests(main, "libs/ in main", &[]).await {
+                        Ok(dirs) => dirs.into_keys().collect(),
+                        Err(e) if e.is::<Unmet>() => continue,
+                        Err(e) => return Err(e),
+                    };
+                    main_tree = Some((units, libs));
                 }
-                main_libs.as_ref().expect("loaded")
+                let (units, libs) = main_tree.as_ref().expect("loaded");
+                (units, libs)
             } else {
                 static EMPTY: BTreeSet<String> = BTreeSet::new();
-                &EMPTY
+                (&EMPTY, &EMPTY)
             };
-            let targets = admission_targets(&change.unit, rows, libs);
+            let targets = admission_targets(&change.unit, rows, units, libs);
             if targets.is_empty() {
                 continue;
             }
@@ -990,6 +997,7 @@ impl Lander {
 pub(super) fn admission_targets(
     primary: &str,
     rows: &Value,
+    units: &BTreeSet<String>,
     libs: &BTreeSet<String>,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -1006,7 +1014,7 @@ pub(super) fn admission_targets(
     push_row(primary);
     if primary == plan::KIT {
         for unit in map.keys() {
-            if plan::is_unit(unit) && !libs.contains(unit) {
+            if plan::is_unit(unit) && units.contains(unit) && !libs.contains(unit) {
                 push_row(unit);
             }
         }
@@ -1019,7 +1027,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kit_admission_targets_exclude_shared_libraries() {
+    fn kit_admission_targets_use_only_units_in_the_tree() {
         let row = json!({"verdicts": ["linux-x86_64"]});
         let rows = json!({
             "kit": {"verdicts": ["linux-x86_64", "macos-arm64"]},
@@ -1029,10 +1037,17 @@ mod tests {
             "recipe": row,
             "tree": row,
         });
+        let units = BTreeSet::from(["builder".to_owned(), "tree".to_owned()]);
         let libs = BTreeSet::from(["recipe".to_owned()]);
-        let targets = admission_targets(plan::KIT, &rows, &libs);
+        let without_spare = admission_targets(plan::KIT, &rows, &units, &libs);
+        let mut with_spare = rows.clone();
+        with_spare["future"] = row;
         assert_eq!(
-            targets,
+            admission_targets(plan::KIT, &with_spare, &units, &libs),
+            without_spare
+        );
+        assert_eq!(
+            without_spare,
             vec![
                 ("kit".into(), "linux-x86_64".into()),
                 ("kit".into(), "macos-arm64".into()),

@@ -164,6 +164,22 @@ async fn a_change_of_the_kit_lands_on_every_proof_and_rolls_nothing() -> Result<
     Ok(())
 }
 
+#[tokio::test]
+async fn a_spare_row_requests_the_same_kit_proofs() -> Result<()> {
+    let spare = rows("") + "[github.gate.demo.units.future]\nverdicts=['linux-x86_64']\n";
+    for units in [rows(""), spare] {
+        let rig = rig(&["kit/src/lib.rs"]).await?;
+        let (fleet, hub) = set_up(rig, &units, Work::Pass).await?;
+        install_checks(&fleet)?;
+        let (lander, running) = begin(&fleet).await?;
+        until(&lander, &hub, |hub| landed(hub) || ended(hub)).await;
+        assert!(landed(&hub) && !ended(&hub));
+        assert_eq!(asked(&fleet), proofs());
+        running.stop().await?;
+    }
+    Ok(())
+}
+
 /// One Mac result is withheld. Then `main` moves, which leaves none.
 #[tokio::test]
 async fn one_missing_proof_of_the_kit_holds_main() -> Result<()> {
@@ -238,12 +254,6 @@ async fn an_unproved_inventory_asks_for_no_gate() -> Result<()> {
     let other = Some("{\"areas\":[\"contracts\"],\"findings\":[]}");
     for (units, installed, answer, said) in [
         (rows("next"), true, None, "no row for next"),
-        (
-            rows("") + "[github.gate.demo.units.gone]\nverdicts=['linux-x86_64']\n",
-            true,
-            None,
-            "not in the tree: gone",
-        ),
         (short("kit"), true, None, "row kit lacks macos-arm64"),
         (
             DEFAULT.to_owned() + &short("next"),
