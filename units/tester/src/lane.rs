@@ -1081,7 +1081,7 @@ impl Lane {
             let figures = followed.clone();
             Some(driver::admission::Host::native(
                 false,
-                #[cfg(target_os = "macos")]
+                #[cfg(unix)]
                 crate::exec::record::Records::new(records.clone()),
                 processors,
                 &cfg.root.join("ledger"),

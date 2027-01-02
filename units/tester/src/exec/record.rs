@@ -197,7 +197,7 @@ impl Records {
         for entry in entries {
             let path = entry?.path();
             let ext = path.extension().and_then(|e| e.to_str());
-            if let (Some("lock" | "json" | "part" | "boot"), Some(stem)) =
+            if let (Some("lock" | "json" | "part" | "boot" | "cap"), Some(stem)) =
                 (ext, path.file_stem().and_then(|s| s.to_str()))
                 && crate::container::valid_nonce(stem)
             {
@@ -320,18 +320,23 @@ impl Records {
     }
 }
 
+/// Read a previously recorded boot id without creating or modifying files.
+pub(crate) fn read_boot(dir: &Path, nonce: &str) -> Option<String> {
+    let seen = std::fs::read_to_string(file(dir, nonce, "boot")).ok()?;
+    let trimmed = seen.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// The start of the host in which a record that does not say it was first found, from the
 /// file beside it. If that names none it gets this one, `here`: a later start then knows
 /// that the command was from before it.
 fn first_seen(dir: &Path, nonce: &str, here: Option<String>) -> Option<String> {
-    let path = file(dir, nonce, "boot");
-    let seen = std::fs::read_to_string(&path).unwrap_or_default();
-    if !seen.trim().is_empty() {
-        return Some(seen.trim().to_owned());
+    if let Some(seen) = read_boot(dir, nonce) {
+        return Some(seen);
     }
     let here = here?;
     if let Err(error) = replace(dir, nonce, "boot", here.as_bytes()) {
-        tracing::warn!(%error, record = %path.display(), "cannot note the host's start");
+        tracing::warn!(%error, record = %file(dir, nonce, "boot").display(), "cannot note the host's start");
         return None;
     }
     Some(here)
@@ -339,7 +344,7 @@ fn first_seen(dir: &Path, nonce: &str, here: Option<String>) -> Option<String> {
 
 /// Whether the file has no data: it is empty, or all zeros. One longer than a record can
 /// be is not blank.
-fn blank(path: &Path) -> io::Result<bool> {
+pub(crate) fn blank(path: &Path) -> io::Result<bool> {
     use std::io::Read as _;
     let file = std::fs::File::open(path)?;
     if file.metadata()?.len() > RECORD_BYTES {
@@ -352,7 +357,7 @@ fn blank(path: &Path) -> io::Result<bool> {
 
 /// Whether a cap still holds its result file `path`. No file is not held. One that cannot
 /// be checked counts as held.
-fn cap_held(path: &Path) -> bool {
+pub(crate) fn cap_held(path: &Path) -> bool {
     match FileLock::try_lock_existing(path) {
         Ok(Some(_)) => false,
         // Held, or there is none.
@@ -361,7 +366,7 @@ fn cap_held(path: &Path) -> bool {
     }
 }
 
-fn read(path: &Path) -> io::Result<Record> {
+pub(crate) fn read(path: &Path) -> io::Result<Record> {
     use std::io::Read as _;
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
@@ -419,10 +424,17 @@ impl Held {
 
     /// Nothing proves that the command has ended: leave the record to the next look. That
     /// is before or after the permit of another tester, never while it looks. Until `take`
-    /// has locked the directory this tester keeps the record.
-    pub(crate) fn lose(self, take: &dyn Fn(&std::fs::File) -> io::Result<bool>, pause: &dyn Fn()) {
+    /// has locked the directory this tester keeps the record. `after` runs after dropping
+    /// the record lock and before releasing the directory gate.
+    pub(crate) fn lose(
+        self,
+        take: &dyn Fn(&std::fs::File) -> io::Result<bool>,
+        pause: &dyn Fn(),
+        after: impl FnOnce(),
+    ) {
         let gate = FileLock::insist(self.order, take, pause);
         drop(self.lock);
+        after();
         drop(gate);
     }
 

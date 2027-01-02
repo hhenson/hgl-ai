@@ -1632,6 +1632,7 @@ mod tests {
                     id: id.into(),
                     job: id.into(),
                     delivery: Some(Delivery::detached(lines("one", "2026-12-25T01:00:00Z"))),
+                    mend: None,
                     more: Vec::new(),
                     topic: None,
                     claims: None,

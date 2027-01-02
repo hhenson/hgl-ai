@@ -40,10 +40,11 @@ refused sandbox combinations.
 `HGL_AI_HOST_FILE` or the default host file), the enforcement method prerequisites
 (Linux executable `systemd-run` and nonblocking user systemd bus probe, reporting
 unconfirmed `scope` or busy bus without a launch probe, or `rlimit`; macOS
-`rlimit`), and platform sandbox readiness (Linux Landlock ABI 6, seccomp kernel
+`rlimit`), platform sandbox readiness (Linux Landlock ABI 6, seccomp kernel
 configuration and NULL `SYS_seccomp` prerequisite probe, and `--sockets` kernel
-`PIDFD_THREAD` vs enclosing context availability; macOS Seatbelt) without spawning
-external commands. When `--profile NAME` is passed, it also derives a `profile`
+`PIDFD_THREAD` vs enclosing context availability; macOS Seatbelt), and active host
+admission `shares` (reporting both `size` and `held` sums side by side, or `admission=off`
+on macOS when `shares_dir` is unset) without spawning external commands. When `--profile NAME` is passed, it also derives a `profile`
 check from the collected sandbox probe—reporting whether that profile (such as
 `seat`, `build`, `fetch`, or `source`) can run on the current host and failing
 when required prerequisites are missing (including Landlock ABI 6, seccomp, and

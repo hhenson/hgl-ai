@@ -189,6 +189,8 @@ pub(super) struct Order<'a> {
     pub owing: Option<&'a Value>,
     /// The row of the `ready` override that starts it, with no note and no debt.
     pub ready: Option<&'a Value>,
+    /// The wrong-branch Ready refusal to mend without a model (`cmd.roles.turn.v5`).
+    pub mend: Option<&'a mend::Order>,
     /// The note is a closure that a turn took and could not finish: it runs
     /// again, with no admission of its own.
     pub again: bool,
@@ -414,7 +416,10 @@ impl Order<'_> {
             None
         };
         ensure!(
-            self.note.is_some() || self.owing.is_some() || self.ready.is_some(),
+            self.note.is_some()
+                || self.owing.is_some()
+                || self.ready.is_some()
+                || self.mend.is_some(),
             "nothing to do"
         );
 
@@ -444,12 +449,18 @@ impl Order<'_> {
         if let Some(life) = bindings::task_life(value) {
             request["life"] = json!(life);
         }
-        if let Some(layers) = layers(value).filter(|_| !self.first_review()) {
+        if self.mend.is_none()
+            && let Some(layers) = layers(value).filter(|_| !self.first_review())
+        {
             request["layers"] = layers.clone();
         }
         let mut turn = json!({"id":id,"started_at":at,"notes":[],"end_id":new_id(),"task":task,
             "binding":cfg.binding["number"]});
-        if cfg.role == "implementor"
+        if let Some(mend) = self.mend {
+            if let Some(rule) = mend.ready.body.get("rule") {
+                turn["flow"] = rule.clone();
+            }
+        } else if cfg.role == "implementor"
             && let Some(rule) = flow::for_task(bus, &self.document["flow"], &task).await?
         {
             request["flow"] = rule.clone();
@@ -507,6 +518,32 @@ impl Order<'_> {
             }
             request["override"] = json!({"request":by,"way":ways::READY,"repo":task["repo"],
                 "issue":task["issue"],"head":row["head"]});
+        }
+        if let Some(mend) = self.mend {
+            let refusal_id = &mend.refusal.env.id;
+            start["mend"] = json!(refusal_id);
+            turn["mend"] = json!(refusal_id);
+            turn["mend_branch"] = mend.branch["branch"].clone();
+            if let Some(head) = mend
+                .ready
+                .env
+                .about
+                .as_ref()
+                .and_then(|about| about.head.as_deref())
+            {
+                turn["mend_head"] = json!(head);
+            }
+            if let Some(ov) = mend.ready.body.get("override") {
+                turn["mend_override"] = ov.clone();
+            }
+            if let Some(about) = completion::turn_about(&mend.refusal, &task) {
+                turn["about"] = json!(about);
+            }
+            request["mend"] = json!({
+                "ready": mend.ready.to_json(),
+                "refusal": mend.refusal.to_json(),
+                "branch": mend.branch,
+            });
         }
         if let Some(revision) = value["handoff"]["revision"].as_u64() {
             // Only the record at the named revision is in force.
@@ -655,16 +692,25 @@ pub(super) async fn begin(
     let host = bus.host()?;
     // The row of a `ready` waits still, at the revision that the start replaces.
     let by = &job.turn["override"];
+    let mend = &job.turn["mend"];
     let asked = match job.turn.get("waived") {
         Some(row) => ways::still_waived(&doc.value, row, bus.hub.clock().now()),
         None => by.is_null() || ways::readies(&doc.value).is_some_and(|r| r["request"] == *by),
     };
+    let unmended = mend.is_null()
+        || (!mend::handled(&doc.value, mend)
+            && doc.value.get("closing").is_none()
+            && list(&doc.value, "asks")
+                .iter()
+                .all(|a| !dispatch::waiting(a))
+            && bindings::owing(&doc.value, host).next().is_none());
     let ready = asked
+        && unmended
         && required_head(&doc.value, &job.turn) == job.request["target"]["resume_head"].as_str()
         && bindings::in_force(&doc.value)
             .is_some_and(|b| b["host"] == host && b["number"] == job.turn["binding"])
         && doc.value.get("turn").is_none()
-        && ((msg.is_none() && by.is_null()) || doc.value.get("ended").is_none())
+        && ((msg.is_none() && by.is_null() && mend.is_null()) || doc.value.get("ended").is_none())
         && doc.value["cleared"] != true
         && bindings::published(&doc.value);
     if !ready {
@@ -904,6 +950,7 @@ pub(super) fn run(
         id: turn,
         job: job.id.clone(),
         delivery: None,
+        mend: None,
         more: Vec::new(),
         topic: None,
         claims: None,
@@ -1023,6 +1070,9 @@ async fn snapshot(bus: &Bus, value: &Value, rules: &Value) -> Result<Value> {
         "host":binding["host"],"family":null,"can_write":false,"notes":[]});
     if let Some(effort) = binding.get("effort") {
         start["effort"] = effort.clone();
+    }
+    if let Some(mend) = turn.get("mend") {
+        start["mend"] = mend.clone();
     }
     for note in list(turn, "notes") {
         let mut row = json!({"id":note});
@@ -1157,7 +1207,8 @@ pub(super) async fn recover(bus: &Bus, doc: &Document, rules: &Value) -> Result<
     };
     // Nothing was stated of a run alone, nor of a close run again that had
     // not prepared. The next run takes its debt up, or the close.
-    if list(&turn, "notes").is_empty() && !accepted(&turn) {
+    // A mend keeps its durable refusal id in the ended turn so restart never retries it.
+    if list(&turn, "notes").is_empty() && turn.get("mend").is_none() && !accepted(&turn) {
         return withdraw(bus, &mut record, id).await;
     }
     record
@@ -1204,6 +1255,7 @@ pub(super) async fn first(
         note: None,
         owing: Some(&owing),
         ready: None,
+        mend: None,
         again: false,
         rules,
         // The interrupted turn already took its rules.
@@ -1493,6 +1545,30 @@ fn end_body(turn: &Value, out: &TurnOut, now: Time) -> Result<Value> {
     }
     // A turn that prepared nothing did nothing, and leaves no debt.
     if !accepted(turn) {
+        return Ok(body);
+    }
+    // A wrong-branch Ready mend commits nothing, always states end_head, and keeps
+    // any unproven push debt privately in doc.bridge.seat (`row` removes forge_has/owed_host).
+    if turn.get("mend").is_some() {
+        let result = &out.result;
+        let (record, end) = (&result["record"], &result["round_end"]);
+        let head = [
+            &end["head"],
+            &record["end_head"],
+            &turn["start"]["start_head"],
+        ]
+        .into_iter()
+        .find(|h| h.is_string());
+        if let Some(head) = head {
+            body["end_head"] = head.clone();
+        }
+        let pushed = end["pushed"].as_bool().or(record["forge_has"].as_bool());
+        if pushed == Some(true) && body["end_head"].is_string() {
+            body["forge_has"] = json!(true);
+        } else {
+            body["forge_has"] = json!(false);
+            body["owed_host"] = body["host"].clone();
+        }
         return Ok(body);
     }
     // Neither does a read-only turn: only a writer, and a model in its own
@@ -2721,6 +2797,7 @@ mod tests {
                 note: Some((&msg, 1)),
                 owing: None,
                 ready: None,
+                mend: None,
                 again: false,
                 rules: 1,
                 document: &Value::Null,
@@ -3133,6 +3210,7 @@ mod tests {
             note: Some((&msg, 1)),
             owing: None,
             ready: None,
+            mend: None,
             again: false,
             rules: 1,
             document: &Value::Null,
@@ -3191,5 +3269,127 @@ mod tests {
         bad["turns"][0]["published"] = json!(false);
         bad["turns"][0]["about"] = json!({"pr":0});
         assert!(!readable(&bus, &bad));
+    }
+
+    #[test]
+    fn a_mend_turn_states_end_head_and_keeps_unproven_push_private() {
+        let bus = Bus::test_bus();
+        let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        let at = "20261218T000000Z";
+        let mend_turn = json!({
+            "id":T1,"end_id":"mend-end","binding":1,"started_at":at,"notes":[],
+            "mend":"refused-8865-7c1e","round":false,
+            "prepared":{"turn_id":T1,"binding":1,"writes":false,"start_head":H1,"session":"none"},
+            "start":{"id":T1,"phase":"started","host":"one","seat":seat,"role":"implementor",
+                "task":{"repo":"demo","issue":12},"binding":1,"started_at":at,"notes":[],
+                "family":null,"can_write":false,"start_head":H1,"mend":"refused-8865-7c1e",
+                "target":{"kind":"tree","repo":"demo","issue":12}}
+        });
+
+        // Clean mend: end_head + forge_has: true, no private debt.
+        let mut clean = TurnOut::failed("crashed");
+        clean.outcome = "clean".into();
+        clean.ending = None;
+        clean.result = json!({
+            "outcome":"clean","messages":[],
+            "round_end":{"head":H1,"branch":"task","pushed":true,"commits":[]}
+        });
+        let mut turns = Vec::new();
+        close(&mut turns, 0, &mend_turn, &clean, None, now()).unwrap();
+        assert_eq!(turns[0]["body"]["phase"], "ended");
+        assert_eq!(turns[0]["body"]["mend"], "refused-8865-7c1e");
+        assert_eq!(turns[0]["body"]["end_head"], H1);
+        assert_eq!(turns[0]["body"]["forge_has"], true);
+        assert!(turns[0]["body"].get("owed_host").is_none());
+        assert!(turns[0].get("owed").is_none());
+        bus.check("evt.bridge.turn.v3", &turns[0]["body"]).unwrap();
+
+        // Non-containing branch: failed + ready_refused + end_head + forge_has: true, no debt.
+        let mut diverged = TurnOut::failed("crashed");
+        diverged.ending = Some(json!({"kind":"crashed","why":"does not contain"}));
+        diverged.diagnostics.insert(
+            "ready_refused".into(),
+            json!({"head":H1,"reason":"does not contain"}),
+        );
+        diverged.result = json!({
+            "outcome":"failed","messages":[],
+            "round_end":{"head":H1,"branch":"task","pushed":true,"commits":[]}
+        });
+        let mut turns = Vec::new();
+        close(&mut turns, 0, &mend_turn, &diverged, None, now()).unwrap();
+        assert_eq!(turns[0]["body"]["phase"], "failed");
+        assert_eq!(turns[0]["body"]["mend"], "refused-8865-7c1e");
+        assert_eq!(turns[0]["body"]["end_head"], H1);
+        assert_eq!(turns[0]["body"]["forge_has"], true);
+        assert_eq!(turns[0]["body"]["ready_refused"]["head"], H1);
+        assert!(turns[0].get("owed").is_none());
+        bus.check("evt.bridge.turn.v3", &turns[0]["body"]).unwrap();
+
+        // Uncertain push / dirty checkout: end_head, NO forge_has / owed_host on event, private owed.
+        let mut uncertain = diverged;
+        uncertain.result["round_end"] = json!({
+            "head":H1,"branch":"task","pushed":false,"commits":[],"refusal":"push timed out"
+        });
+        let mut turns = Vec::new();
+        close(&mut turns, 0, &mend_turn, &uncertain, None, now()).unwrap();
+        assert_eq!(turns[0]["body"]["phase"], "failed");
+        assert_eq!(turns[0]["body"]["mend"], "refused-8865-7c1e");
+        assert_eq!(turns[0]["body"]["end_head"], H1);
+        assert!(turns[0]["body"].get("forge_has").is_none());
+        assert!(turns[0]["body"].get("owed_host").is_none());
+        assert_eq!(turns[0]["owed"]["host"], "one");
+        assert_eq!(turns[0]["owed"]["committed"], H1);
+        assert_eq!(turns[0]["owed"]["refusal"], "push timed out");
+        bus.check("evt.bridge.turn.v3", &turns[0]["body"]).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mend_turn_cut_short_by_restart_ends_as_restart_and_never_retries() {
+        for prepared in [false, true] {
+            let (bus, _, _) = Bus::test_hub();
+            let name = "worker.impl.demo.12";
+            let seat = json!(seat::parts(name).unwrap());
+            let host = bus.host().unwrap();
+            let at = "20261218T000000Z";
+            let mut turn = json!({
+                "id":T1,"end_id":"mend-end","binding":1,"started_at":at,"notes":[],
+                "mend":"refused-8865-7c1e","round":false,
+                "start":{"id":T1,"phase":"started","host":host,"seat":seat,"role":"implementor",
+                    "task":{"repo":"demo","issue":12},"binding":1,"started_at":at,"notes":[],
+                    "family":null,"can_write":false,"mend":"refused-8865-7c1e",
+                    "target":{"kind":"tree","repo":"demo","issue":12}}
+            });
+            if prepared {
+                turn["start"]["start_head"] = json!(H1);
+                turn["prepared"] = json!({"turn_id":T1,"binding":1,"writes":false,
+                    "start_head":H1,"session":"none"});
+            }
+            let value = json!({"seat":seat,"repo":"demo","issue":12,
+                "bindings":[{"number":1,"host":host,"account":"login","model":"model-a"}],
+                "turns":[],"turn":turn});
+            let key = seat::document(name);
+            bus.hub.doc_create(&key, value).await.unwrap();
+            let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
+            recover(&bus, &doc, &Value::Null).await.unwrap();
+
+            let live = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
+            assert!(live.get("turn").is_none());
+            assert!(mend::handled(&live, &json!("refused-8865-7c1e")));
+            assert_eq!(live["turns"].as_array().unwrap().len(), 1);
+            let end = &live["turns"][0];
+            assert_eq!(end["published"], true);
+            assert_eq!(end["body"]["phase"], "failed");
+            assert_eq!(end["body"]["ending"]["kind"], "restart");
+            assert_eq!(end["body"]["mend"], "refused-8865-7c1e");
+            assert!(end["body"].get("forge_has").is_none());
+            assert!(end["body"].get("owed_host").is_none());
+            if prepared {
+                assert_eq!(end["body"]["end_head"], H1);
+                assert!(bus.hub.fetch(T1).await.unwrap().is_some());
+            } else {
+                assert!(bus.hub.fetch(T1).await.unwrap().is_none());
+            }
+            assert!(bus.hub.fetch("mend-end").await.unwrap().is_some());
+        }
     }
 }
