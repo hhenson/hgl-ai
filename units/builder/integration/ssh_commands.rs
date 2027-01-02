@@ -1277,6 +1277,7 @@ fn a_copy_that_the_connection_fails_is_tried_again() {
     let collect = |pattern: &str, again: &mut Repair| {
         let target = ArtifactTarget {
             dir: &dir,
+            below: &[],
             kept: &[],
             spent: &mut Default::default(),
             seen: &mut Default::default(),
@@ -1333,6 +1334,7 @@ fn a_replaced_copy_is_charged_once_over_both_passes() {
         let names: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
         let target = ArtifactTarget {
             dir: &dir,
+            below: &[],
             kept,
             spent: &mut spent,
             seen: &mut Default::default(),

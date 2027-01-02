@@ -28,15 +28,20 @@ and files.
 ## The rules
 
 1. **One change, one unit:** one directory under `units/` or `libs/`, or the kit, or the
-   contracts, or the rest of the repository. `checks change` allows two exceptions.
+   contracts, or the rest of the repository. There are three exceptions.
+   `checks change` allows the first two, and the third once hgl-ai#8458 has landed.
    - A change to `kit/Cargo.toml` or `kit/Cargo.lock` may also refresh unit lock
      files and touch nothing else.
    - A row of `units/checks/one-area.tsv` names paths that may change together. Its one
      row, of `recipes/`, is v2's and has nothing left to match.
+   - A change of a unit may also add or remove its own name in the list of users of
+     `libs/<name>/lib.toml`, and nothing else there.
+     It gates that unit and the library.
 2. **A unit or a library builds against the contracts and the libraries that list it,**
    by path in its own tree, and against nothing else of ours (V4, `design/v3/2-architecture.md`).
    The kit is the library whose list is every unit.
-   The gate of a library is the library and each user that it lists.
+   The gate of a library follows its users to the end: the library, each user that it lists, and for a listed library its users too.
+   So it reaches a unit that uses the library only through another one.
    A change to the kit or contracts gates the kit and every unit: the kit's own tests
    read `contracts/` too, some of them in its integration tier. After its first task
    the kit's interface only grows, as a contract does.

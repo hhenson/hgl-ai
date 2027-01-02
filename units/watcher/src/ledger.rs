@@ -22,7 +22,7 @@ use serde_json::{Value, json, to_value};
 use crate::checks::FirstSeen;
 use crate::checks::idle::IdleSnapshot;
 use crate::schema;
-use crate::stall::{Stall, contract};
+use crate::stall::{CONTRACT, Stall, VERSION};
 
 pub(crate) const LEDGER_KEY: &str = "doc.watcher.ledger";
 /// The room for a value in one document. JetStream counts the header of a write too.
@@ -90,7 +90,7 @@ impl Pending {
 
     fn draft(&self) -> Draft {
         let mut draft = Draft::new("evt.watcher.stall", self.body.clone())
-            .v(contract(&self.body).1)
+            .v(VERSION)
             .id(&self.event_id);
         draft.about.clone_from(&self.about);
         draft
@@ -333,7 +333,7 @@ pub(crate) async fn publish_scoped(
 ) -> Result<usize, HubError> {
     let (valid, invalid): (Vec<&Stall>, Vec<&Stall>) = stalls
         .iter()
-        .partition(|stall| schema::accepts(contract(&stall.body).0, &stall.body));
+        .partition(|stall| schema::accepts(CONTRACT, &stall.body));
     let refused: BTreeSet<&str> = invalid.iter().map(|stall| stall.key.as_str()).collect();
     let mut published = drain(hub, ledger, &mut revision, now).await?;
     let changed =

@@ -1355,24 +1355,38 @@ async fn without_a_limit_only_a_standby_that_stands_still_is_given_up() {
         overwrite(&c, "handoff.progress", word).await;
     }
     lost.send(()).unwrap();
-    renewals(&c, &clock, 51).await;
-    // A whole read that began again counts once it is past the last one, though the history
-    // has grown. The two hours begin anew with that.
-    let mut past = get(&c, "handoff.progress").await;
-    past["progress"]["size"] = json!(size + 1);
-    past["progress"]["done"] = json!(1);
-    overwrite(&c, "handoff.progress", past).await;
-    deliver(&bus, &c, 805).await;
-    renewals(&c, &clock, 119).await;
+    // So the wait ends two hours after the first word, at minute 121.
+    renewals(&c, &clock, 61).await;
     first.unbounded_send(()).unwrap();
     deliver(&bus, &c, 802).await;
     assert_eq!(get(&c, "handoff").await, asked.value);
     // The second stop is taken up once the first wait has ended, and the writer serves on.
     renewals(&c, &clock, 1).await;
-    let again = tickets.try_next().await.unwrap().unwrap();
+    let again = tokio::select! {
+        biased;
+        again = tickets.try_next() => again.unwrap().unwrap(),
+        () = renewals(&c, &clock, 5) => panic!("what is no progress extended the wait"),
+    };
     assert_ne!(again.value["request"], asked.value["request"]);
     deliver(&bus, &c, 803).await;
     assert_eq!(writer(&c).await, original);
+    // In the second wait a whole read had ended this step, and begins again on a history that
+    // has grown. It is at work in the step for two hours and a half, and each minute counts.
+    first.unbounded_send(()).unwrap();
+    renewals(&c, &clock, 1).await;
+    let mut word = get(&c, "handoff.progress").await;
+    assert_eq!(word["request"], again.value["request"]);
+    word["progress"]["done"] = json!(size);
+    overwrite(&c, "handoff.progress", word.clone()).await;
+    word["progress"]["size"] = json!(10_000);
+    for minute in 1..=150 {
+        word["progress"]["done"] = json!(minute * 60);
+        overwrite(&c, "handoff.progress", word.clone()).await;
+        renewals(&c, &clock, 1).await;
+    }
+    // Had the wait ended, the third stop would have asked anew.
+    deliver(&bus, &c, 805).await;
+    assert_eq!(get(&c, "handoff").await, again.value);
     reading.open();
     old.await.unwrap().unwrap();
     deliver(&bus, &c, 804).await;

@@ -938,15 +938,31 @@ mod tests {
             assert_eq!(end["phase"], "failed");
             assert_eq!(end["role"], "implementor");
             assert_eq!(end["can_write"], writes);
-            // The crash of a lost message has no reason of its own.
-            let error = end
-                .get("error")
-                .map(|e| e.as_str().unwrap().chars().count());
-            assert_eq!(error, (!lost).then_some(512));
+            let error = end["error"].as_str().unwrap();
+            if lost {
+                // The crash is that of the message.
+                assert_eq!(error, "the hub did not carry out the command");
+            } else {
+                assert_eq!(error.chars().count(), 512);
+            }
             assert_eq!(end.get("ready_refused"), refused.then_some(&stated));
             let at = if writes { "end_head" } else { "start_head" };
             assert_eq!(end[at], head, "{end}");
             assert_eq!(end.get("end_head").is_some(), writes, "{end}");
+        }
+    }
+
+    /// A real command that says more after its result is refused, and so is a played one.
+    #[tokio::test(start_paused = true)]
+    async fn a_played_turn_says_nothing_after_its_result() {
+        let (_p, handler) = begun("impl", None).await;
+        let job = job(&handler).await;
+        let result = json!({"outcome":"clean","messages":[]});
+        let prepared = line(&says(false, Some(H1), "none"));
+        for more in [result.clone(), prepared] {
+            let said = vec![result.clone(), more];
+            let error = role_service::take_played(said, &job, &handler).await;
+            assert_eq!(error.unwrap_err().to_string(), "output after result");
         }
     }
 

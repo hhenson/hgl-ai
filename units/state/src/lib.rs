@@ -154,6 +154,8 @@ struct Event<'a> {
     request: Result<Option<requests::Request>, ()>,
     confirmed_ready: Option<PendingReady>,
     moved_comments: Vec<(u64, Task, Task)>,
+    // Those whose task was a guess until this event.
+    settled_comments: Vec<Comment>,
     // The review of a comment whose edit names neither it nor the pull request.
     parent: Option<u64>,
     // Progress of a build that is in `Picture::ended_builds`.
@@ -176,6 +178,7 @@ impl<'a> Event<'a> {
             request: Ok(None),
             confirmed_ready: None,
             moved_comments: Vec::new(),
+            settled_comments: Vec::new(),
             parent: None,
             over: false,
             far: false,
@@ -1055,8 +1058,7 @@ impl Picture {
             return;
         };
         if e.b["kind"] == "comment-created" && self.guesses.remove(&(key.clone(), id)) {
-            let link = late::Link::Comment(key.0, key.1, id);
-            self.points.retain(|point| point.link != link);
+            self.drop_point((key, id));
         }
     }
     // The comment of an edit or a deletion that is the first event of it, and
@@ -1173,6 +1175,9 @@ impl Picture {
             )
         {
             tasks.insert(t);
+        }
+        for comment in std::mem::take(&mut e.settled_comments) {
+            self.drop_point(comment);
         }
         // Progress can identify a waiting task even if the result did
         // not name an issue. Reconcile those waits when an ownerless
@@ -1726,6 +1731,10 @@ async fn replay(
     // If it rejects a discovered link, discard the provisional picture and
     // discover again. Each such pass removes at least one event permanently
     // from this replay. No rows are published until the links agree.
+    // Only the fold knows the task of a review too. Where that moves a comment
+    // that came first, fold once more with the comment's task known from its
+    // first event. A pass that changes the events finds those tasks again.
+    let mut owners = BTreeMap::new();
     let mut looked = before.is_some() || picture.writer == 0;
     let mut over = BTreeMap::<u64, BTreeSet<(String, String)>>::new();
     let left_out = decisions.iter().filter(|(_, (take, ..))| !take);
@@ -1734,6 +1743,8 @@ async fn replay(
         .collect();
     picture.skipped_ends.clone_from(&skipped_ends);
     loop {
+        picture.table.foresee(std::mem::take(&mut owners));
+        let mut found = BTreeMap::new();
         let mut heads = pipeline::Heads::default();
         let mut ids = BTreeSet::new();
         for (n, (at, msg, applied, _)) in history.iter().enumerate() {
@@ -1761,6 +1772,10 @@ async fn replay(
                     *applied = false;
                     rediscover |= event.pr().is_some() && event.task().is_some();
                     excluded.insert(msg.env.id.clone(), event.folded);
+                    continue;
+                }
+                for (comment, task) in picture.table.found_owners(&event) {
+                    found.entry(comment).or_insert(task);
                 }
             } else {
                 // Keep the original wire available for the unit's aside.
@@ -1770,7 +1785,10 @@ async fn replay(
                 }
             }
         }
-        if !rediscover {
+        if !rediscover && !found.is_empty() {
+            owners = picture.table.foreseen().clone();
+            owners.append(&mut found);
+        } else if !rediscover {
             // Only the writer adds to the index, and once in a read.
             if std::mem::replace(&mut looked, true) {
                 break;
@@ -2334,6 +2352,7 @@ impl Projector {
             && p.fleet.requests.late_source(&event).is_none()
             && !p.table.needs_discovery(&event)
             && p.finds_comment(&event).is_none()
+            && p.finds_owners(msg).is_empty()
     }
 
     /// Handle an event that needs more than one fold before the service takes

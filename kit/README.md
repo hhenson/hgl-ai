@@ -26,10 +26,11 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
 | `login_file` | `logins/<account>.toml`, for the bridge and install: `Entry::decode` reads and checks it, `Entry::text` is what install writes. An error names the key and no value. |
 | `tuning` | `[bridge.tuning]` of the host file, for the bridge and install: the defaults, the rules and their constants. `Tuning::from_table` reads and checks it; an error names the key and no value. |
-| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM; the limit on open files. |
+| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM; the limit on open files; the cost of each handled message. |
 | `standby` | The post of a unit on a host: `post(dir, name)` takes `<name>.lock` in `dir`, or waits as a standby for the process that has it. `FileLock`, an exclusive file lock on each platform. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. In a stamped build its JSON health states `running_commit`, as a service's does. |
 | `command_path` | Lexical slash paths for comparing command words with tracked or packed files. |
+| `compile_command` | The compile command list of group gates, its SHA-256 (`classifier`), the classifier and the plan. Give `select` the steps that the gate would run: it returns the producers and what they need, in recipe order. Check a returned `script` against the exact bytes in the checkout before it runs. |
 | `contract_check` | Checks a value, or a part of one by its place, against the contracts that a program was built with. Yes or no: `testing::schema` gives the reasons. |
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
@@ -407,6 +408,17 @@ on one host each read their own. Only a program that uses `Contracts`, `Schemas`
   is no file of the host.
 - The examples are not in it: `examples` is an error there. Tests read the tree's or a pack's.
 
+## Shared service timing
+
+The host's entries under `kit` in `doc.rules.v2` override `[kit]` for
+`alive_every`, `silent_after`, `ready_every`, `stop_for`, `job_look_again`
+and `pull_for`. Durations in rules are whole seconds. A service starts with
+its local settings and applies the latest rules once it can read them. A unit
+whose identity may not read the rules keeps its local timing.
+Removing a rule restores the host file value or its default. An invalid update
+keeps the last usable overrides and reports a `kit_rules` health warning.
+An interval already in use runs to its original deadline.
+
 ## The sign that a service runs
 
 A service writes `doc.<unit>.alive.<host>` (`alive.v1`) as it starts and then every
@@ -471,6 +483,37 @@ bucket_gb = 10         # the default; from 1 to 100000
 - The limits are read again at each health, so a change needs no restart. A bad value keeps
   the last good one, and the row warns of it.
 
+## What a handled message cost
+
+`Status::worked` has each run of `Unit::handle`: the place, the id and the kind of the message,
+and its `Cost`, the milliseconds, the hub calls and the writes among them. It keeps the last
+`Service::history` runs (1024), of this process alone. The health of each service has the row
+`handled`, which names the five slowest of them, the slowest first. It never warns.
+
+`hgl-ai GROUP handled [--unit UNIT] [--host HOST] [--json]` shows the operator every run kept,
+the newest first. It asks `req.<unit>.health` with the body `{"handled": true}`, for which the
+row has them all. The service answers between two messages; the command waits 60 s.
+
+- `GROUP` is a command group with the unit's own name, such as `coordinator`, or one that the
+  program declares with `Command::groups`. Anywhere else the word `handled` is the unit's.
+- Without `--unit` it asks the program's own unit, and with it any other service, whose program
+  then need not have the command: `hgl-ai coordinator handled --unit lander` asks the lander.
+  On a Mac, where no coordinator is installed, `bridge` has it. The forge's program on macOS
+  and the builder's on Windows do not: they refuse the words before the kit sees them. Ask those
+  services as `hgl-ai coordinator handled --unit builder --host HOST`.
+- `--host` names the instance of a unit that runs on each host.
+- The hub is that of `[hub]` in the operator's host file.
+
+What the figures mean:
+
+- A message that is tried again has one run for each try, and a run that is cut off counts too.
+- The calls are those that the handler makes through `ctx.hub`. One that reads many documents
+  is one call. Not counted: what a `Held` or a stream reads later, calls through another hub
+  that the unit keeps, and the kit's own calls before and after the handler.
+- The time is that of the handler alone, on a clock that no change of the host's time moves.
+  It leaves out the kit's renewal of a retry, during which the handler stands still. A retry
+  that was taken too late to run the handler is no run.
+
 ## Windows services
 
 For an own-process service call `service::scm::dispatch` from main before starting
@@ -483,7 +526,13 @@ produce one signal. Call `scm::progress` on actual startup or drain milestones.
 At startup the host reads `[kit]` settings `scm_start_hint` (default `90s`) and
 `scm_stop_hint` (default `60s`). Set each to cover the longest expected gap
 between progress reports for that phase. Both accept 1 to 4294967 seconds.
-These estimates do not change the worker’s deadlines.
+These local bootstrap estimates are read before the hub connection. They do not change
+the worker’s deadlines.
+
+A launcher with a separate Windows job owner can call
+`windows::job::resolve_drain_interval` and pass its `seconds()` as a decimal
+argument. The owner parses a `DrainInterval` and calls `Job::finish_with_interval`.
+A standalone owner can call `Job::finish` to resolve timing in its own process.
 
 Finish cleanup before returning. Success after a stop reports a clean exit.
 Use `scm::dispatch_with_exit` to return `Exit::Retired` at startup when the pair's
@@ -826,7 +875,8 @@ lock, a call gives `Busy`.
 
 The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
 and documents named there, a note, and its own unit's names, and a read beyond that is
-refused and found, whatever the unit does with the refusal. It writes the `ok` examples
+refused and found, whatever the unit does with the refusal. The kit's own watch of the
+timing rules is refused there too, but is no finding. It writes the `ok` examples
 of each document that a unit reads, under their file names, and answers each request that
 it sends to another unit `accepted`. A request to a unit that its `consumes` names no
 request of has no taker there: it fails as it is sent, and is a finding; so is one that

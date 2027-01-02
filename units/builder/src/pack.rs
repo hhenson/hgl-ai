@@ -139,7 +139,7 @@ pub(crate) fn cargo_executable(message: &Value) -> Option<&str> {
 
 const STAGING: &str = ".pack-";
 
-fn lock_stage(path: &Path) -> io::Result<Option<crate::lock::FileLock>> {
+pub(crate) fn lock_stage(path: &Path) -> io::Result<Option<crate::lock::FileLock>> {
     let mut file = match fs::File::open(path) {
         Ok(file) => Some(file),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -335,6 +335,7 @@ pub(crate) fn pack(
                 &[],
                 ArtifactTarget {
                     dir: staging.path(),
+                    below: &[],
                     kept: &[],
                     spent: &mut Default::default(),
                     seen: &mut BTreeSet::new(),
@@ -452,6 +453,7 @@ pub(crate) fn pack(
                 &[],
                 ArtifactTarget {
                     dir: &dest,
+                    below: &[],
                     kept: &[],
                     spent: &mut Spent::each(),
                     seen: &mut BTreeSet::new(),
@@ -490,6 +492,7 @@ pub(crate) fn pack(
                 &[],
                 ArtifactTarget {
                     dir: staging.path(),
+                    below: &[],
                     kept: &[],
                     spent: &mut Default::default(),
                     seen: &mut BTreeSet::new(),

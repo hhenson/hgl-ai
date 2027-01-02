@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     cmp::Reverse,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use tokio::sync::watch;
@@ -104,32 +104,34 @@ pub(super) struct Progress {
 /// The furthest that the writer was told for one request.
 ///
 /// Of later events, a round of fewer than each before is further, as the standby comes
-/// closer; then a later step is, then a higher count. A read of the whole history is further
-/// by its step and count alone, since the history has grown where it begins again. There only
-/// as many count as the first such read had, so reads without end do not extend the wait
-/// without end.
+/// closer; then a later step is, then a higher count. A read of the whole history can begin
+/// again, when the history has grown. It is further by what no such read did before: in each
+/// step, the events past the highest count of it. Work that is done again is not.
 #[derive(Default)]
 pub(super) struct Furthest {
-    /// With the size of the first one.
-    whole: Option<Progress>,
+    /// The highest count that was told of each step, and the largest size of a read in it.
+    whole: BTreeMap<u64, (u64, u64)>,
     later: Option<Progress>,
 }
 impl Furthest {
     /// Whether `told` is further.
-    pub fn take(&mut self, mut told: Progress) -> bool {
-        let best = if told.whole {
-            if let Some(best) = &self.whole {
-                told.size = best.size;
-                told.done = told.done.min(best.size);
-            }
-            &mut self.whole
-        } else {
-            &mut self.later
-        };
+    pub fn take(&mut self, told: Progress) -> bool {
+        if told.whole {
+            // A read that was in a later step had ended this one, whatever was told of it.
+            let later = self.whole.iter().filter(|(phase, _)| **phase > told.phase);
+            let ended = later.map(|(_, (_, size))| *size).max();
+            let best = self.whole.get(&told.phase).map(|(done, _)| *done);
+            let (done, size) = self.whole.entry(told.phase).or_default();
+            (*done, *size) = (told.done.max(*done), told.size.max(*size));
+            return Some(told.done) > best.max(ended);
+        }
         let key = |p: &Progress| (Reverse(p.size), p.phase, p.done);
-        let further = best.as_ref().is_none_or(|best| key(&told) > key(best));
+        let further = self
+            .later
+            .as_ref()
+            .is_none_or(|best| key(&told) > key(best));
         if further {
-            *best = Some(told);
+            self.later = Some(told);
         }
         further
     }
@@ -746,11 +748,17 @@ mod tests {
         assert!(!take(true, 1_001, 1, 900));
         assert!(!take(true, 1_000, 2, 3));
         assert!(take(true, 1_000, 2, 4));
-        // The history has grown meanwhile. What came since counts for nothing.
-        assert!(take(true, 1_001, 2, 900));
-        assert!(take(true, 1_001, 2, 1_001));
-        assert!(!take(true, 1_002, 2, 1_002));
-        assert!(take(true, 1_002, 3, 0));
+        // The history has grown meanwhile. In each step only what no read did before counts.
+        assert!(!take(true, 10_000, 1, 1_000));
+        assert!(take(true, 10_000, 1, 1_001));
+        assert!(take(true, 10_000, 1, 9_000));
+        assert!(!take(true, 10_000, 2, 4));
+        assert!(take(true, 10_000, 2, 5));
+        assert!(take(true, 10_000, 4, 0));
+        // Nothing was told of the third step, but a read of 10,000 was past it.
+        assert!(!take(true, 10_001, 3, 10_000));
+        assert!(take(true, 10_001, 3, 10_001));
+        assert!(!take(true, 10_001, 1, 10_000));
         // Rounds that come no closer, and one that does.
         assert!(take(false, 50, 1, 0));
         assert!(!take(false, 50, 1, 0));

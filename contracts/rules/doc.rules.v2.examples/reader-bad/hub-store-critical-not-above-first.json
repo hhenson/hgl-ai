@@ -1,0 +1,6 @@
+{
+  "stall_limits": {
+    "hub_store_percent": 80,
+    "hub_store_critical_percent": 80
+  }
+}

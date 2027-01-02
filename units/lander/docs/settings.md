@@ -13,6 +13,7 @@
 | `write_scoped` | false | write [scoped landing marks](flow-landings.md#scoped-landing-marks) for the other destinations |
 | `write_v9_repositories` | [] | repositories where `write_scoped` also covers a [repository group of one](flow-landings.md#scoped-landing-marks). Only once the receiver lists them too |
 | `hold_labels` | `["hold", "freeze"]` | labels that block a pull request when `no-hold` is required. Only with `write_v5` may the list be empty. An empty list cannot prove `no-hold` anywhere. Blank entries are invalid |
+| `wait_labels` | [] | labels that only keep a new gate from starting, where `no-hold` is required. A gate that [has begun](trains.md#a-member-that-changes-7897) goes on, and its work lands. Take such a label out of `hold_labels`, also out of `lander.hold_labels.<repo>` in the rules, as a label in both is a hold. Blank entries are invalid |
 | `gate.stop_on_failure` | true | end sibling builds and tests when a gate build or test fails. Set to false for all results |
 | `wide.at_once` | 1 | how many `kit/` and `contracts/` landings may have a gate or land [at once](gates-ahead.md#wide-landings). With 0 new ones wait |
 | `wide.hours` | `"00:00-24:00"` | UTC hours `HH:MM-HH:MM` (may wrap midnight) when new `kit/` and `contracts/` gates [may begin](gates-ahead.md#wide-landings) |
@@ -23,7 +24,7 @@
 | `figures.recheck_seconds` | 60 | longest wait before another look, within the share above |
 | `figures.refusal_retry_seconds` | 3 | wait after a refused push, once fenced and settled |
 | `figures.retry_seconds` | 30 | wait after other errors |
-| `figures.ask_seconds` | 30 | wait for a gate request or cancellation reply |
+| `figures.ask_seconds` | 30 | wait for a gate request reply. A cancellation that has no reply by then is sent again at the host's next sign of life, and holds up nothing |
 | `figures.repository_rounds` | 4 | maximum concurrent repository rounds, at least 1. Set in the host file only. Reducing it lets active rounds finish. Idle repositories and those waiting for a lease use no place. |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](gates-ahead.md#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
 | `train_repositories` | [] | opt-in for repository trains with the sole `repository` target and for unit trains with named gate targets, including a single named unit. Unit trains require the coordinated Forge receiver switch described under [shared trains](trains.md#shared-trains-6010) |
@@ -35,7 +36,7 @@
 | `figures.red_builds` | 24 | extra builds (probes, repeats, and one for each change that goes back without a probe) that [a red train](trains-red.md#a-red-train) may cost on one `main`. What does not fit is not sent, and the train waits for a person. 0 sends no change back |
 | `figures.train_recheck_seconds` | 180 | wait after a train lands for its remaining members to qualify on the new main. 0 forms the next gate immediately |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](gate.md#a-gate-on-top-of-those-ahead). With 0 on none |
-| `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
+| `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease; also how long a finished train gate stays for it |
 | `figures.git_seconds` | 60 | limit of one Git command |
 | `figures.override_wait_seconds` | 5 | how long an override that merges keeps the lander from other requests and events, below 300 |
 | `figures.override_judge_seconds` | 60 | limit of one judgement of such an override. Each of its tries has its own |
@@ -65,7 +66,7 @@
 | `figures.receiver_error_chars` | 100 | characters kept of a forge receiver error in a `queue-renew` diagnostic, at least 1 |
 
 A change acts on the running service. A bad value keeps the last good one. The
-health check `settings` shows the figures, wide settings and hold labels in force and the length of each held
+health check `settings` shows the figures, wide settings, hold and wait labels in force and the length of each held
 lease. `hub` needs a restart. The commands `pending` and `override` read `figures` at each
 run. They have no last good value: with a bad one they go by the defaults and say so.
 

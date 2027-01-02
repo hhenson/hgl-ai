@@ -123,7 +123,11 @@ mod tests {
         let set = |most: usize| format!("[bridge.tuning]\nload_volumes = {most}\n");
         let configure = |tables: &str, host: &str| {
             let stage: Stage = toml::from_str(&format!("{head}{tables}")).unwrap();
-            stage.configure(Role::Seat, &mut Settings::default(), &table(host))
+            stage.configure(
+                Role::Seat,
+                &mut Settings::default(),
+                (&table(host), Path::new("host.toml")),
+            )
         };
         // The list goes by the figure of its own stage, before that of the host.
         for host in [String::new(), set(3)] {
