@@ -2606,7 +2606,11 @@ cargo fetch --offline --locked --target "$host""#;
                 if !target.seen.insert((dir.join(&n), version)) {
                     continue;
                 }
-                let to = dest.join(&n);
+                let (from, to) = (dir.join(&n), dest.join(&n));
+                if let Some(why) = target.taken(&from, &to) {
+                    out.leave(&n, why);
+                    continue;
+                }
                 if target.keeps(&to) {
                     continue;
                 }
@@ -2627,7 +2631,7 @@ cargo fetch --offline --locked --target "$host""#;
                     match copied {
                         Ok(Some(bytes)) => {
                             target.again.copied();
-                            target.spent.add(bytes);
+                            target.spent.add(bytes, &from, &to);
                             out.files.push(to);
                         }
                         Ok(None) => out.leave(&n, "grew over the limit while it was copied"),
