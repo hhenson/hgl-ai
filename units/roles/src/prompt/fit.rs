@@ -40,6 +40,13 @@ pub(crate) struct HistoryNote {
     pub(crate) is_sendback: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OmissionNotice {
+    Full,
+    Compact,
+    None,
+}
+
 pub(crate) struct TextSection {
     pub(crate) kind: Kind,
     pub(crate) which: String,
@@ -50,21 +57,27 @@ pub(crate) struct TextSection {
     pub(crate) left_out: Vec<(Value, usize)>,
     pub(crate) comment_limit: String,
     pub(crate) prompt_limit: Option<PromptLimit>,
-    pub(crate) compact: bool,
+    pub(crate) notice: OmissionNotice,
 }
 
 impl TextSection {
     pub(crate) fn render(&self) -> String {
-        if self.compact && !self.left_out.is_empty() && self.shown.is_empty() {
-            let word = if self.left_out.len() == 1 {
-                self.kind.word().to_owned()
-            } else {
-                format!("{}s", self.kind.word())
-            };
-            return format!(
-                "{} {word} omitted (prompt limit); see `hgl-ai roles text`.\n",
-                self.left_out.len()
-            );
+        if !self.left_out.is_empty() && self.shown.is_empty() {
+            match self.notice {
+                OmissionNotice::None => return String::new(),
+                OmissionNotice::Compact => {
+                    let word = if self.left_out.len() == 1 {
+                        self.kind.word().to_owned()
+                    } else {
+                        format!("{}s", self.kind.word())
+                    };
+                    return format!(
+                        "{} {word} omitted (prompt limit); see `hgl-ai roles text`.\n",
+                        self.left_out.len()
+                    );
+                }
+                OmissionNotice::Full => {}
+            }
         }
         let mut s = String::new();
         let _ = writeln!(s, "{}. {OTHERS}", self.which);
@@ -74,10 +87,10 @@ impl TextSection {
         for line in self.shown.iter().rev() {
             let _ = writeln!(s, "{line}");
         }
-        if self.left_out.is_empty() {
+        if self.left_out.is_empty() || self.notice == OmissionNotice::None {
             return s;
         }
-        if self.compact {
+        if self.notice == OmissionNotice::Compact {
             let _ = writeln!(
                 s,
                 "{} of {} {}s omitted (prompt limit); see `hgl-ai roles text`.",
@@ -308,11 +321,11 @@ impl Draft {
                 while !limit.accepts(current) && section.drop_oldest(limit) {
                     trimmed_any = true;
                     let mut next = PromptSize::of(&section.render());
-                    if !section.compact
+                    if section.notice == OmissionNotice::Full
                         && next.bytes >= section_sizes[idx].bytes
                         && next.chars >= section_sizes[idx].chars
                     {
-                        section.compact = true;
+                        section.notice = OmissionNotice::Compact;
                         next = PromptSize::of(&section.render());
                     }
                     current = current.sub(section_sizes[idx]).add(next);
@@ -321,14 +334,18 @@ impl Draft {
             }
         }
 
-        // If removing short texts replaced them with a longer detailed omission notice,
-        // fall back to a compact notice so tight prompts still fit.
-        if !limit.accepts(current) {
+        // Shrink inline notices for omitted optional texts when space is tight:
+        // first to a compact notice, then yielding them altogether so mandatory content
+        // and any required spill notice still fit.
+        for mode in [OmissionNotice::Compact, OmissionNotice::None] {
+            if limit.accepts(current) {
+                break;
+            }
             for (idx, section) in self.texts.iter_mut().enumerate() {
-                if section.compact || section.left_out.is_empty() {
+                if section.notice == mode || section.left_out.is_empty() {
                     continue;
                 }
-                section.compact = true;
+                section.notice = mode;
                 let next = PromptSize::of(&section.render());
                 current = current.sub(section_sizes[idx]).add(next);
                 section_sizes[idx] = next;
@@ -936,6 +953,17 @@ mod tests {
             "{}",
             fitted.prompt
         );
+        assert!(!fitted.given.contains_key("1"));
+
+        // When mandatory content is already at the exact limit (0 spare bytes),
+        // the inline notice for the omitted optional comment yields completely.
+        let exact = PromptLimit {
+            bytes: mandatory_len as u64,
+            chars: None,
+        };
+        let fitted = fit_author(&job, &limits, dir.path(), exact).unwrap();
+        assert_eq!(fitted.prompt.len(), mandatory_len);
+        assert_eq!(fitted.prompt, render_full(&job_without_comment, &limits));
         assert!(!fitted.given.contains_key("1"));
     }
 

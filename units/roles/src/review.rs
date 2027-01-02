@@ -325,21 +325,25 @@ impl std::fmt::Display for PromptSize {
 pub(crate) fn prompt_limit(env: &crate::Env, runtime: &str) -> Result<PromptLimit> {
     let unit = format!("seat-{runtime}");
     let table = crate::limits::host_table(env, &unit).map_err(anyhow::Error::msg)?;
-    let setting = |key: &str, default, measure| {
+    let defaults = PromptLimit::default_for(runtime);
+    let max_bytes = match runtime {
+        "agy" => AGY_DEFAULT_PROMPT,
+        _ => MAX_PROMPT,
+    };
+    let setting = |key: &str, default, max, measure| {
         let Some(value) = table.get(key) else {
             return Ok(default);
         };
         value
             .as_u64()
-            .filter(|n| (1..=MAX_PROMPT).contains(n))
-            .with_context(|| format!("[{unit}] {key} must be between 1 and {MAX_PROMPT} {measure}"))
+            .filter(|n| (1..=max).contains(n))
+            .with_context(|| format!("[{unit}] {key} must be between 1 and {max} {measure}"))
     };
-    let defaults = PromptLimit::default_for(runtime);
     Ok(PromptLimit {
-        bytes: setting("max_prompt", defaults.bytes, "bytes")?,
+        bytes: setting("max_prompt", defaults.bytes, max_bytes, "bytes")?,
         chars: defaults
             .chars
-            .map(|n| setting("max_prompt_chars", n, "characters"))
+            .map(|n| setting("max_prompt_chars", n, MAX_PROMPT, "characters"))
             .transpose()?,
     })
 }
@@ -1818,6 +1822,17 @@ mod tests {
         std::fs::write(&host.file, "[seat-agy]\nmax_prompt = 0\n").unwrap();
         let err = prompt_limit(&host.env, "agy").unwrap_err().to_string();
         assert!(err.contains("[seat-agy] max_prompt"), "{err}");
+
+        std::fs::write(
+            &host.file,
+            format!("[seat-agy]\nmax_prompt = {}\n", AGY_DEFAULT_PROMPT + 1),
+        )
+        .unwrap();
+        let err = prompt_limit(&host.env, "agy").unwrap_err().to_string();
+        assert!(
+            err.contains("[seat-agy] max_prompt") && err.contains(&AGY_DEFAULT_PROMPT.to_string()),
+            "{err}"
+        );
     }
 
     #[test]

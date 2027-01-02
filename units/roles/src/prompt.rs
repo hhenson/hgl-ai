@@ -2,7 +2,7 @@
 mod fit;
 pub use fit::Fitted;
 pub(crate) use fit::existing_history_dir;
-use fit::{Draft, HistoryNote, TextSection};
+use fit::{Draft, HistoryNote, OmissionNotice, TextSection};
 
 use crate::{
     base::{Base, Read},
@@ -679,7 +679,7 @@ fn text_section(which: String, kind: Kind, said: Vec<Value>, limits: &Limits) ->
         left_out,
         comment_limit: limits.shown_counts(&[&COMMENT_BYTES]),
         prompt_limit: None,
-        compact: false,
+        notice: OmissionNotice::Full,
     }
 }
 
