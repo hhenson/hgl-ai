@@ -1,0 +1,25 @@
+{
+  "repo": "demo",
+  "pr": 40,
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "serial": 10,
+  "judged": {
+    "through": 104,
+    "rules": null,
+    "settings": "[github.gate.demo]\nowner_bar = false\n",
+    "main": null
+  },
+  "answer": "waits",
+  "ask": null,
+  "wrote": null,
+  "lines": [
+    {"name": "pull request", "status": "holds", "needed": {"join": true, "land": true}, "record": "ok", "needs": []},
+    {"name": "receipt", "status": "missing", "needed": {"join": true, "land": true}, "record": "the rules could not be read", "needs": []},
+    {"name": "sign-off", "status": "unjudged", "needed": {"join": true, "land": true}, "record": "not judged: an earlier prerequisite is unmet", "needs": []},
+    {"name": "findings", "status": "unjudged", "needed": {"join": true, "land": true}, "record": "not judged: an earlier prerequisite is unmet", "needs": []},
+    {"name": "gate", "status": "unjudged", "needed": {"join": false, "land": true}, "record": "not judged: an earlier prerequisite is unmet", "needs": []},
+    {"name": "merges", "status": "unjudged", "needed": {"join": true, "land": true}, "record": "not judged: an earlier prerequisite is unmet", "needs": []},
+    {"name": "holds", "status": "unjudged", "needed": {"join": true, "land": true}, "record": "not judged: an earlier prerequisite is unmet", "needs": []},
+    {"name": "batch", "status": "unjudged", "needed": {"join": true, "land": false}, "record": "not judged: an earlier prerequisite is unmet", "needs": []}
+  ]
+}

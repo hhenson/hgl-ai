@@ -52,6 +52,7 @@ pub mod sys;
 pub mod testing;
 pub mod tiers;
 pub mod tuning;
+pub mod wait;
 pub mod way;
 #[cfg(windows)]
 pub mod windows;

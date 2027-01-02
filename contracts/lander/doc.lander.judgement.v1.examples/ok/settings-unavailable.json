@@ -1,0 +1,25 @@
+{
+  "repo": "demo",
+  "pr": 40,
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "serial": 11,
+  "judged": {
+    "through": 105,
+    "rules": 17,
+    "settings": null,
+    "main": null
+  },
+  "answer": "waits",
+  "ask": null,
+  "wrote": null,
+  "lines": [
+    {"name": "pull request", "status": "missing", "needed": {"join": true, "land": true}, "record": "not judged without the settings", "needs": []},
+    {"name": "receipt", "status": "unjudged", "needed": {"join": true, "land": true}, "record": "not judged: an earlier prerequisite is unmet", "needs": []},
+    {"name": "sign-off", "status": "unjudged", "needed": {"join": true, "land": true}, "record": "not judged: an earlier prerequisite is unmet", "needs": []},
+    {"name": "findings", "status": "unjudged", "needed": {"join": true, "land": true}, "record": "not judged: an earlier prerequisite is unmet", "needs": []},
+    {"name": "gate", "status": "missing", "needed": {"join": false, "land": true}, "record": "the settings could not be read", "needs": []},
+    {"name": "merges", "status": "unjudged", "needed": {"join": true, "land": true}, "record": "not judged: an earlier prerequisite is unmet", "needs": []},
+    {"name": "holds", "status": "unjudged", "needed": {"join": true, "land": true}, "record": "not judged: an earlier prerequisite is unmet", "needs": []},
+    {"name": "batch", "status": "unjudged", "needed": {"join": true, "land": false}, "record": "not judged: an earlier prerequisite is unmet", "needs": []}
+  ]
+}

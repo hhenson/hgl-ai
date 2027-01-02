@@ -360,8 +360,9 @@ async fn a_migration_cut_off_at_any_write_ends_or_is_taken_back() -> Result<()> 
         assert_eq!(pair.files()?, single);
         cuts += 1;
     }
-    // The record of what comes, both files, the record of what came.
-    assert_eq!(cuts, 8);
+    // The record of what comes and its saved copy, both files, then the record of what came
+    // and its saved copy.
+    assert_eq!(cuts, 10);
     Ok(())
 }
 

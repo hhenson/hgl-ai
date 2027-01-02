@@ -6,69 +6,36 @@ use std::io::{Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-pub struct FileLock {
-    file: File,
-}
-impl Drop for FileLock {
+
+pub use hgl_ai_kit::standby::lock::Lock as FileLock;
+
+/// A shared seat or tree lock. Exclusive locks are the kit's.
+struct SharedLock(File);
+
+impl Drop for SharedLock {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;
         // SAFETY: explicitly unlock our description even if a fork still holds it.
-        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
 }
-impl FileLock {
-    /// Take the lock without waiting; `Ok(None)` when another holder has it. The holder's
-    /// pid is written into the file for diagnostics.
-    pub fn try_exclusive(path: &Path) -> std::io::Result<Option<FileLock>> {
-        let file = open(path)?;
-        if !flock(&file, libc::LOCK_EX | libc::LOCK_NB)? {
-            return Ok(None);
-        }
-        Self::taken(file).map(Some)
-    }
 
-    /// Share the lock without waiting; `Ok(None)` when somebody has it alone. Whoever takes
-    /// it alone finds it taken until the last that shares it is gone, in any process.
-    pub fn try_shared(path: &Path) -> std::io::Result<Option<FileLock>> {
-        let file = open(path)?;
-        Ok(flock(&file, libc::LOCK_SH | libc::LOCK_NB)?.then(|| FileLock { file }))
-    }
+/// Take the kit's lock on a file that the bridge opened, so it can also write turn IDs.
+pub(super) fn try_exclusive(path: &Path) -> std::io::Result<Option<FileLock>> {
+    FileLock::acquire(open(path)?, false)
+}
 
-    /// Wait for the lock. The wait has a thread of its own, which does not hold up the
-    /// end of the program, as a blocking task of the runtime would. If nobody waits any
-    /// longer, the thread lets the lock go.
-    pub async fn wait(path: PathBuf) -> std::io::Result<FileLock> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let take = move || {
-            let file = open(&path)?;
-            while !flock(&file, libc::LOCK_EX)? {}
-            Self::taken(file)
-        };
-        std::thread::Builder::new()
-            .name("lock".into())
-            .spawn(move || drop(tx.send(take())))?;
-        rx.await.map_err(std::io::Error::other)?
-    }
+/// Share the lock without waiting; `Ok(None)` when somebody has it alone. Whoever takes
+/// it alone finds it taken until the last that shares it is gone, in any process.
+fn try_shared(path: &Path) -> std::io::Result<Option<SharedLock>> {
+    let file = open(path)?;
+    Ok(flock(&file, libc::LOCK_SH | libc::LOCK_NB)?.then(|| SharedLock(file)))
+}
 
-    fn taken(file: File) -> std::io::Result<FileLock> {
-        let mut lock = FileLock { file };
-        lock.file.set_len(0)?;
-        lock.file.rewind()?;
-        let _ = writeln!(lock.file, "{}", std::process::id());
-        Ok(lock)
-    }
-
-    /// Whether nobody holds the lock at `path`. It makes no file, and leaves the one
-    /// that is there as it is.
-    pub fn is_free(path: &Path) -> std::io::Result<bool> {
-        let file = match OpenOptions::new().read(true).write(true).open(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-            file => file?,
-        };
-        // The probe's own lock goes as `held` does.
-        let held = flock(&file, libc::LOCK_EX | libc::LOCK_NB)?.then(|| FileLock { file });
-        Ok(held.is_some())
-    }
+/// Whether nobody holds the lock at `path`. It makes no file, and leaves the one
+/// that is there as it is.
+pub(super) fn is_free(path: &Path) -> std::io::Result<bool> {
+    hgl_ai_kit::standby::FileLock::is_free(path)
 }
 
 /// The locks of a bridge's process in its data directory. They go after its runtime,
@@ -76,9 +43,26 @@ impl FileLock {
 #[derive(Default)]
 pub struct Locks {
     /// `bridge.lock`, of the bridge that serves.
-    pub serving: Option<FileLock>,
+    pub serving: Option<hgl_ai_kit::standby::FileLock>,
     /// `bridge.finishing`, of the one that ends its last turns beside it.
     pub finishing: Option<FileLock>,
+}
+
+enum OwnLock {
+    Exclusive(FileLock),
+    Shared { _held: SharedLock },
+}
+
+impl From<FileLock> for OwnLock {
+    fn from(lock: FileLock) -> Self {
+        Self::Exclusive(lock)
+    }
+}
+
+impl From<SharedLock> for OwnLock {
+    fn from(lock: SharedLock) -> Self {
+        Self::Shared { _held: lock }
+    }
 }
 
 /// A seat, or the tree of a task, as this process has it, for all that act for it here.
@@ -89,7 +73,7 @@ pub struct SeatLock {
     /// The byte that it took of the seats' file. A tree has none.
     byte: Option<libc::off_t>,
     /// Its own lock file: of a tree always, of a seat only once the bridge leaves.
-    file: Mutex<Option<FileLock>>,
+    file: Mutex<Option<OwnLock>>,
     served: AtomicBool,
     /// Of the lock of a tree's user: its turns here, each with the ID that roles gets once
     /// the command is about to start. The file has the IDs for the other bridge.
@@ -106,8 +90,11 @@ impl SeatLock {
         let text = serde_json::to_vec(&turns.values().collect::<Vec<_>>())?;
         let own = self.file.lock().unwrap();
         let own = own.as_ref().ok_or(std::io::ErrorKind::NotFound)?;
+        let OwnLock::Exclusive(own) = own else {
+            return Err(std::io::Error::other("a shared lock has no turn list"));
+        };
         // Cut short, it is no list, and no turn is known by it.
-        let mut file = &own.file;
+        let mut file = own.file();
         file.set_len(0)?;
         file.rewind()?;
         file.write_all(&text)
@@ -175,7 +162,7 @@ pub struct FreeLock {
     user: String,
     task: Option<FileLock>,
     _user: FileLock,
-    _tree: FileLock,
+    _tree: SharedLock,
 }
 
 impl FreeLock {
@@ -196,7 +183,7 @@ impl FreeLock {
             }) else {
                 continue;
             };
-            if FileLock::is_free(&entry.path())? {
+            if is_free(&entry.path())? {
                 continue;
             }
             let text = std::fs::read(entry.path())?;
@@ -363,9 +350,9 @@ impl SeatLocks {
             return Ok(None);
         }
         let own = if leaving {
-            alone(data, name).map(|own| own.map(Some))
+            alone(data, name).map(|own| own.map(|own| Some(OwnLock::from(own))))
         } else {
-            FileLock::is_free(&file(data, name)).map(|free| free.then_some(None))
+            is_free(&file(data, name)).map(|free| free.then_some(None))
         };
         match own {
             Ok(Some(own)) => Ok(Some(self.keep(held, name, Some(byte), own, sole))),
@@ -378,17 +365,17 @@ impl SeatLocks {
 
     /// The lock `name` by a file of its own, as a tree has, shared with the turns there in this
     /// process. `take` takes the file where nobody here has it. None: it is not to be had.
-    fn own(
+    fn own<L: Into<OwnLock>>(
         &self,
         data: &Path,
         name: &str,
-        take: impl FnOnce(&Path) -> std::io::Result<Option<FileLock>>,
+        take: impl FnOnce(&Path) -> std::io::Result<Option<L>>,
     ) -> std::io::Result<Option<Arc<SeatLock>>> {
         let mut held = self.0.lock().unwrap();
         if let Some(had) = held.locks.get(name) {
             return Ok(had.lock.upgrade());
         }
-        let own = take(&file(data, name))?;
+        let own = take(&file(data, name))?.map(Into::into);
         Ok(own.map(|own| self.keep(&mut held, name, None, Some(own), false)))
     }
 
@@ -397,7 +384,7 @@ impl SeatLocks {
         held: &mut Held,
         name: &str,
         byte: Option<libc::off_t>,
-        own: Option<FileLock>,
+        own: Option<OwnLock>,
         sole: bool,
     ) -> Arc<SeatLock> {
         let lock = Arc::new(SeatLock {
@@ -436,7 +423,7 @@ impl SeatLocks {
                 let taken = taken.ok_or_else(|| {
                     std::io::Error::other(format!("another has the file of {}", lock.name))
                 })?;
-                *own = Some(taken);
+                *own = Some(OwnLock::from(taken));
             }
         }
         Ok(())
@@ -445,18 +432,17 @@ impl SeatLocks {
     /// The hold of a turn of `user` in the tree `tree`. None: another bridge has a turn there,
     /// somebody has the tree alone, or a claim is being freed that the turn could meet.
     pub fn turn(&self, data: &Path, tree: &str, user: &str) -> std::io::Result<Option<TurnLock>> {
-        let Some(_tree) = self.own(data, tree, FileLock::try_shared)? else {
+        let Some(_tree) = self.own(data, tree, try_shared)? else {
             return Ok(None);
         };
         // Until the turn is in its user's file.
-        let Some(_admits) = FileLock::try_shared(&file(data, &admits(tree)))? else {
+        let Some(_admits) = try_shared(&file(data, &admits(tree)))? else {
             return Ok(None);
         };
-        let Some(_turns) = self.own(data, &format!("{tree}.turns"), FileLock::try_exclusive)?
-        else {
+        let Some(_turns) = self.own(data, &format!("{tree}.turns"), try_exclusive)? else {
             return Ok(None);
         };
-        let Some(user) = self.own(data, &format!("{user}.user"), FileLock::try_exclusive)? else {
+        let Some(user) = self.own(data, &format!("{user}.user"), try_exclusive)? else {
             return Ok(None);
         };
         let mut at = 0;
@@ -487,22 +473,19 @@ impl SeatLocks {
         if let Some(had) = held.locks.get(name) {
             return Ok(had.sole);
         }
-        Ok(
-            !held.seats(data)?.is_free(Seats::byte(name))?
-                || !FileLock::is_free(&file(data, name))?,
-        )
+        Ok(!held.seats(data)?.is_free(Seats::byte(name))? || !is_free(&file(data, name))?)
     }
 }
 
 /// The lock of the tree `key` for this one holder. None: another has it, here or not.
 pub fn alone(data: &Path, key: &str) -> std::io::Result<Option<FileLock>> {
-    FileLock::try_exclusive(&file(data, key))
+    try_exclusive(&file(data, key))
 }
 
 /// The hold of what frees an ended claim of `user` on the tree `tree`. None: somebody has the
 /// tree alone, a turn of the user is there, or a claim of the user is being freed.
 pub fn free(data: &Path, tree: &str, user: &str) -> std::io::Result<Option<FreeLock>> {
-    let Some(_tree) = FileLock::try_shared(&file(data, tree))? else {
+    let Some(_tree) = try_shared(&file(data, tree))? else {
         return Ok(None);
     };
     let _user = alone(data, &format!("{user}.user"))?;
@@ -554,53 +537,29 @@ fn flock(f: &File, how: libc::c_int) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read as _;
-    /// The pid last written into a lock file, if any.
-    pub fn holder(path: &Path) -> Option<u32> {
-        let mut s = String::new();
-        File::open(path).ok()?.read_to_string(&mut s).ok()?;
-        s.trim().parse().ok()
-    }
-    #[tokio::test(start_paused = true)]
-    async fn exclusive_until_dropped() {
+    #[test]
+    fn exclusive_until_dropped() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("x/seat.lock");
-        let a = FileLock::try_exclusive(&p).unwrap().expect("free");
+        let a = try_exclusive(&p).unwrap().expect("free");
         assert!(
-            FileLock::try_exclusive(&p).unwrap().is_none(),
+            try_exclusive(&p).unwrap().is_none(),
             "a second open file description conflicts"
         );
-        assert_eq!(holder(&p), Some(std::process::id()));
         drop(a);
-        assert!(FileLock::try_exclusive(&p).unwrap().is_some());
-    }
-    /// A wait that is given up does not keep the lock that it then gets.
-    #[tokio::test]
-    async fn waited_for_until_the_holder_lets_go() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("bridge.lock");
-        let a = FileLock::try_exclusive(&p).unwrap().expect("free");
-        let mut given_up = Box::pin(FileLock::wait(p.clone()));
-        assert!(futures::poll!(&mut given_up).is_pending());
-        drop(given_up);
-        let mut b = Box::pin(FileLock::wait(p.clone()));
-        assert!(futures::poll!(&mut b).is_pending());
-        drop(a);
-        let _b = b.await.unwrap();
-        assert!(FileLock::try_exclusive(&p).unwrap().is_none());
+        assert!(try_exclusive(&p).unwrap().is_some());
     }
     #[test]
     fn a_probe_makes_no_file_and_takes_no_lock() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("bridge.finishing");
-        assert!(FileLock::is_free(&p).unwrap());
+        assert!(is_free(&p).unwrap());
         assert!(!p.exists());
-        let held = FileLock::try_exclusive(&p).unwrap().expect("free");
-        assert!(!FileLock::is_free(&p).unwrap());
-        assert_eq!(holder(&p), Some(std::process::id()));
+        let held = try_exclusive(&p).unwrap().expect("free");
+        assert!(!is_free(&p).unwrap());
         drop(held);
-        assert!(FileLock::is_free(&p).unwrap());
-        assert!(FileLock::try_exclusive(&p).unwrap().is_some());
+        assert!(is_free(&p).unwrap());
+        assert!(try_exclusive(&p).unwrap().is_some());
     }
     #[test]
     fn a_process_shares_a_seats_lock_and_has_one_that_serves() {
@@ -751,7 +710,7 @@ mod tests {
         assert!(other(&two).unwrap().is_none());
         assert!(two.elsewhere(d.path(), "desk").unwrap());
         // A tree takes no byte, so it lets none go.
-        let tree = one.own(d.path(), "host=demo=1", FileLock::try_shared);
+        let tree = one.own(d.path(), "host=demo=1", try_shared);
         let tree = tree.unwrap().expect("free");
         assert!(tree.byte.is_none());
         drop(tree);
@@ -772,10 +731,10 @@ mod tests {
     fn seat_lock_released_despite_a_forked_copy() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("seat.lock");
-        let a = FileLock::try_exclusive(&p).unwrap().expect("free");
+        let a = try_exclusive(&p).unwrap().expect("free");
         // A fork shares this same open file description.
-        let _copy = a.file.try_clone().unwrap();
+        let _copy = a.file().try_clone().unwrap();
         drop(a);
-        assert!(FileLock::try_exclusive(&p).unwrap().is_some());
+        assert!(try_exclusive(&p).unwrap().is_some());
     }
 }

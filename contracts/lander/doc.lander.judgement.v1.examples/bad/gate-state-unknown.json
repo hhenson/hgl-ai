@@ -1,0 +1,13 @@
+{
+  "repo": "demo",
+  "pr": 40,
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "serial": 1,
+  "judged": {"through": 0, "rules": 1, "settings": "[github.gate.demo]\n", "main": null},
+  "answer": "waits",
+  "ask": null,
+  "wrote": null,
+  "lines": [
+    {"name": "gate", "status": "missing", "needed": {"join": false, "land": true}, "record": "not run", "needs": [{"gate": {"unit": "contracts", "platform": "linux-x86_64", "state": "failed"}}]}
+  ]
+}
