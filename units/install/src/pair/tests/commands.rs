@@ -163,7 +163,7 @@ impl Played {
         let files = self.files().into_iter();
         files
             .filter(|(p, t)| {
-                p.file_name().and_then(|name| name.to_str()) != Some(".host-previous")
+                p.file_name().and_then(|name| name.to_str()) != Some(".host-recorded")
                     && t.contains("unit_places")
             })
             .map(|(p, _)| p)
