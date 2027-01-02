@@ -360,8 +360,9 @@ pub(super) enum ArchiveCleanup {
     Changed,
 }
 
-/// Unlink an archived regular file `name` in `dir_fd` only if it still matches `expected_print`, has
-/// no open writer on Linux, and still refers to the verified inode at unlink time.
+/// Check an archived regular file `name` in `dir_fd` against `expected_print`. With writer
+/// exclusion on Linux, unlink the verified inode; without it, return `Retained` so the caller
+/// can forget the journal entry while leaving late writers their scratch file.
 pub(super) fn cleanup_archive(
     dir_fd: &OwnedFd,
     name: &str,

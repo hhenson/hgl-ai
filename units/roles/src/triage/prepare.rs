@@ -90,6 +90,8 @@ pub struct Prepared {
     pub bundle_of: BTreeMap<u64, u64>,
     /// Bundles closed since the last pass (one line each so the model checks their members).
     pub closed_bundles: Vec<IssueSummary>,
+    /// Candidate closed bundle numbers whose `fetch_issue` failed transiently, kept pending.
+    pub unfetched_closed_bundles: BTreeSet<u64>,
     /// New or changed open issues with full text ready-made.
     pub to_review: Vec<FullIssue>,
     /// Unchanged open issues that are not `left_alone`, shown as one line each.
@@ -119,13 +121,26 @@ impl Prepared {
     pub fn bundle_members_set(&self) -> BTreeSet<u64> {
         self.bundle_of.keys().copied().collect()
     }
+
+    /// Closed bundles discovered in this pass (or transiently unfetched) that were not shown
+    /// to the model and must stay pending for the next pass.
+    pub fn pending_closed(&self, shown: &BTreeSet<u64>) -> BTreeSet<u64> {
+        let mut pending = self.unfetched_closed_bundles.clone();
+        for b in &self.closed_bundles {
+            if !shown.contains(&b.issue) {
+                pending.insert(b.issue);
+            }
+        }
+        pending
+    }
 }
 
-/// Rendered prompt section plus the exact set of issues whose full text fitted.
+/// Rendered prompt section plus the exact sets of issues and closed bundles that fitted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenderedMaterial {
     pub text: String,
     pub shown_in_full: BTreeSet<u64>,
+    pub shown_closed_bundles: BTreeSet<u64>,
 }
 
 /// Read-only backend abstraction for `req.forge.find` v2 queries so unit tests run in memory
@@ -483,6 +498,7 @@ async fn resolve_open_bundles(
         }
         let updated_at = &open[&b].updated_at;
         let members = if let Some(cached) = memory.bundles.get(&b)
+            && !cached.updated_at.is_empty()
             && &cached.updated_at == updated_at
         {
             cached.members.clone()
@@ -501,6 +517,12 @@ async fn resolve_open_bundles(
                     members
                 }
                 Err(why) => {
+                    // Record a placeholder so an open-to-closed transition is still detected
+                    // on the next pass even if this fetch failed.
+                    memory.bundles.entry(b).or_insert_with(|| CachedBundle {
+                        updated_at: String::new(),
+                        members: BTreeSet::new(),
+                    });
                     notes.push(format!("could not read open bundle #{b}: {why}"));
                     continue;
                 }
@@ -515,33 +537,67 @@ async fn resolve_open_bundles(
     (open_bundles, bundle_of)
 }
 
-/// Step 2: list bundles closed since the last pass so the model can check their open members.
+/// Step 2: collect closed bundles not yet shown to the model — from `list_all` since the
+/// last pass (inclusive), from previously open bundles in `memory.bundles` that vanished from
+/// `open` (catching same-second or webhook-lagged closes at `<= last_pass_at`), and from
+/// `memory.pending_closed_bundles` deferred by `PromptLimit` or transient errors.
 async fn load_closed_bundles(
     backend: &mut impl Backend,
     repo: &str,
-    last_pass_at: Option<&str>,
+    open: &BTreeMap<u64, IssueSummary>,
+    memory: &Memory,
     since: Option<&str>,
     has_open_bundled: bool,
     notes: &mut Vec<String>,
-) -> Vec<IssueSummary> {
-    let from = last_pass_at.or(since);
-    if backend.ended() || (from.is_none() && !has_open_bundled) {
-        return Vec::new();
-    }
-    match list_all(backend, repo, "closed", &["bundle"], from).await {
-        Ok((listed, _, _)) => listed
-            .into_iter()
-            .filter(|item| match last_pass_at {
-                // `from` is inclusive; skip bundles already at or before the previous pass.
-                Some(last) => item.updated_at.as_str() > last,
-                None => true,
-            })
-            .collect(),
-        Err(why) => {
-            notes.push(format!("could not list closed bundles: {why}"));
-            Vec::new()
+) -> (Vec<IssueSummary>, BTreeSet<u64>) {
+    let mut by_id = BTreeMap::new();
+    let mut unfetched = BTreeSet::new();
+    let from = memory.last_pass_at.as_deref().or(since);
+
+    if !backend.ended() && (from.is_some() || has_open_bundled) {
+        match list_all(backend, repo, "closed", &["bundle"], from).await {
+            Ok((listed, _, _)) => {
+                for item in listed {
+                    if !memory.processed_bundles.contains(&item.issue) {
+                        by_id.insert(item.issue, item);
+                    }
+                }
+            }
+            Err(why) => {
+                notes.push(format!("could not list closed bundles: {why}"));
+            }
         }
     }
+
+    let candidates: BTreeSet<u64> = memory
+        .bundles
+        .keys()
+        .chain(memory.pending_closed_bundles.iter())
+        .copied()
+        .filter(|b| {
+            !open.contains_key(b) && !by_id.contains_key(b) && !memory.processed_bundles.contains(b)
+        })
+        .collect();
+
+    for b in candidates {
+        if backend.ended() {
+            unfetched.insert(b);
+            continue;
+        }
+        match backend.fetch_issue(repo, b).await {
+            Ok(full) => {
+                if full.summary.state == "closed" && full.summary.has_label("bundle") {
+                    by_id.insert(b, full.summary);
+                }
+            }
+            Err(why) => {
+                notes.push(format!("could not read closed bundle #{b}: {why}"));
+                unfetched.insert(b);
+            }
+        }
+    }
+
+    (by_id.into_values().collect(), unfetched)
 }
 
 struct Partition {
@@ -648,15 +704,18 @@ pub async fn prepare(
     let (open_bundles, bundle_of) =
         resolve_open_bundles(backend, repo, &open, memory, &mut fetched, &mut prep.notes).await;
     let has_open_bundled = open.values().any(|s| s.has_label("bundled"));
-    prep.closed_bundles = load_closed_bundles(
+    let (closed_bundles, unfetched_closed_bundles) = load_closed_bundles(
         backend,
         repo,
-        memory.last_pass_at.as_deref(),
+        &open,
+        memory,
         since,
         has_open_bundled,
         &mut prep.notes,
     )
     .await;
+    prep.closed_bundles = closed_bundles;
+    prep.unfetched_closed_bundles = unfetched_closed_bundles;
 
     let mut part = partition_open_issues(&open, &open_bundles, memory, since);
     prep.to_review = fetch_review_issues(
@@ -827,6 +886,7 @@ fn try_push(
 /// used by the base layers and prompt header.
 pub fn render_material(prep: &Prepared, limit: PromptLimit, fixed: PromptSize) -> RenderedMaterial {
     let mut shown_in_full = BTreeSet::new();
+    let mut shown_closed_bundles = BTreeSet::new();
 
     if let Some(why) = &prep.unavailable {
         let msg = format!(
@@ -841,6 +901,7 @@ pub fn render_material(prep: &Prepared, limit: PromptLimit, fixed: PromptSize) -
         return RenderedMaterial {
             text,
             shown_in_full,
+            shown_closed_bundles,
         };
     }
 
@@ -883,14 +944,26 @@ pub fn render_material(prep: &Prepared, limit: PromptLimit, fixed: PromptSize) -
     }
 
     if !prep.closed_bundles.is_empty() {
-        let hdr =
-            "\nBundles closed since the last pass (check their still-open members against main):\n";
-        if try_push(&mut out, &mut current, hdr, footer_size, limit) {
+        let hdr = "\nBundles closed since the last pass (use `hgl-ai issues show` to inspect members and check still-open ones against main):\n";
+        let notice_reserve = footer_size.add(PromptSize {
+            bytes: 120,
+            chars: 120,
+        });
+        if try_push(&mut out, &mut current, hdr, notice_reserve, limit) {
+            let mut omitted_closed = 0usize;
             for bundle in &prep.closed_bundles {
                 let line = format!("{}\n", summary_line(bundle, None));
-                if !try_push(&mut out, &mut current, &line, footer_size, limit) {
-                    break;
+                if try_push(&mut out, &mut current, &line, notice_reserve, limit) {
+                    shown_closed_bundles.insert(bundle.issue);
+                } else {
+                    omitted_closed += 1;
                 }
+            }
+            if omitted_closed > 0 {
+                let msg = format!(
+                    "({omitted_closed} more closed bundles did not fit in the prompt limit and will be shown in the next pass.)\n"
+                );
+                let _ = try_push(&mut out, &mut current, &msg, footer_size, limit);
             }
         }
     }
@@ -1025,6 +1098,7 @@ pub fn render_material(prep: &Prepared, limit: PromptLimit, fixed: PromptSize) -
     RenderedMaterial {
         text: out,
         shown_in_full,
+        shown_closed_bundles,
     }
 }
 
@@ -1174,16 +1248,116 @@ mod tests {
     }
 
     fn record_clean(memory: &mut Memory, prep: &Prepared, rendered: &RenderedMaterial) {
+        let pending = prep.pending_closed(&rendered.shown_closed_bundles);
         memory.record_clean_pass(
             &prep.open_updated_map(),
             &prep.cold_rest,
             &prep.bundle_members_set(),
             &prep.open_bundles,
             &rendered.shown_in_full,
+            &rendered.shown_closed_bundles,
+            &pending,
             &TurnWrites::default(),
             &BTreeMap::new(),
             prep.as_of.as_deref(),
         );
+    }
+
+    #[tokio::test]
+    async fn closed_bundles_at_or_before_as_of_and_prompt_truncated_ones_are_not_lost() {
+        let mut backend = FakeBackend::new();
+        // Pass 1 sees open bundle #10 (closed later at < as_of due to webhook lag) and #11
+        // (closed later at == as_of).
+        for b in [10u64, 11] {
+            backend.add_issue(
+                "demo",
+                b,
+                &format!("Bundle {b}"),
+                "open",
+                &["bundle"],
+                "20270101T000000Z",
+                "20270101T000000Z",
+                &format!("- #{} — member\n", b + 100),
+            );
+        }
+        let mut memory = Memory::default();
+        let prep1 = prepare(&mut backend, "demo", None, &mut memory).await;
+        let rendered1 = render_material(
+            &prep1,
+            PromptLimit::default_for("agy"),
+            PromptSize::default(),
+        );
+        record_clean(&mut memory, &prep1, &rendered1);
+        assert_eq!(memory.last_pass_at.as_deref(), Some("20270102T090000Z"));
+
+        // Both bundles close with updated_at <= last_pass_at (webhook lag + same-second).
+        backend.add_issue(
+            "demo",
+            10,
+            "Bundle 10",
+            "closed",
+            &["bundle"],
+            "20270101T000000Z",
+            "20270102T085958Z",
+            "- #110 — member\n",
+        );
+        backend.add_issue(
+            "demo",
+            11,
+            "Bundle 11",
+            "closed",
+            &["bundle"],
+            "20270101T000000Z",
+            "20270102T090000Z",
+            "- #111 — member\n",
+        );
+
+        let prep2 = prepare(&mut backend, "demo", None, &mut memory).await;
+        assert!(!prep2.nothing_for_model());
+        let closed_ids: BTreeSet<u64> = prep2.closed_bundles.iter().map(|b| b.issue).collect();
+        assert_eq!(closed_ids, BTreeSet::from([10, 11]));
+
+        // Tight limit fits only #10 and defers #11 with an omission notice.
+        let tight = PromptLimit {
+            bytes: 500,
+            chars: None,
+        };
+        let rendered2 = render_material(&prep2, tight, PromptSize::default());
+        assert!(tight.accepts(PromptSize::of(&rendered2.text)));
+        assert_eq!(rendered2.shown_closed_bundles, BTreeSet::from([10]));
+        assert!(rendered2.text.contains("1 more closed bundles did not fit"));
+
+        record_clean(&mut memory, &prep2, &rendered2);
+        assert!(memory.processed_bundles.contains(&10));
+        assert!(memory.pending_closed_bundles.contains(&11));
+
+        // Even if #10 gets a new comment while closed, #10 is not re-shown; #11 IS shown.
+        backend.add_issue(
+            "demo",
+            10,
+            "Bundle 10",
+            "closed",
+            &["bundle"],
+            "20270101T000000Z",
+            "20270102T091000Z",
+            "- #110 — member\n",
+        );
+        let prep3 = prepare(&mut backend, "demo", None, &mut memory).await;
+        let closed_ids3: BTreeSet<u64> = prep3.closed_bundles.iter().map(|b| b.issue).collect();
+        assert_eq!(closed_ids3, BTreeSet::from([11]));
+
+        let rendered3 = render_material(
+            &prep3,
+            PromptLimit::default_for("agy"),
+            PromptSize::default(),
+        );
+        assert_eq!(rendered3.shown_closed_bundles, BTreeSet::from([11]));
+        record_clean(&mut memory, &prep3, &rendered3);
+        assert!(memory.pending_closed_bundles.is_empty());
+
+        // Pass 4 short-circuits cleanly.
+        let prep4 = prepare(&mut backend, "demo", None, &mut memory).await;
+        assert!(prep4.nothing_for_model());
     }
 
     #[tokio::test]

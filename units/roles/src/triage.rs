@@ -254,12 +254,16 @@ pub async fn turn(
     // If preparation succeeded and nothing changed since the last pass, finish cleanly
     // without launching a model.
     if prepared.nothing_for_model() {
+        let empty = BTreeSet::new();
+        let pending_closed = prepared.pending_closed(&empty);
         memory.record_clean_pass(
             &prepared.open_updated_map(),
             &prepared.cold_rest,
             &prepared.bundle_members_set(),
             &prepared.open_bundles,
-            &BTreeSet::new(),
+            &empty,
+            &empty,
+            &pending_closed,
             &TurnWrites::default(),
             &BTreeMap::new(),
             prepared.as_of.as_deref(),
@@ -321,12 +325,15 @@ pub async fn turn(
                 } else {
                     BTreeMap::new()
                 };
+                let pending_closed = prepared.pending_closed(&rendered.shown_closed_bundles);
                 memory.record_clean_pass(
                     &prepared.open_updated_map(),
                     &prepared.cold_rest,
                     &prepared.bundle_members_set(),
                     &prepared.open_bundles,
                     &rendered.shown_in_full,
+                    &rendered.shown_closed_bundles,
+                    &pending_closed,
                     &writes,
                     &refreshed,
                     prepared.as_of.as_deref(),

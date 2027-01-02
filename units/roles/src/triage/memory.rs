@@ -50,6 +50,12 @@ pub struct Memory {
     /// Parsed members of open bundles, keyed by bundle issue number.
     #[serde(default)]
     pub bundles: BTreeMap<u64, CachedBundle>,
+    /// Closed bundle numbers already shown to the model (removed if reopened).
+    #[serde(default)]
+    pub processed_bundles: BTreeSet<u64>,
+    /// Closed bundle numbers discovered or deferred by `PromptLimit` that still need to be shown.
+    #[serde(default)]
+    pub pending_closed_bundles: BTreeSet<u64>,
 }
 
 impl Default for Memory {
@@ -59,6 +65,8 @@ impl Default for Memory {
             last_pass_at: None,
             seen: BTreeMap::new(),
             bundles: BTreeMap::new(),
+            processed_bundles: BTreeSet::new(),
+            pending_closed_bundles: BTreeSet::new(),
         }
     }
 }
@@ -168,13 +176,18 @@ impl Memory {
     pub fn prune(&mut self, open_numbers: &BTreeSet<u64>) {
         self.seen.retain(|n, _| open_numbers.contains(n));
         self.bundles.retain(|n, _| open_numbers.contains(n));
+        self.processed_bundles.retain(|n| !open_numbers.contains(n));
+        self.pending_closed_bundles
+            .retain(|n| !open_numbers.contains(n));
     }
 
-    /// Update `seen` and `last_pass_at` after a clean pass finishes.
+    /// Update `seen`, closed-bundle tracking, and `last_pass_at` after a clean pass finishes.
     ///
     /// Only issues in `shown_in_full`, `writes.touched`, or `cold_rest` (pre-`since`
     /// cold-start summaries) are recorded as `seen`; issues demoted by `PromptLimit` or
-    /// transiently unfetched stay unseen so the next pass fetches them in full.
+    /// transiently unfetched stay unseen so the next pass fetches them in full. Only closed
+    /// bundles actually rendered (`shown_closed_bundles`) are marked processed; any remaining
+    /// closed bundles stay in `pending_closed_bundles` for the next pass.
     #[allow(clippy::too_many_arguments)]
     pub fn record_clean_pass(
         &mut self,
@@ -183,6 +196,8 @@ impl Memory {
         bundle_members: &BTreeSet<u64>,
         open_bundles: &BTreeSet<u64>,
         shown_in_full: &BTreeSet<u64>,
+        shown_closed_bundles: &BTreeSet<u64>,
+        pending_closed_bundles: &BTreeSet<u64>,
         writes: &TurnWrites,
         refreshed: &BTreeMap<u64, String>,
         as_of: Option<&str>,
@@ -260,6 +275,16 @@ impl Memory {
             }
         }
 
+        for &b in shown_closed_bundles {
+            self.processed_bundles.insert(b);
+            self.pending_closed_bundles.remove(&b);
+        }
+        self.pending_closed_bundles = pending_closed_bundles
+            .iter()
+            .copied()
+            .filter(|b| !self.processed_bundles.contains(b))
+            .collect();
+
         self.prune(&live);
     }
 }
@@ -296,6 +321,8 @@ mod tests {
                 members: BTreeSet::from([11, 12]),
             },
         );
+        mem.processed_bundles.insert(8);
+        mem.pending_closed_bundles.insert(9);
 
         mem.save(&env, "demo").unwrap();
         assert_eq!(Memory::load(&env, "demo"), mem);
@@ -327,12 +354,15 @@ mod tests {
             (5, "20270102T050600Z".into()),
         ]);
 
+        mem.processed_bundles.insert(4);
         mem.record_clean_pass(
             &open,
             &cold_rest,
             &BTreeSet::new(),
             &BTreeSet::new(),
             &shown,
+            &BTreeSet::from([20]),
+            &BTreeSet::from([21]),
             &writes,
             &refreshed,
             Some("20270102T050000Z"),
@@ -353,5 +383,9 @@ mod tests {
         assert!(!mem.is_left_alone(4, "20270101T000000Z"));
         assert!(mem.is_unchanged(5, "20270102T050600Z"));
         assert!(!mem.seen.contains_key(&6));
+        // Reopened bundle #4 is pruned from processed_bundles; #20 recorded, #21 pending.
+        assert!(!mem.processed_bundles.contains(&4));
+        assert!(mem.processed_bundles.contains(&20));
+        assert!(mem.pending_closed_bundles.contains(&21));
     }
 }
