@@ -5,12 +5,15 @@
 //! [`Preparer`]'s, the sync is [`Syncer`]'s and what comes in from GitHub is [`Intake`]'s, and all
 //! go on beside the messages.
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use anyhow::Result;
 use async_trait::async_trait;
 use hgl_ai_kit::{
-    Ctx, Handled, Hub, HubError, Message, Reply, Running, Service, Time, Unit,
+    Ctx, Handled, Hub, HubError, Message, Reply, Running, Service, Unit,
     clock::parse_stamp,
     hub::{self, Revision},
     way::{Changed, Check, Override, WayOutcome},
@@ -35,17 +38,58 @@ const TICK: &str = "release-prepare";
 /// The tick that syncs GitHub with the forge, and takes in what the public opened there.
 const SYNC_TICK: &str = "github-sync";
 
+struct PendingPrepare {
+    id: String,
+    wants_reply: bool,
+    handle: tokio::task::JoinHandle<()>,
+    done: Arc<Mutex<Option<Reply>>>,
+}
+
+type BaseDone = Result<Result<(), String>, String>;
+
+struct PendingBase {
+    id: String,
+    handle: tokio::task::JoinHandle<()>,
+    done: Arc<Mutex<Option<BaseDone>>>,
+}
+
 struct Release {
     preparer: Arc<Preparer>,
     syncer: Arc<Syncer>,
     intake: Arc<Intake>,
     installed: Installed,
-    drives: [tokio::task::JoinHandle<()>; 3],
+    drives: [tokio::task::JoinHandle<()>; 4],
+    /// In-flight `prepare` requests whose forge/GitHub reads run off the serial handler, one per
+    /// repository.
+    prepares: Mutex<BTreeMap<String, PendingPrepare>>,
+    /// Completed `prepare` replies kept until `answer_or_later` delivers them.
+    prepared: Mutex<BTreeMap<String, Reply>>,
+    /// `prepare` request ids deferred by `request` for `answer_or_later` to give back.
+    deferred: Mutex<BTreeSet<String>>,
+    /// In-flight `override base` requests whose forge/GitHub reads run off the serial handler,
+    /// one per repository.
+    bases: Mutex<BTreeMap<String, PendingBase>>,
 }
 
 impl Drop for Release {
     fn drop(&mut self) {
         self.drives.iter().for_each(tokio::task::JoinHandle::abort);
+        for task in self
+            .prepares
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            task.handle.abort();
+        }
+        for task in self
+            .bases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            task.handle.abort();
+        }
     }
 }
 
@@ -62,12 +106,212 @@ pub fn check(list: &Result<List>) -> Check {
     }
 }
 
-/// What could not be started is tried again while the message counts. After that it is in
-/// `health`, and the next tick tries it.
-fn tried(failed: Vec<String>, now: Time, until: Option<Time>) -> Handled {
-    match failed.is_empty() || until.is_none_or(|until| now >= until) {
-        true => Handled::Done,
-        false => Handled::Stuck(failed.join("; ")),
+fn prepare_reply(started: Result<Started>) -> Reply {
+    match started {
+        Ok(Started::Yes) => Reply::accepted(),
+        Ok(Started::No(why)) => Reply::refused(line(&why)),
+        Err(e) => {
+            let why = line(&format!("{e:#}"));
+            Reply::refused(format!(
+                "{why}. Ask again, unless `hgl-ai release status` shows the run."
+            ))
+        }
+    }
+}
+
+impl Release {
+    /// Handle `req.release.run` (`prepare`) without awaiting forge or GitHub reads on the serial
+    /// handler. Fast refusals and already-created runs reply at once; external reads run in a
+    /// background task while `answer_or_later` defers the delivery until the outcome is ready.
+    async fn prepare_request(&self, msg: &Message, repo: &str, version: Option<&str>) -> Reply {
+        let id = &msg.env.id;
+        if let Some(reply) = self
+            .prepared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned()
+        {
+            return reply;
+        }
+        let defer = || {
+            if msg.env.reply.is_some() {
+                self.deferred
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(id.clone());
+            }
+            Reply::accepted()
+        };
+        {
+            let mut prepares = self.prepares.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(task) = prepares.get(repo) {
+                let done = task
+                    .done
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if let Some(reply) = done {
+                    let task = prepares.remove(repo).expect("present");
+                    if task.id == *id {
+                        if msg.env.reply.is_some() {
+                            self.prepared
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(id.clone(), reply.clone());
+                        }
+                        return reply;
+                    }
+                    if task.wants_reply {
+                        self.prepared
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(task.id, reply);
+                    }
+                } else if task.handle.is_finished() {
+                    let task = prepares.remove(repo).expect("present");
+                    if task.id == *id {
+                        return Reply::refused(
+                            "the start did not finish. Ask again, unless `hgl-ai release status` shows the run.",
+                        );
+                    }
+                } else {
+                    return defer();
+                }
+            }
+        }
+        match self.preparer.can_start(repo, id).await {
+            Ok(Err(started)) => return prepare_reply(Ok(started)),
+            Err(e) => return prepare_reply(Err(e)),
+            Ok(Ok(())) => {}
+        }
+        let done = Arc::new(Mutex::new(None));
+        let (preparer, repo_owned, id_owned, version_owned, done_bg) = (
+            self.preparer.clone(),
+            repo.to_owned(),
+            id.clone(),
+            version.map(str::to_owned),
+            done.clone(),
+        );
+        let handle = tokio::spawn(async move {
+            let started = preparer
+                .start(&repo_owned, &id_owned, version_owned.as_deref())
+                .await;
+            let reply = prepare_reply(started);
+            *done_bg.lock().unwrap_or_else(PoisonError::into_inner) = Some(reply);
+        });
+        let task = PendingPrepare {
+            id: id.clone(),
+            wants_reply: msg.env.reply.is_some(),
+            handle,
+            done,
+        };
+        self.prepares
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(repo.to_owned(), task);
+        defer()
+    }
+
+    /// Handle `override base` without awaiting forge or GitHub reads on the serial handler.
+    /// Already-decided requests and fast refusals settle at once; external reads run in a
+    /// background task while `way_or_later` returns `None` until the outcome is written.
+    async fn base_way(&self, req: &Message, word: &Word<'_>) -> Option<WayOutcome> {
+        let refused = |why: &str| Some(WayOutcome::Refused(line(why)));
+        let later = |why: &str| {
+            tracing::warn!(id = %req.env.id, %why, "tried again");
+            None
+        };
+        let repo = word.repo;
+        match self.preparer.base_decided(repo, word.id).await {
+            Ok(Some(outcome)) => {
+                let mut bases = self.bases.lock().unwrap_or_else(PoisonError::into_inner);
+                if bases.get(repo).is_some_and(|task| task.id == word.id) {
+                    bases.remove(repo);
+                }
+                return Some(match outcome {
+                    Ok(()) => WayOutcome::Done(Changed::default()),
+                    Err(why) => WayOutcome::Refused(line(&why)),
+                });
+            }
+            Err(e) => return later(&line(&format!("{e:#}"))),
+            Ok(None) => {}
+        }
+        {
+            let mut bases = self.bases.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(task) = bases.get(repo) {
+                let done = task
+                    .done
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if task.id == word.id {
+                    match done {
+                        Some(Ok(Ok(()))) => {
+                            bases.remove(repo);
+                            return Some(WayOutcome::Done(Changed::default()));
+                        }
+                        Some(Ok(Err(why))) => {
+                            bases.remove(repo);
+                            return refused(&why);
+                        }
+                        Some(Err(why)) => {
+                            bases.remove(repo);
+                            tracing::warn!(id = %req.env.id, %why, "tried again");
+                        }
+                        None if task.handle.is_finished() => {
+                            bases.remove(repo);
+                            tracing::warn!(id = %req.env.id, "base task ended without a result");
+                        }
+                        None => return None,
+                    }
+                } else if done.is_some() || task.handle.is_finished() {
+                    bases.remove(repo);
+                } else {
+                    return None;
+                }
+            }
+        }
+        match self.preparer.base_fast(word).await {
+            Ok(Some(Ok(()))) => return Some(WayOutcome::Done(Changed::default())),
+            Ok(Some(Err(why))) => return refused(&why),
+            Err(e) => return later(&line(&format!("{e:#}"))),
+            Ok(None) => {}
+        }
+        let done = Arc::new(Mutex::new(None));
+        let (preparer, id, seq, repo_owned, commit, tag, done_bg) = (
+            self.preparer.clone(),
+            word.id.to_owned(),
+            word.seq,
+            repo.to_owned(),
+            word.commit.to_owned(),
+            word.tag.to_owned(),
+            done.clone(),
+        );
+        let handle = tokio::spawn(async move {
+            let owned = Word {
+                id: &id,
+                seq,
+                repo: &repo_owned,
+                commit: &commit,
+                tag: &tag,
+            };
+            let res = preparer
+                .base(&owned)
+                .await
+                .map_err(|e| line(&format!("{e:#}")));
+            *done_bg.lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
+        });
+        let task = PendingBase {
+            id: word.id.to_owned(),
+            handle,
+            done,
+        };
+        self.bases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(repo.to_owned(), task);
+        None
     }
 }
 
@@ -118,9 +362,8 @@ impl Unit for Release {
                 }
                 match msg.body["schedule"].as_str() {
                     Some(TICK) => {
-                        let failed = self.preparer.start_due(&env.id).await;
-                        self.preparer.wake();
-                        tried(failed, now, until)
+                        let until = until.expect("checked above");
+                        kept(self.preparer.ask_due(&env.id, until).await, &env.id)
                     }
                     // Done beside the messages. A stop of the service before its end loses
                     // nothing: the next start does both.
@@ -167,9 +410,12 @@ impl Unit for Release {
                     return Handled::Done;
                 };
                 let until = env.time + self.preparer.figures().retry_for;
-                let failed = self.preparer.start_after(repo, &env.id, env.time).await;
-                self.preparer.wake();
-                tried(failed, now, Some(until))
+                kept(
+                    self.preparer
+                        .ask_after(repo, &env.id, env.time, until)
+                        .await,
+                    &env.id,
+                )
             }
             _ => refused("it is not read here"),
         }
@@ -209,19 +455,7 @@ impl Unit for Release {
             };
         }
         match word("action") {
-            Some("prepare") => {
-                let started = self.preparer.start(repo, &msg.env.id, word("version"));
-                match started.await {
-                    Ok(Started::Yes) => Reply::accepted(),
-                    Ok(Started::No(why)) => Reply::refused(line(&why)),
-                    Err(e) => {
-                        let why = line(&format!("{e:#}"));
-                        Reply::refused(format!(
-                            "{why}. Ask again, unless `hgl-ai release status` shows the run."
-                        ))
-                    }
-                }
-            }
+            Some("prepare") => self.prepare_request(msg, repo, word("version")).await,
             // Both ways, each where its settings name the repository.
             Some("sync") => match (self.syncer.ask(repo), self.intake.ask(repo)) {
                 (Err(why), false) => Reply::refused(line(&why)),
@@ -229,6 +463,30 @@ impl Unit for Release {
             },
             _ => Reply::refused("the action is not known here"),
         }
+    }
+
+    async fn answer_or_later(&self, ctx: &Ctx, msg: &Message, reply: Reply) -> hub::Result<bool> {
+        if self
+            .deferred
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&msg.env.id)
+        {
+            return Ok(false);
+        }
+        let sent = self.answer(ctx, msg, reply).await;
+        if sent.is_ok()
+            || matches!(
+                sent,
+                Err(HubError::Denied { .. } | HubError::Invalid(_) | HubError::NoRoute(_))
+            )
+        {
+            self.prepared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&msg.env.id);
+        }
+        sent.map(|()| true)
     }
 
     async fn way_or_later(&self, _ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
@@ -285,11 +543,7 @@ impl Unit for Release {
             commit: word("head"),
             tag: word("tag"),
         };
-        match self.preparer.base(&said).await {
-            Ok(Ok(())) => Some(WayOutcome::Done(Changed::default())),
-            Ok(Err(why)) => refused(&why),
-            Err(e) => later(e),
-        }
+        self.base_way(req, &said).await
     }
 }
 
@@ -305,6 +559,7 @@ pub async fn start(
     let preparer = Arc::new(preparer.beside(syncer.clone()));
     let drives = [
         tokio::spawn(preparer.clone().drive()),
+        tokio::spawn(preparer.clone().drive_starts()),
         tokio::spawn(syncer.clone().drive()),
         tokio::spawn(intake.clone().drive()),
     ];
@@ -314,6 +569,10 @@ pub async fn start(
         intake,
         installed,
         drives,
+        prepares: Mutex::default(),
+        prepared: Mutex::default(),
+        deferred: Mutex::default(),
+        bases: Mutex::default(),
     };
     Service::new("release", env!("CARGO_PKG_VERSION"), hub)
         .consume(&[

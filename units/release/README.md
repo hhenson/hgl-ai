@@ -100,6 +100,24 @@ the repository, an override, the owner's answer to its question and a start do n
 they are done. What is for another repository leaves it alone. An event of an issue gives up no
 look and waits for none (`doc.release.heard.REPO`, below).
 
+Starting a run and `override base` also read the forge and GitHub (a fetch, GitHub's tags, PR
+titles), and do those reads beside the messages rather than inside the message handler
+(hgl-ai#7950). So `health` and other commands or events do not wait for them, and a fetch holds no
+turn on the repository:
+
+- **`evt.scheduler.tick` (`release-prepare`) and `evt.release.published`** write their start wishes
+  to `doc.release.want.REPO` and return; the start drive beside the messages reads the forge and
+  GitHub, retries failed reads every `retry_every` until the event's limit, and keeps any failure
+  in `health` (`start-REPO`). A restart finishes any wish still within its limit.
+- **`prepare` (`req.release.run`)** still replies `accepted` only once `doc.release.run.REPO` has
+  the run, or `refused` with the reason. Fast checks (release list, `serves`, an open or unreadable
+  run, or a run already started under the same request id) reply at once; when forge or GitHub
+  reads are needed, the reads run beside the messages while the kit redelivers the request until
+  the outcome is ready.
+- **`override base`** checks `doc.release.base.REPO`, the release list, request order and any open
+  run at once; when forge or GitHub reads are needed, they run beside the messages while
+  `way_or_later` defers the override until the outcome is recorded.
+
 One thing still waits for a look at its own repository, and so does what comes after it: **a command
 from the push of the tag to the forge on,** or from where a look finds it there, to the end of that
 look. The tag says that the release is out, so no command ends the run before that is written down.
@@ -414,6 +432,10 @@ repository that `serves` does not name. One that cannot be read stays, and is lo
   too, over the revision that had nothing to take, and only where what the run waits for has not
   changed since the recheck began, whichever process changed it. So an issue event is either before
   the tag and decided on, or too late for this release.
+- **`doc.release.want.REPO`** holds pending event-driven start wishes (`evt.scheduler.tick` for
+  `release-prepare` and `evt.release.published`) until the start drive beside the messages finishes
+  or drops them after their limit, so a restart loses none. If it cannot be read, nothing in it
+  counts and the next wish overwrites it.
 - **`doc.release.tests.REPO`** has the runs of tests that the tester said have ended, by their
   build, of the newest 64 builds. A pass among them is judged without the other records. Where there
   is none, all records of runs are looked through, since a retry that has not ended has no event.

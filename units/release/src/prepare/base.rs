@@ -295,11 +295,61 @@ impl Preparer {
         }
     }
 
+    /// What was already decided on the hub for this `override base` request, without touching
+    /// the forge or GitHub.
+    pub(crate) async fn base_decided(
+        &self,
+        repo: &str,
+        id: &str,
+    ) -> Result<Option<Result<(), String>>> {
+        let hub = self.hub.as_ref();
+        let held = Held::read(hub, repo).await?;
+        let decided = held.record.decided.iter();
+        if let Some(row) = decided.rev().find(|row| row.request == id) {
+            return Ok(Some(row.refused.clone().map_or(Ok(()), Err)));
+        }
+        recorded(hub, id).await
+    }
+
+    /// Decide and record `word` if it needs no forge or GitHub reads (already decided, or refused
+    /// by the release list, request order, or an open run). `None`: external reads are needed.
+    pub(crate) async fn base_fast(&self, word: &Word<'_>) -> Result<Option<Result<(), String>>> {
+        let (hub, repo) = (self.hub.as_ref(), word.repo);
+        loop {
+            let mut held = Held::read(hub, repo).await?;
+            let decided = held.record.decided.iter();
+            if let Some(row) = decided.rev().find(|row| row.request == word.id) {
+                return Ok(Some(row.refused.clone().map_or(Ok(()), Err)));
+            }
+            if let Some(outcome) = recorded(hub, word.id).await? {
+                return Ok(Some(outcome));
+            }
+            let why = match self.weigh_fast(word, &held.record).await? {
+                Ok(_) => return Ok(None),
+                Err(why) => line(&why),
+            };
+            let mut open = Vec::new();
+            for row in std::mem::take(&mut held.record.decided) {
+                if recorded(hub, &row.request).await?.is_none() {
+                    open.push(row);
+                }
+            }
+            open.push(Decided {
+                request: word.id.to_owned(),
+                refused: Some(why.clone()),
+            });
+            held.record.decided = open;
+            if !held.save(hub).await? {
+                continue;
+            }
+            return Ok(Some(Err(why)));
+        }
+    }
+
     /// Take the operator's word, or say why not. Either is written down before it is said, so
     /// each delivery of the request says the same. An error is the hub's, and the request is to
     /// come again: what became of it is not known.
     pub async fn base(&self, word: &Word<'_>) -> Result<Result<(), String>> {
-        let _turn = self.take(word.repo).await;
         let (hub, repo) = (self.hub.as_ref(), word.repo);
         loop {
             // Before the run is read, and before what the kit recorded: a request leaves this
@@ -352,13 +402,19 @@ impl Preparer {
                 unknown.remove(repo);
                 let mut trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
                 trouble.remove(repo);
+                drop((unknown, trouble));
+                self.wake_starts(repo);
             }
             return Ok(judged.map(drop));
         }
     }
 
-    /// The commit that the tag is on, or why the word is not taken.
-    async fn weigh(&self, word: &Word<'_>, record: &Record) -> Result<Result<String, String>> {
+    /// Pre-checks that need no forge or GitHub reads.
+    async fn weigh_fast(
+        &self,
+        word: &Word<'_>,
+        record: &Record,
+    ) -> Result<Result<(&Entry, Vec<String>), String>> {
         let repo = word.repo;
         let r = match self.released(repo) {
             Ok(r) => r,
@@ -384,6 +440,15 @@ impl Preparer {
                 }
             }
         }
+        Ok(Ok((r, abandoned)))
+    }
+
+    /// The commit that the tag is on, or why the word is not taken.
+    async fn weigh(&self, word: &Word<'_>, record: &Record) -> Result<Result<String, String>> {
+        let (r, abandoned) = match self.weigh_fast(word, record).await? {
+            Ok(ready) => ready,
+            Err(why) => return Ok(Err(why)),
+        };
         let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
         cut::on(forge, github, r, &abandoned, word.tag, word.commit).await
     }

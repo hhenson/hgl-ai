@@ -1082,7 +1082,12 @@ async fn the_service_starts_runs_and_takes_them_on() {
     let mut running = bench.start().await;
     let operator = bench.bus.connect("operator");
     let wait = Duration::minutes(5);
-    let done = command::prepare(&operator, "hgl-compiler", None, wait).await;
+    let done = bench
+        .ask_service(
+            &mut running,
+            command::prepare(&operator, "hgl-compiler", None, wait),
+        )
+        .await;
     assert!(done.unwrap().text.contains("a run is prepared"));
     let has = |key: &'static str| {
         move |hub: &hgl_ai_kit::hub::memory::MemoryHub| {
@@ -1129,6 +1134,15 @@ async fn the_service_starts_runs_and_takes_them_on() {
         status.handled.iter().all(|h| h.2 == Handled::Done),
         "{status:?}"
     );
+    bench
+        .bus
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .rfind(|w| w.name == RUN)
+                .is_some_and(|w| w.value["id"] == "tick-b")
+        })
+        .await;
     assert_eq!(bench.run("hgraph").await["id"], "tick-b");
 
     // What the run is not in the state for is refused by its reason.
@@ -1150,30 +1164,239 @@ async fn the_service_starts_runs_and_takes_them_on() {
     }
 }
 
-/// A tick whose repositories cannot be read is tried again while it counts, and then left.
+/// A tick whose repositories cannot be read does not block later events or `health`: it writes
+/// down its wish, is tried beside the messages until `not_after`, and names the failure in
+/// `health`.
 #[tokio::test]
 async fn a_tick_that_cannot_be_acted_on_is_named_in_health() {
     let bench = Bench::new();
     hgraph(&bench, 30);
     only_hgraph(&bench, "");
-    bench.world.down(Some("no route"));
+    let fetches = bench.world.hold_fetches("hgraph");
     let mut running = bench.start().await;
     let scheduler = bench.bus.connect("scheduler");
     let event = tick_event(&bench, "release-prepare", "tick-a");
     scheduler.publish(event).await.unwrap();
-    let stuck = running.wait(|s| s.stuck.is_some()).await;
-    let (id, why) = stuck.stuck.unwrap();
-    assert!(id == "tick-a" && why.contains("no route"), "{why}");
-    let asked = Draft::new("req.release.health", json!({}));
-    let until = bench.now() + Duration::minutes(1);
+    // The event is handled without waiting for the fetch, and the start drive fetches beside it.
+    let done = running
+        .wait(|s| s.handled.iter().any(|h| h.1 == "tick-a"))
+        .await;
+    assert_eq!(done.handled[0].2, Handled::Done);
+    fetches.came().await;
     let operator = bench.bus.connect("operator");
-    let Answer::Reply(m) = operator.request(asked, until).await.unwrap() else {
-        panic!("no answer")
+    let health = async || {
+        let asked = Draft::new("req.release.health", json!({}));
+        let until = bench.now() + Duration::minutes(1);
+        let Answer::Reply(m) = operator.request(asked, until).await.unwrap() else {
+            panic!("no answer")
+        };
+        m.body.to_string()
     };
-    assert!(m.body.to_string().contains("start-hgraph"), "{}", m.body);
+    // `health` answers while the tick's fetch is held.
+    let _ = health().await;
+    // Fail the held fetch, then let the retry fire so we know `trouble` was recorded.
+    bench.world.down(Some("no route"));
+    fetches.open();
+    bench.clock.advance(Duration::minutes(1));
+    // Once `down` is set, `github.tags` fails before `forge.look`, so advance past `not_after`
+    // and wait for `doc.release.want.hgraph` to clear `due`.
     bench.clock.advance(Duration::minutes(10));
-    let done = running.wait(|s| s.handled.iter().any(|h| h.1 == "tick-a"));
-    assert_eq!(done.await.handled[0].2, Handled::Done);
+    bench
+        .bus
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .rfind(|w| w.name == "doc.release.want.hgraph")
+                .is_some_and(|w| w.value["due"].is_null())
+        })
+        .await;
+    let body = health().await;
+    assert!(body.contains("start-hgraph"), "{body}");
+    assert!(body.contains("no route"), "{body}");
+}
+
+/// While a `release-prepare` tick or `evt.release.published` fetches, `health` and commands do not
+/// wait; and a restart finishes a recorded wish that was not completed yet.
+#[tokio::test]
+async fn event_driven_starts_do_not_block_health_and_survive_a_restart() {
+    // 1. `evt.scheduler.tick` (`release-prepare`) held at a fetch while `health` answers.
+    let bench = Bench::new();
+    hgraph(&bench, 30);
+    only_hgraph(&bench, "");
+    let fetches = bench.world.hold_fetches("hgraph");
+    let mut running = bench.start().await;
+    let scheduler = bench.bus.connect("scheduler");
+    scheduler
+        .publish(tick_event(&bench, "release-prepare", "tick-1"))
+        .await
+        .unwrap();
+    running
+        .wait(|s| s.handled.iter().any(|h| h.1 == "tick-1"))
+        .await;
+    fetches.came().await;
+    let operator = bench.bus.connect("operator");
+    let asked = Draft::new("req.release.health", json!({}));
+    let answer = operator
+        .request(asked, bench.now() + Duration::minutes(1))
+        .await
+        .unwrap();
+    assert!(matches!(answer, Answer::Reply(_)));
+    // Stop before the fetch completes: the recorded wish stays in `doc.release.want.hgraph`, and
+    // the restarted service finishes it and starts the run.
+    running.stop().await.unwrap();
+    fetches.stay_open();
+    let _running = bench.start().await;
+    bench
+        .bus
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .rfind(|w| w.name == RUN)
+                .is_some_and(|w| w.value["id"] == "tick-1")
+        })
+        .await;
+    assert_eq!(bench.run("hgraph").await["id"], "tick-1");
+
+    // 2. `evt.release.published` held at a fetch while `health` answers, then starts follower.
+    let bench = Bench::new();
+    compiler(&bench);
+    let _forge = bench.adaptor(None).await;
+    let fetches = bench.world.hold_fetches("hgl-compiler");
+    let mut running = bench.start().await;
+    let mut published = Draft::new(
+        "evt.release.published",
+        json!({
+            "release_commit": PIN, "fork_commit": PIN, "tree": PIN, "history": "full",
+            "version": "0.9.41", "tag": "0.9.41", "approval": "none",
+        }),
+    )
+    .id("pub-1");
+    published.about = serde_json::from_value(json!({ "repo": "hgraph" })).unwrap();
+    bench
+        .bus
+        .connect("release")
+        .publish(published)
+        .await
+        .unwrap();
+    let status = running
+        .wait(|s| s.handled.iter().any(|h| h.1 == "pub-1"))
+        .await;
+    assert!(
+        status
+            .handled
+            .iter()
+            .any(|h| h.1 == "pub-1" && h.2 == Handled::Done),
+        "{status:?}"
+    );
+    fetches.came().await;
+    let operator = bench.bus.connect("operator");
+    let asked = Draft::new("req.release.health", json!({}));
+    let answer = operator
+        .request(asked, bench.now() + Duration::minutes(1))
+        .await
+        .unwrap();
+    assert!(matches!(answer, Answer::Reply(_)));
+    fetches.stay_open();
+    bench
+        .bus
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .rfind(|w| w.name == "doc.release.run.hgl-compiler")
+                .is_some_and(|w| w.value["id"] == "pub-1")
+        })
+        .await;
+    assert_eq!(bench.run("hgl-compiler").await["id"], "pub-1");
+
+    // 3. A `release-prepare` tick that fails once is retried beside the messages before `not_after`
+    // and starts the run once the forge recovers.
+    let bench = Bench::new();
+    hgraph(&bench, 30);
+    only_hgraph(&bench, "");
+    let unit = bench.preparer();
+    let until = bench.now() + Duration::minutes(5);
+    unit.ask_due("tick-retry", until).await.unwrap();
+    bench.world.down(Some("no route"));
+    let retry_at = unit.advance_starts().await.unwrap();
+    assert_eq!(retry_at, bench.now() + Duration::minutes(1));
+    assert!(
+        unit.checks()
+            .iter()
+            .any(|c| c.name == "start-hgraph" && c.detail.contains("no route"))
+    );
+    bench.world.down(None);
+    bench.clock.set(retry_at);
+    assert_eq!(unit.advance_starts().await, None);
+    assert_eq!(bench.run("hgraph").await["id"], "tick-retry");
+    assert!(!unit.checks().iter().any(|c| c.name == "start-hgraph"));
+}
+
+/// A `prepare` request whose forge fetch hangs does not block `health` or a second `prepare`,
+/// and still replies `accepted` only once the run is written (or `refused` with the exact reason).
+#[tokio::test]
+async fn a_prepare_request_does_not_block_health_while_fetching() {
+    let bench = Bench::new();
+    hgraph(&bench, 1);
+    let fetches = bench.world.hold_fetches("hgraph");
+    let mut running = bench.start().await;
+    let operator = bench.bus.connect("operator");
+    let wait = Duration::minutes(5);
+    let mut first = Box::pin(command::prepare(&operator, "hgraph", None, wait));
+    // Wait until the background task is held in `forge.look` and the delivery was deferred.
+    tokio::select! {
+        done = &mut first => panic!("prepare finished before fetch: {done:?}"),
+        () = fetches.came() => {}
+    }
+    running.wait(|s| !s.deferred.is_empty()).await;
+    // `health` answers immediately while `prepare` is held in its fetch.
+    let health = Draft::new("req.release.health", json!({}));
+    let answer = operator
+        .request(health, bench.now() + Duration::minutes(1))
+        .await
+        .unwrap();
+    assert!(matches!(answer, Answer::Reply(_)));
+    // A second `prepare` for the same repository waits without starting a second fetch.
+    let mut second = Box::pin(command::prepare(&operator, "hgraph", None, wait));
+    let seen = running.status().deferred.len();
+    tokio::select! {
+        done = &mut second => panic!("second prepare finished before first: {done:?}"),
+        _ = running.wait(|s| s.deferred.len() > seen) => {}
+    }
+    // Release the fetch; once the run is written and the next retry fires, the first replies
+    // `accepted` and the second replies `refused` because a run is now open.
+    fetches.stay_open();
+    bench
+        .bus
+        .until(|hub| hub.writes().iter().any(|w| w.name == RUN))
+        .await;
+    bench.clock.advance(Duration::seconds(30));
+    let done = first.await.unwrap();
+    assert!(done.text.contains("a run is prepared"), "{}", done.text);
+    assert_eq!(bench.run("hgraph").await["version"], "0.9.42");
+    let refused = second.await.unwrap_err().to_string();
+    assert!(
+        refused.starts_with("refused: hgraph has a run that is not over"),
+        "{refused}"
+    );
+
+    // A `prepare` that is refused after reading the forge (e.g. nothing is new) still returns the
+    // exact refusal reason.
+    let bench = Bench::new();
+    let last = bench.world.land("hgraph", "Old (#1)", &[]);
+    bench
+        .world
+        .publish("hgraph", "0.9.41", &last, days_ago(&bench, 1));
+    let mut running = bench.start().await;
+    let operator = bench.bus.connect("operator");
+    let refused = bench
+        .ask_service(
+            &mut running,
+            command::prepare(&operator, "hgraph", None, wait),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(refused, "refused: nothing is new in hgraph since 0.9.41");
 }
 
 #[test]
