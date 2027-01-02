@@ -15,8 +15,8 @@
 //! `Ended` variants that only they see (cmd.seat.run.v1 leaves them out).
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -29,7 +29,46 @@ use super::unattended;
 /// The environment marker of a turn's processes.
 pub const MARKER: &str = "HGL_AI_TURN";
 
+/// The turn's landed-programs directory, which stays last on `PATH`.
+pub const TURN_PROGRAMS_DIR_ENV: &str = "HGL_AI_TURN_PROGRAMS_DIR";
+
 pub use crate::hub::relay::NOTE_TOKEN_ENV;
+
+/// Supply Cargo before the runtime starts so tool shells can inherit it without
+/// relying on a login profile. Keep the service's tool search order, skip when
+/// `<cargo>/bin` is already on `PATH`, and insert immediately before `keep_last`
+/// when `PATH` ends with `keep_last`.
+// new-copy: exception: moved to kit for hgl-ai#8771; adaptor copies removed in hgl-ai#8773, hgl-ai#8774, hgl-ai#8776
+pub fn cargo_path(
+    path: Option<OsString>,
+    cargo_home: Option<&OsStr>,
+    home: Option<OsString>,
+    keep_last: Option<&Path>,
+) -> Option<OsString> {
+    let cargo_home = cargo_home.map(PathBuf::from).filter(|p| p.is_absolute());
+    // With no PATH the tools search the system's directories: keep them
+    // beside a configured Cargo.
+    let path = path.or_else(|| cargo_home.as_ref().map(|_| "/usr/bin:/bin".into()))?;
+    let cargo = cargo_home.or_else(|| {
+        // v2's `AccountPaths::cargo_home`: `$HOME`'s `.cargo`.
+        home.filter(|p| !p.is_empty())
+            .map(|p| Path::new(&p).join(".cargo"))
+    })?;
+    if !cargo.is_absolute() {
+        return None;
+    }
+    let bin = cargo.join("bin");
+    let keep_last = keep_last.filter(|dir| !dir.as_os_str().is_empty());
+    let mut parts: Vec<_> = std::env::split_paths(&path).collect();
+    if !parts.contains(&bin) {
+        if keep_last.is_some_and(|dir| parts.last().is_some_and(|last| last == dir)) {
+            parts.insert(parts.len() - 1, bin);
+        } else {
+            parts.push(bin);
+        }
+    }
+    std::env::join_paths(parts).ok()
+}
 
 /// Values under this many bytes are never secrets (v2 `MIN_SECRET_BYTES`, hgl-ai#1129).
 pub const MIN_SECRET_BYTES: usize = 8;
@@ -1120,6 +1159,143 @@ mod tests {
         assert_eq!(
             launch_masker(&spec, &["OTHER_TOKEN"]).line("example-token other-secret"),
             "[redacted] [redacted]"
+        );
+    }
+
+    // new-copy: exception: moved to kit for hgl-ai#8771; adaptor copies removed in hgl-ai#8773, hgl-ai#8774, hgl-ai#8776
+    #[test]
+    fn cargo_path_keeps_service_tools_and_keeps_last_directory_last() {
+        let split = |p: &OsStr| std::env::split_paths(p).collect::<Vec<_>>();
+        let path = cargo_path(
+            Some("/usr/bin:/bin".into()),
+            None,
+            Some("/user".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            split(&path),
+            [
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/user/.cargo/bin"),
+            ]
+        );
+        let path = cargo_path(
+            Some(path),
+            Some(OsStr::new("/opt/rust")),
+            Some("/user".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            split(&path),
+            [
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/user/.cargo/bin"),
+                PathBuf::from("/opt/rust/bin"),
+            ]
+        );
+        for unusable in ["", "rust"] {
+            let path = cargo_path(
+                Some("/bin".into()),
+                Some(OsStr::new(unusable)),
+                Some("/user".into()),
+                None,
+            );
+            assert_eq!(path.unwrap(), "/bin:/user/.cargo/bin");
+        }
+        assert!(cargo_path(Some("/bin".into()), None, Some("relative".into()), None).is_none());
+        let dedup = cargo_path(
+            Some("/user/.cargo/bin:/bin".into()),
+            None,
+            Some("/user".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(split(&dedup).len(), 2);
+        assert!(cargo_path(None, None, Some("/user".into()), None).is_none());
+        let fallback = cargo_path(
+            None,
+            Some(OsStr::new("/opt/rust")),
+            Some("/user".into()),
+            None,
+        );
+        assert_eq!(fallback.unwrap(), "/usr/bin:/bin:/opt/rust/bin");
+
+        // Inserts immediately before keep_last when PATH ends with keep_last.
+        let keep = Path::new("/turn/programs");
+        let before_last = cargo_path(
+            Some("/usr/bin:/bin:/turn/programs".into()),
+            None,
+            Some("/scratch/account".into()),
+            Some(keep),
+        )
+        .unwrap();
+        assert_eq!(
+            split(&before_last),
+            [
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/scratch/account/.cargo/bin"),
+                PathBuf::from("/turn/programs"),
+            ]
+        );
+        // Single-entry PATH ending with keep_last still keeps keep_last last.
+        let only_last = cargo_path(
+            Some("/turn/programs".into()),
+            Some(OsStr::new("/opt/rust")),
+            None,
+            Some(keep),
+        )
+        .unwrap();
+        assert_eq!(
+            split(&only_last),
+            [
+                PathBuf::from("/opt/rust/bin"),
+                PathBuf::from("/turn/programs"),
+            ]
+        );
+        // Already present on PATH: leaves order unchanged and adds no duplicate.
+        let already = cargo_path(
+            Some(before_last.clone()),
+            None,
+            Some("/scratch/account".into()),
+            Some(keep),
+        )
+        .unwrap();
+        assert_eq!(already, before_last);
+        // keep_last not at the end (or empty): appends at the end.
+        let mid = cargo_path(
+            Some("/turn/programs:/usr/bin".into()),
+            None,
+            Some("/scratch/account".into()),
+            Some(keep),
+        )
+        .unwrap();
+        assert_eq!(
+            split(&mid),
+            [
+                PathBuf::from("/turn/programs"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/scratch/account/.cargo/bin"),
+            ]
+        );
+        let empty_keep = cargo_path(
+            Some("/usr/bin:".into()),
+            None,
+            Some("/scratch/account".into()),
+            Some(Path::new("")),
+        )
+        .unwrap();
+        assert_eq!(
+            split(&empty_keep),
+            [
+                PathBuf::from("/usr/bin"),
+                PathBuf::from(""),
+                PathBuf::from("/scratch/account/.cargo/bin"),
+            ]
         );
     }
 }

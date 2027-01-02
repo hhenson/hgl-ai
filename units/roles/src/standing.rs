@@ -3,15 +3,16 @@
 //! of, at any time. The coordinator then refuses the run as proof, so no Ready may state it.
 //! As there, a record which has gone says nothing.
 //!
-//! Roles judges less finely than the coordinator: a build also counts no more where its source
-//! was replaced for another ask alone. That costs a build at most, and no Ready goes out that
-//! the coordinator would refuse for it.
+//! Roles uses the shared replacement rule (`hgl_ai_kit::replaced`, hgl-ai#8376, hgl-ai#8786),
+//! matching the coordinator and tester: a build whose reused source was fenced
+//! (`replaced.ready_run` without `override`) for another ask alone still stands.
 //!
 //! No fence of another retry is looked for. The tester lets one run of a placed Ready state a
 //! result or be fenced (`claim_ready` in units/tester/src/service/ready.rs), and names another
 //! only once this one is replaced, which its own record then says.
 use crate::{job::build_id, note_send::Pass};
 use anyhow::Result;
+use hgl_ai_kit::replaced::{self as kit_replaced, Replacement};
 use serde_json::Value;
 
 const RUNS: &str = "doc.tester.run.";
@@ -25,52 +26,53 @@ pub(crate) async fn replaced(
 ) -> Result<Option<String>> {
     // Each record is judged before the next is read: one that cannot be read hides no
     // replacement that is known. So the pass's own two come before their sources.
-    let (run, why) = look(&read, RUNS, Some(&pass.run)).await?;
-    if why.is_some() {
-        return Ok(why);
+    let run = fetch(&read, RUNS, Some(&pass.run)).await?;
+    if let Some(found) = kit_replaced::run(&run, None) {
+        return Ok(Some(reason("test run", &pass.run, found)));
     }
-    let (build, why) = look(&read, BUILDS, Some(&pass.build)).await?;
-    if why.is_some() {
-        return Ok(why);
+    let build = fetch(&read, BUILDS, Some(&pass.build)).await?;
+    if let Some(found) = kit_replaced::build(&build, None) {
+        return Ok(Some(reason("build", &pass.build, found)));
     }
     // The run whose result this one states. A `fresh` of either is written there alone.
     let from = run["reused"]["from"].as_str().or(pass.from.as_deref());
-    let (leader, why) = look(&read, RUNS, from).await?;
-    if why.is_some() {
-        return Ok(why);
+    let leader = fetch(&read, RUNS, from).await?;
+    if let Some((id, found)) = from.zip(kit_replaced::run(&run, Some(&leader))) {
+        return Ok(Some(reason("test run", id, found)));
     }
-    let (lent, why) = look(&read, BUILDS, leader["build"].as_str()).await?;
-    if why.is_some() {
-        return Ok(why);
+    let lent_id = leader["build"].as_str();
+    let lent = fetch(&read, BUILDS, lent_id).await?;
+    if let Some((id, found)) = lent_id.zip(kit_replaced::build(&lent, None)) {
+        return Ok(Some(reason("build", id, found)));
     }
     for build in [build, lent] {
-        let (_, why) = look(&read, BUILDS, build["reused"]["from"].as_str()).await?;
-        if why.is_some() {
-            return Ok(why);
+        let maker_id = build["reused"]["from"].as_str();
+        let maker = fetch(&read, BUILDS, maker_id).await?;
+        if let Some((id, found)) = maker_id.zip(kit_replaced::build(&build, Some(&maker))) {
+            return Ok(Some(reason("build", id, found)));
         }
     }
     Ok(None)
 }
 
-/// The record `id`, and why it counts no more, if so. Null where there is none.
-async fn look(
+async fn fetch(
     read: &impl AsyncFn(String) -> Result<Value>,
     prefix: &str,
     id: Option<&str>,
-) -> Result<(Value, Option<String>)> {
+) -> Result<Value> {
     let Some(id) = id.filter(|id| build_id(id)) else {
-        return Ok((Value::Null, None));
+        return Ok(Value::Null);
     };
-    let record = read(format!("{prefix}{id}")).await?;
-    // The tester fences a run whose build has to be made again.
-    if record["replaced"].is_null() && record["ready_rebuild"] != true {
-        return Ok((record, None));
-    }
-    let what = if prefix == RUNS { "test run" } else { "build" };
-    let by = record["replaced"]["by"].as_str().filter(|by| build_id(by));
-    let by = by.map(|by| format!(" by {by}")).unwrap_or_default();
-    let why = format!("{what} {id} was replaced{by}");
-    Ok((record, Some(why)))
+    read(format!("{prefix}{id}")).await
+}
+
+fn reason(what: &str, id: &str, found: Replacement<'_>) -> String {
+    let by = found
+        .by()
+        .filter(|by| build_id(by))
+        .map(|by| format!(" by {by}"))
+        .unwrap_or_default();
+    format!("{what} {id} was replaced{by}")
 }
 
 #[cfg(test)]
@@ -141,7 +143,7 @@ mod tests {
         let maker = why(none(), none(), from(MAKER), gone()).await.unwrap();
         assert!(maker.contains(MAKER), "{maker}");
 
-        // So is a source that the tester's fence replaced, for whichever ask.
+        // Without complete asks on both records, a fenced source fails closed.
         let fenced = json!({"replaced":{"by":NEW,"ready_run":RUN}});
         assert!(why(none(), none(), from(MAKER), fenced).await.is_some());
     }
@@ -167,6 +169,123 @@ mod tests {
             let why = replaced(read, &pass(Some(LEADER))).await.unwrap().unwrap();
             assert!(why.ends_with(&format!("replaced by {NEW}")), "{why}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_source_fenced_for_another_ask_keeps_a_reusing_build() {
+        const LENT: &str = "20261218-161500-5d3e7f";
+        const OTHER_RUN: &str = "20261218-163500-5d3e70";
+        let ask =
+            |env: &str, body: &str| json!({"request": {"env": {"id": env}, "body": {"id": body}}});
+        let borrower =
+            |env: &str, body: &str| json!({"reused": {"from": MAKER}, "asked": ask(env, body)});
+        let fenced_maker = json!({
+            "asked": ask("ask-a", MAKER),
+            "replaced": {"by": NEW, "ready_run": OTHER_RUN},
+        });
+        let none = Value::Null;
+
+        // A build from another request ask (different env or body id) or from an event stands.
+        assert_eq!(
+            why(
+                none.clone(),
+                none.clone(),
+                borrower("ask-b", BUILD),
+                fenced_maker.clone()
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            why(
+                none.clone(),
+                none.clone(),
+                borrower("ask-a", BUILD),
+                fenced_maker.clone()
+            )
+            .await,
+            None
+        );
+        let event_build = json!({
+            "reused": {"from": MAKER},
+            "asked": {"event": {"kind": "evt.lander.landed", "id": "evt-1", "body": {"id": BUILD}}},
+        });
+        assert_eq!(
+            why(
+                none.clone(),
+                none.clone(),
+                event_build,
+                fenced_maker.clone()
+            )
+            .await,
+            None
+        );
+
+        // The same ask, or a borrower without a complete ask, is replaced.
+        let same = why(
+            none.clone(),
+            none.clone(),
+            borrower("ask-a", MAKER),
+            fenced_maker.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(same, format!("build {MAKER} was replaced by {NEW}"));
+        let incomplete =
+            json!({"reused": {"from": MAKER}, "asked": {"request": {"env": {"id": "ask-b"}}}});
+        assert!(
+            why(none.clone(), none.clone(), incomplete, fenced_maker.clone())
+                .await
+                .is_some()
+        );
+
+        // An override, a combined override+ready_run, or a bare replacement still replaces
+        // borrowers of another ask.
+        for link in [
+            json!({"by": NEW, "override": "evt-1"}),
+            json!({"by": NEW, "ready_run": OTHER_RUN, "override": "evt-1"}),
+            json!({"by": NEW}),
+        ] {
+            let maker = json!({"asked": ask("ask-a", MAKER), "replaced": link});
+            let found = why(none.clone(), none.clone(), borrower("ask-b", BUILD), maker)
+                .await
+                .unwrap();
+            assert_eq!(found, format!("build {MAKER} was replaced by {NEW}"));
+        }
+
+        // A fence on the pass's own build replaces it regardless of ask.
+        let own_fenced = json!({
+            "asked": ask("ask-b", BUILD),
+            "replaced": {"by": NEW, "ready_run": RUN},
+        });
+        let own = why(none.clone(), none.clone(), own_fenced, none.clone())
+            .await
+            .unwrap();
+        assert_eq!(own, format!("build {BUILD} was replaced by {NEW}"));
+
+        // The same source-fence rule holds for the build tested by a reused leader run.
+        let with_lent = async |lent: Value, maker: Value| {
+            let all = [
+                (format!("{RUNS}{RUN}"), json!({"reused": {"from": LEADER}})),
+                (format!("{RUNS}{LEADER}"), json!({"build": LENT})),
+                (format!("{BUILDS}{BUILD}"), json!({})),
+                (format!("{BUILDS}{LENT}"), lent),
+                (format!("{BUILDS}{MAKER}"), maker),
+            ];
+            let read = async |name: String| {
+                let found = all.iter().find(|(key, _)| *key == name);
+                Ok(found.unwrap_or_else(|| panic!("read {name}")).1.clone())
+            };
+            replaced(read, &pass(None)).await.unwrap()
+        };
+        assert_eq!(
+            with_lent(borrower("ask-b", LENT), fenced_maker.clone()).await,
+            None
+        );
+        let lent_same = with_lent(borrower("ask-a", MAKER), fenced_maker)
+            .await
+            .unwrap();
+        assert_eq!(lent_same, format!("build {MAKER} was replaced by {NEW}"));
     }
 
     #[tokio::test]

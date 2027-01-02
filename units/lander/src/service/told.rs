@@ -62,53 +62,24 @@ impl Lander {
         Ok(true)
     }
 
-    /// Write `doc.lander.judgement.<repo>.<pr>` under the repository lease and, only
-    /// when a new revision was written, publish `evt.lander.status`.
-    pub(super) async fn tell(
+    async fn tell_inner(
         &self,
-        lane: &mut Lane,
+        lane: Option<&mut Lane>,
         r: &Repo,
         s: &Settings,
         ask: &LandAsk,
         report: Report,
-    ) -> Result<bool> {
-        lane.note_stale(&ask.request, ask.pr, report.stale);
-        let wrote = {
-            let mut slot = r.slot.lock().await;
-            let journal = self.journal(&mut slot, &ask.repo, &s.figures).await?;
-            match journal.write_judgement(ask.pr, report.judgement).await {
-                Ok(wrote) => wrote.is_some(),
-                Err(e) => {
-                    if lease_lost(&e) {
-                        self.let_go(&ask.repo, &mut slot).await;
-                    }
-                    return Err(e);
-                }
-            }
-        };
-        if wrote {
-            self.publish_status(ask, &report.body).await?;
-        }
-        Ok(wrote)
-    }
-
-    /// Like [Self::tell], returning `Ok(None)` without writing when `ask` is no longer
-    /// in the queue.
-    pub(super) async fn tell_if_open(
-        &self,
-        lane: &mut Lane,
-        r: &Repo,
-        s: &Settings,
-        ask: &LandAsk,
-        report: Report,
+        require_open: bool,
     ) -> Result<Option<bool>> {
         let wrote = {
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &ask.repo, &s.figures).await?;
-            if !journal.queue().asks().contains(ask) {
+            if require_open && !journal.queue().asks().contains(ask) {
                 return Ok(None);
             }
-            lane.note_stale(&ask.request, ask.pr, report.stale);
+            if let Some(lane) = lane {
+                lane.note_stale(&ask.request, ask.pr, report.stale);
+            }
             match journal.write_judgement(ask.pr, report.judgement).await {
                 Ok(wrote) => wrote.is_some(),
                 Err(e) => {
@@ -125,6 +96,35 @@ impl Lander {
         Ok(Some(wrote))
     }
 
+    /// Write `doc.lander.judgement.<repo>.<pr>` under the repository lease and, only
+    /// when a new revision was written, publish `evt.lander.status`.
+    pub(super) async fn tell(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        ask: &LandAsk,
+        report: Report,
+    ) -> Result<bool> {
+        Ok(self
+            .tell_inner(Some(lane), r, s, ask, report, false)
+            .await?
+            .unwrap_or(false))
+    }
+
+    /// Like [Self::tell], returning `Ok(None)` without writing when `ask` is no longer
+    /// in the queue.
+    pub(super) async fn tell_if_open(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        ask: &LandAsk,
+        report: Report,
+    ) -> Result<Option<bool>> {
+        self.tell_inner(Some(lane), r, s, ask, report, true).await
+    }
+
     /// Write an override's judgement under the repository lease and publish its status
     /// when it changed.
     pub(super) async fn tell_override(
@@ -134,23 +134,10 @@ impl Lander {
         ask: &LandAsk,
         report: Report,
     ) -> Result<bool> {
-        let wrote = {
-            let mut slot = r.slot.lock().await;
-            let journal = self.journal(&mut slot, &ask.repo, &s.figures).await?;
-            match journal.write_judgement(ask.pr, report.judgement).await {
-                Ok(wrote) => wrote.is_some(),
-                Err(e) => {
-                    if lease_lost(&e) {
-                        self.let_go(&ask.repo, &mut slot).await;
-                    }
-                    return Err(e);
-                }
-            }
-        };
-        if wrote {
-            self.publish_status(ask, &report.body).await?;
-        }
-        Ok(wrote)
+        Ok(self
+            .tell_inner(None, r, s, ask, report, false)
+            .await?
+            .unwrap_or(false))
     }
 
     /// Leave out a minimum tier that no longer rests on what was judged, or for which that

@@ -1,0 +1,14 @@
+{
+  "at": "20270102T120000Z",
+  "limit": 6,
+  "in_hand": [
+    {
+      "repo": "demo",
+      "issue": 12
+    },
+    {
+      "repo": "demo",
+      "issue": 18
+    }
+  ]
+}

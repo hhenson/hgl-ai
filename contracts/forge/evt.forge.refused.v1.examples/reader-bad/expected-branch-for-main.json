@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "refused-main-7c1e",
+    "kind": "evt.forge.refused",
+    "v": 1,
+    "time": "20270102T101600Z",
+    "sender": "forge",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "head": "7d1f3b5a9c2e4f60718293a4b5c6d7e8f9012a3b"
+    }
+  },
+  "body": {
+    "ready": "ready-main-7c1e",
+    "cause": "branch",
+    "expected_branch": "main",
+    "to": "operator",
+    "line": "branch main is the main branch: push the work to a branch of the task"
+  }
+}

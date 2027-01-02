@@ -62,6 +62,7 @@ pub use load::one_minute_load;
 mod held;
 pub mod log;
 pub mod memory;
+pub mod monitor;
 pub mod nats;
 pub(crate) mod predecessor;
 pub mod relay;
