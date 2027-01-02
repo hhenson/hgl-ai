@@ -7,7 +7,36 @@
       "items": {
         "type": "string"
       },
-      "description": "The arguments after the command's name."
+      "description": "The arguments after the command's name. The operator's direct form is `set-branch TREE BRANCH --json`. The request-file form is `set-branch --request FILE --json`; its request supplies the same key and branch and may name the active user."
+    },
+    "request": {
+      "type": "object",
+      "description": "Added (hgl-ai#8865): the request-file form, for a service that holds the tree. key and branch are the direct form's arguments. With user, the command proceeds while exactly that user holds the tree and keeps the tree claim throughout the branch registration. Without user it keeps the old behavior and refuses any held tree as `in-use`; a different user is refused the same way. The user is never taken from result.error or result.holder text.",
+      "properties": {
+        "key": {
+          "type": "string",
+          "oneOf": [
+            {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(test|debug|gate))?)?$"
+            },
+            {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$"
+            }
+          ]
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "user": {
+          "$ref": "cmd.tree.free.v1.schema.json#/properties/request/properties/user"
+        }
+      },
+      "required": [
+        "key",
+        "branch"
+      ]
     },
     "exit": {
       "type": "integer",
@@ -19,7 +48,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.set-branch: `hgl-ai tree set-branch TREE BRANCH --json` (v2 SetBranchArgs): TREE is the task's tree's key, `<host>=<repo>=<issue>`, as make and list print it (or v2's tree_key `<host>.<seat>.<repo>-<issue>`, of a tree v2 made). Refused (code `not-clean`) on a tree that is not clean, with v2 Refresh::Blocked's reason. Level: the task's.",
+  "description": "cmd.tree.set-branch: `hgl-ai tree set-branch TREE BRANCH --json`, or `hgl-ai tree set-branch --request FILE --json` with an optional active `user` (hgl-ai#8865). From v2 SetBranchArgs: TREE is the task's tree's key, `<host>=<repo>=<issue>`, as make and list print it (or v2's tree_key `<host>.<seat>.<repo>-<issue>`, of a tree v2 made). BRANCH is the checkout's branch to register. Reader check: a request's key and branch equal the result's; the request-file form has no TREE or BRANCH argument. Refused (code `not-clean`) on a tree that is not clean, with v2 Refresh::Blocked's reason. `in-use` remains the refusal when no user was named or another user holds the tree; the named active holder alone may register the switched branch without freeing and reclaiming it. The branch checks and cleanliness checks are unchanged. Level: the task's.",
   "oneOf": [
     {
       "properties": {
@@ -81,6 +110,10 @@
               "type": "string",
               "minLength": 1,
               "description": "A short stable reason, such as `in-use`."
+            },
+            "holder": {
+              "$ref": "cmd.tree.free.v1.schema.json#/oneOf/1/properties/result/properties/holder",
+              "description": "Added (hgl-ai#8865): with `in-use`, the user that holds the tree where tree can name it. A reader compares the complete structured user with request.user and never parses `error`. Absent means the holder is unknown, not that the tree is free."
             },
             "id": {
               "type": "string",

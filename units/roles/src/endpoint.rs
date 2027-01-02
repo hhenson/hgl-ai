@@ -210,6 +210,13 @@ impl Endpoint {
             "text" => handler.text(&given::<texts::Wanted>(value)?)?,
             "read" | "list" | "send" => {
                 let line = relay::pass(bridge, handler.job, &name, &value).await?;
+                if let Some(ref reply) = line
+                    && handler.job.triage.is_some()
+                    && name == "send"
+                    && value["kind"] == relay::WRITE
+                {
+                    crate::triage::record_model_write(handler.job, &value["body"], reply);
+                }
                 if line.is_some() && handler.job.deputy() {
                     *read = Some((name, value));
                 }

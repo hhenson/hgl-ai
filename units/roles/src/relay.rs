@@ -181,6 +181,29 @@ pub async fn pass(
     own(bridge, operation, value).await
 }
 
+/// Parse the `value` of a `done` hub reply returned by the bridge relay (`{"ok": reply}`),
+/// or return a single-line error reason.
+pub(crate) fn reply_value(line: &[u8]) -> Result<Value, String> {
+    let reply: Value =
+        serde_json::from_slice(line).map_err(|_| "the answer is no JSON".to_owned())?;
+    if let Some(why) = reply["error"].as_str() {
+        return Err(single_line(why, 300));
+    }
+    let Some((_, parsed)) = hgl_ai_kit::Reply::of(&reply["ok"]) else {
+        return Err("the answer is no reply".into());
+    };
+    if parsed.state == hgl_ai_kit::State::Refused {
+        let why = parsed.with_reason().reason.unwrap_or_default();
+        return Err(single_line(&why, 300));
+    }
+    if parsed.state != hgl_ai_kit::State::Done {
+        return Err("the request did not finish".into());
+    }
+    parsed
+        .value
+        .ok_or_else(|| "the reply has no value".to_owned())
+}
+
 /// One operation of the role itself, which no row limits. The answer is as [`pass`] has it.
 pub async fn own(
     bridge: &Bridge,

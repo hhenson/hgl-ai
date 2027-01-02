@@ -1,0 +1,23 @@
+{
+  "rule": "other-family",
+  "path": "only",
+  "stage": "first",
+  "role": "review",
+  "last": true,
+  "accepts": {
+    "who": {},
+    "proof": ["key"],
+    "writers_count": false,
+    "wrote": {"unknown": "ledger unread"},
+    "family_not": [],
+    "seat_not": [],
+    "main": "any",
+    "carry": [],
+    "after": [],
+    "after_finding": {"known": null},
+    "early": []
+  },
+  "refused": [
+    {"seq": 39, "seat": "worker.review.demo.12", "cause": {"unknown": {"fact": "authors", "why": "ledger unread"}}}
+  ]
+}

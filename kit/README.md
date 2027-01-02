@@ -14,15 +14,17 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `files` | Unix. Private directories, and entries of an open directory by one name. No link is followed in the last component; the caller trusts the path before it. Also a bounded read, and a directory lock that a fork does not keep. |
 | `hub` | The trait, the envelope, a message with its place, a revision. |
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
+| `hub::monitor` | HTTP/1.0 reader for the hub's monitor port (`/varz`, `/jsz`), with a byte limit and `Content-Length` check. |
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `hub::relay` | The hub of a command in a control seat's turn: its bridge's relay. |
-| `contract` | `read`: a record by its contract, the schema check and then the type. `Contract` is such a type, and `Refused` names paths and rules and holds nothing of the record: no value, and `*` for a map's key. Also `Message::read`, `Doc::read` and `Draft::of`. `contract::schema` is the schema check, also under `testing::schema`. |
+| `contract` | `read`: a record by its contract, the schema check and then the type. `Contract` is such a type, `Open<E>` holds a known or unknown value of an open list, and `Refused` names paths and rules and holds nothing of the record: no value, and `*` for a map's key. Also `Message::read`, `Doc::read` and `Draft::of`. `contract::schema` is the schema check, also under `testing::schema`. `kit/gen` (`hgl-ai-kit-gen`) is the build-dependency that generates each unit's contract types from its `unit.toml`. |
 | `journal` | The lane of a unit's work, `doc.<unit>.lane.<key>`: state and effects in one write, each effect once. |
 | `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. `cancellation` reads and checks the lander's saved stop of one build. |
 | `rank` | Who goes first: a `Rank`, the class order and wait of the live rules, and one pure `key` to sort by. The caller decides what can start and counts the running gates. |
 | `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
 | `replaced` | Judge whether a build or a test run, or its reused source, was replaced or fenced (`ready_run`, `ready_rebuild`), with no hub read. Missing-record policy stays with the caller. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
+| `wait` | One `wait.v1` record for each open item: put, clear and list, the limits and the pure overdue rule. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `session` | Linux and macOS. Keep the child unreaped until `Session::cleanup` verifies its session empty. Dropping the guard also runs bounded cleanup. On macOS use `Session::cleanup_unreaped` if the leader exited before pinning. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
@@ -41,7 +43,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `windows` | Windows only. Pinned directories and file locks. `job` assigns a waiting worker to a private Job Object with a tree-wide commit limit and drains it before reuse. |
 | `sys` | A command line as data (`Cmd`), and `System`, which runs it or stands in for the host in a test. `RealSystem` is for Unix. `Within` sets a time limit that names its setting. |
 | `tiers` | `integration_items!`, which leaves the integration cases out of the normal harness. |
-| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied; `waits`, which fail where they do not end. |
+| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied; `waits`, which fail where they do not end and assert coverage of open items. |
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
 `env` and `body`; one it cannot read is acknowledged and stops nothing. `Message::from_value`
@@ -828,6 +830,15 @@ that write, so after a stop it is the same one that is sent again.
 - A closed lane's document stays until the hub has the acknowledgement of its messages, and
   the lanes that handed to it know that they did. `sweep` deletes it then: call it after
   the last acknowledgement, and for each closed lane at the start and from time to time.
+- In a `Service`, a unit that implements `Unit::lane` gives each message its lane key;
+  `None` keeps the unit's shared serial path. Keyed messages are appended to
+  `doc.<unit>.lane.<key>` and acknowledged immediately, and steps run through `Unit::step`
+  (defaulting to `Unit::handle` for messages) in EVT order up to `[kit] lanes_at_once`
+  (default `1`, from `1` to `64`). A held lane stops only itself and retries on `retry`;
+  while the shared lane is held no lane starts a step. `skip` and `unskip` act on a held
+  lane entry. At start the service lists `doc.<unit>.lane.` once to resume open lanes.
+  `health` includes a `lanes` check once lanes are used, failing when a lane is held and
+  warning above `[kit] lane_warn` (default `100`, reread on health).
 
 ## A service that starts beside the one it replaces
 

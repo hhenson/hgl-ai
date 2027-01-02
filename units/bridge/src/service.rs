@@ -246,7 +246,7 @@ pub(super) async fn serve(
             anyhow::bail!("the request service stopped")
         }
     }
-    locks.finishing = FileLock::try_exclusive(&finishing).unwrap_or_else(|error| {
+    locks.finishing = lock::try_exclusive(&finishing).unwrap_or_else(|error| {
         tracing::warn!("{FINISHING} cannot be taken: {error}");
         None
     });
@@ -893,7 +893,7 @@ impl Bridge {
                         .values()
                         .all(|s| s.done.is_none() && s.ends.is_empty())
                     && self.state.retirements.is_empty()
-                    && FileLock::is_free(&self.opts.data_dir.join(FINISHING))?
+                    && lock::is_free(&self.opts.data_dir.join(FINISHING))?
                 {
                     self.boot.name_in(&mut row["body"]);
                     row["body"]["outcome"] = json!("stopped");

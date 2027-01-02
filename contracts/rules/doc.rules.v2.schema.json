@@ -4106,7 +4106,7 @@
     },
     "lander": {
       "type": "object",
-      "description": "Added (hgl-ai#6694, hgl-ai#7605). Operating settings override the host file. The figures object applies to the whole service. Set a repository override with lander.<field>.<repo>, such as lander.batch.demo. Only the operator and the owner's channel after a tap may set these keys. The lander reads overrides at its next look, except group_conflict, which the coordinator reads at its next look. Missing entries in batch, compile_ahead and group_proof inherit service settings for that repository. Missing write_scoped inherits the service switch. Rules checks repository keys with is_repo (1 to 100 ASCII letters, digits, underscores or hyphens, with dots also allowed after the first character). For combination checks before publication, rules asks the active lander via req.lander.check-rules.v1 (hgl-ai#7662) with the current and proposed lander and flow sections. The lander compares both documents using the same active defaults and landed recipes. For each document it applies that document's train_repositories entries over the service's list to determine effective train membership. It returns reasons per affected repository. Compare the stored and proposed documents for both set and revert. Require an answer for each changed compile_ahead or group_proof entry whose proposed value is a whole entry or compile, or whose removal exposes a service default. Include every repository with a changed train_repositories entry in scope and require an answer, including for removal. This includes null and a revert that removes an override. Both modes require train membership. Require an answer if a flow edit adds or widens the set of repositories covered by any row with steps.land, unless the proposed document explicitly sets group_proof to full for every newly covered repository. Use the union of those rows' when.repo globs, with an absent condition covering every repository. An absent group_proof entry may inherit compile. If rules cannot establish coverage or the exemption from the documents alone, require an answer. Refuse a newly introduced fault with the repository and reason. Report known existing faults in the reply's warnings. Refuse a candidate edit requiring an answer if the check is unavailable or unanswered. Use each side's effective group proof to determine its producer requirement. When a changed group_proof.REPO becomes explicit full, ask unless the proposed document explicitly sets compile_ahead.REPO to off. Refuse this switch only for a fault listed as introduced. Give the repository and reason and say to set lander.compile_ahead.REPO to off first. Otherwise, with no answer, a refusal or an unavailable check, write full with a warning that compile ahead was not checked for that repository. Other changes in the same edit still need any required answer. Explicit off, batch, review_wait, write_scoped, figures, wide, recipe_wait, gate, hold_labels, write_version_five and group_conflict need no lander answer and remain writable during a fault. Rules still checks combinations visible in the document. The reader checks inherited values, including whether effective write_version_five permits empty hold_labels. Deploy the request and lander responder first, then the validating writer and lander readers before setting overrides.",
+      "description": "Added (hgl-ai#6694, hgl-ai#7605). Operating settings override the host file. The figures object applies to the whole service. Set a repository override with lander.<field>.<repo>, such as lander.batch.demo. Only the operator and the owner's channel after a tap may set these keys. The lander reads overrides at its next look, except group_conflict, which the coordinator reads at its next look. Missing entries in batch, compile_ahead and group_proof inherit service settings for that repository. Missing write_scoped inherits the service switch. Rules checks repository keys with is_repo (1 to 100 ASCII letters, digits, underscores or hyphens, with dots also allowed after the first character). For combination checks before publication, rules asks the active lander via req.lander.check-rules.v1 (hgl-ai#7662) with the current and proposed lander and flow sections. The lander compares both documents using the same active defaults and landed recipes. For each document it applies that document's train_repositories entries over the service's list to determine effective train membership. It returns reasons per affected repository. Compare the stored and proposed documents for both set and revert. Require an answer for each changed compile_ahead or group_proof entry whose proposed value is a whole entry or compile, or whose removal exposes a service default. Include every repository with a changed train_repositories entry in scope and require an answer, including for removal. This includes null and a revert that removes an override. Both modes require train membership. Require an answer if a flow edit adds or widens the set of repositories covered by any row with steps.land, unless the proposed document explicitly sets group_proof to full for every newly covered repository. Use the union of those rows' when.repo globs, with an absent condition covering every repository. An absent group_proof entry may inherit compile. If rules cannot establish coverage or the exemption from the documents alone, require an answer. Refuse a newly introduced fault with the repository and reason. Report known existing faults in the reply's warnings. Refuse a candidate edit requiring an answer if the check is unavailable or unanswered. Use each side's effective group proof to determine its producer requirement. When a changed group_proof.REPO becomes explicit full, ask unless the proposed document explicitly sets compile_ahead.REPO to off. Refuse this switch only for a fault listed as introduced. Give the repository and reason and say to set lander.compile_ahead.REPO to off first. Otherwise, with no answer, a refusal or an unavailable check, write full with a warning that compile ahead was not checked for that repository. Other changes in the same edit still need any required answer. Explicit off, batch, review_wait, write_scoped, figures, wide, recipe_wait, gate, hold_labels, wait_labels, write_version_five and group_conflict need no lander answer and remain writable during a fault. Rules still checks combinations visible in the document. The reader checks inherited values, including whether effective write_version_five permits empty hold_labels. Deploy the request and lander responder first, then the validating writer and lander readers before setting overrides.",
       "properties": {
         "review_wait": {
           "type": "object",
@@ -4132,7 +4132,10 @@
             "refusal_retry_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "retry_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "recheck_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "train_reads": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Independent pull reads in flight during train formation. Default 4."},
+            "not_ready_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "How long stale evidence or a tier shortfall may block a landing before health warns. Default 900."},
             "ask_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+            "repository_rounds": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Maximum number of repository rounds running together. Default 4."},
             "gates_ahead": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "trains": {"type": "integer", "minimum": 0, "maximum": 4294967295},
             "train_recheck_seconds": {"type": "integer", "minimum": 0, "maximum": 4294967295},
@@ -4193,6 +4196,11 @@
         "hold_labels": {
           "type": "object",
           "description": "By repository. No blank labels. An empty list is allowed only when the effective write_version_five is true. It cannot prove no-hold.",
+          "additionalProperties": {"type": "array", "items": {"type": "string", "pattern": "\\S", "minLength": 1, "maxLength": 100}}
+        },
+        "wait_labels": {
+          "type": "object",
+          "description": "By repository. Labels that keep a new gate from starting where no-hold is required, while a gate already under way still lands. Default empty. An empty list is allowed. No blank labels. A label also in hold_labels stays a hold.",
           "additionalProperties": {"type": "array", "items": {"type": "string", "pattern": "\\S", "minLength": 1, "maxLength": 100}}
         },
         "write_version_five": {
@@ -4533,6 +4541,7 @@
             "inspect_every_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "inspect_once_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "ready_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+            "takeover_seconds": {"type": "integer", "minimum": 1, "maximum": 86400, "description": "How long a healthy process may stand by until the old one hands over. Default 10800."},
             "ask_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "command_health_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
             "reboot_seconds": {"type": "integer", "minimum": 1, "maximum": 4294967295},
@@ -4852,7 +4861,7 @@
     },
     "state": {
       "type": "object",
-      "description": "Projection history, lag, parallel reads and rebuild budgets. Defaults are 50 usual durations, 250 beside reads per second and 8 rebuild attempts.",
+      "description": "Projection history, lag, parallel reads and rebuild budgets. Defaults are 50 usual durations, 1,000 beside reads per second and 8 rebuild attempts.",
       "properties": {
         "usual_durations": {"type": "integer", "minimum": 1, "maximum": 50},
         "beside_reads_per_second": {"type": "integer", "minimum": 1, "maximum": 10000},
@@ -4871,7 +4880,10 @@
         "usual_bytes": {"type": "integer", "minimum": 1024, "maximum": 1114112, "description": "Byte budget per repository's usual-duration document, including reserved space for other fields. Default 524288."},
         "index_move": {"type": "boolean", "description": "Added (hgl-ai#8072): whether state moves old events out of its index into the archive's parts. Turned off, it moves no more after the part in hand. Default false."},
         "index_events": {"type": "integer", "minimum": 1000, "maximum": 4294967295, "description": "Added (hgl-ai#8072): the newest events that stay in the index. Older ones may move. Default 50000."},
-        "index_moves_per_second": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Added (hgl-ai#8072): the most events that state moves out of the index in a second. Default 200."}
+        "index_moves_per_second": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Added (hgl-ai#8072): the most events that state moves out of the index in a second. Default 200."},
+        "picture_bytes": {"type": "integer", "minimum": 1048576, "maximum": 1099511627776, "description": "Maximum bytes of one saved picture as stored, its points included. Above it the oldest points are left out; the picture itself is saved whatever its size. Default 1073741824."},
+        "save_events": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Events between two picture saves. Default 1000."},
+        "save_minutes": {"type": "integer", "minimum": 0, "maximum": 1440, "description": "Minimum minutes between two picture saves of one process; 0 removes the limit. Default 10."}
       }
     },
     "tree": {

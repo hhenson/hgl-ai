@@ -1221,7 +1221,6 @@ install	owner.snapshot.accept	none	service	no	rights: administrator provisioning
 install	owner.snapshot.dir	snapshots()	service	no	rights: local account or filesystem access	install/owner:Snapshot
 install	owner.step_wait	10m	service	no	move: installation limits #7620	install/owner:Plan
 install	owner/sudo.ANSWER	1 << 20	constant	no	move: operating limit #7620	install/owner/sudo:ANSWER
-install	owner/window.ROUNDS	4	constant	no	move: operating limit #7620	install/owner/window:ROUNDS
 install	pair.CLOCK_STEP	Duration::from_millis(10)	constant	no	move: operating limit #7620	install/pair:CLOCK_STEP
 install	pair.LANDER_STOP	3660	constant	no	move: operating limit #7620	install/pair:LANDER_STOP
 install	pair/command.ANSWER	128 * 1024	constant	no	move: operating limit #7620	install/pair/command:ANSWER
@@ -1338,33 +1337,6 @@ install	stage.worker.user	required	service	no	rights: forge access	install/worke
 install	stage.worker.writes	required	service	no	rights: forge access	install/worker:Worker
 install	sys.TIME_LIMIT	Duration::from_secs(60)	constant	no	move: operating limit #7620	install/sys:TIME_LIMIT
 install	weight.LIMIT	16 * 1024	constant	no	move: operating limit #7620	install/weight:LIMIT
-install	window.WINDOWS	50	constant	no	move: operating limit #7620	install/window:WINDOWS
-install	window.keep	empty	service	no	rights: administrator provisioning	install/owner/window:File
-install	window.landing	required	service	no	rights: trusted code or destination	install/owner/window:File
-install	window.repository	required	service	no	rights: administrator provisioning	install/owner/window:File
-install	window.v2	required	service	no	rights: administrator provisioning	install/owner/window:File
-install	window.v2.api_base	none	service	no	rights: trusted code or destination	install/owner/window:V2
-install	window.v2.check	required	service	no	rights: administrator provisioning	install/owner/window:V2
-install	window.v2.hub	required	service	no	hub: bootstrap address and credential	install/owner/window:V2
-install	window.v2.principal	required	service	no	rights: administrator provisioning	install/owner/window:V2
-install	window.v2.runners	required	service	no	rights: administrator provisioning	install/owner/window:V2
-install	window.v2.runners.*.starts	none	service	no	rights: administrator provisioning	install/owner/window:Unit
-install	window.v2.runners.*.unit	required	service	no	rights: administrator provisioning	install/owner/window:Unit
-install	window.v2.runners.*.user	none	service	no	rights: local account or filesystem access	install/owner/window:Unit
-install	window.v2.scripts	required	service	no	rights: administrator provisioning	install/owner/window:V2
-install	window.v2.settings	required	service	no	rights: administrator provisioning	install/owner/window:V2
-install	window.v2.status_head	none	service	no	rights: administrator provisioning	install/owner/window:V2
-install	window.v2.status_writer	type default	service	no	rights: administrator provisioning	install/owner/window:V2
-install	window.v2.statuses	empty	service	no	rights: administrator provisioning	install/owner/window:V2
-install	window.v2.stopped	required	service	no	rights: administrator provisioning	install/owner/window:V2
-install	window.v2.stopped.*.starts	none	service	no	rights: administrator provisioning	install/owner/window:Unit
-install	window.v2.stopped.*.unit	required	service	no	rights: administrator provisioning	install/owner/window:Unit
-install	window.v2.stopped.*.user	none	service	no	rights: local account or filesystem access	install/owner/window:Unit
-install	window.v2.user	required	service	no	rights: local account or filesystem access	install/owner/window:V2
-install	window.v3	type default	service	no	rights: administrator provisioning	install/owner/window:File
-install	window.v3.status_head	none	service	no	rights: administrator provisioning	install/owner/window:V3
-install	window.v3.status_writer	type default	service	no	rights: administrator provisioning	install/owner/window:V3
-install	window.v3.statuses	empty	service	no	rights: administrator provisioning	install/owner/window:V3
 kit	alive_every	60s	service	file	move: shared timing #7665	kit/service/alive:Every
 kit	hub.credential	required	service	no	hub: bootstrap address and credential	kit/settings:HubSettings
 kit	hub.url	required	service	no	hub: bootstrap address and credential	kit/settings:HubSettings
@@ -2174,7 +2146,6 @@ slack	timezone	UTC	service	no	move: service policy #7627	slack/settings:Slack
 slack	user	required	service	no	rights: workspace identity and recipients	slack/settings:Slack
 slack	way.WAIT	Duration::minutes(5)	constant	no	move: operating limit #7627	slack/way:WAIT
 slack	web.TIMEOUT	Duration::from_secs(10)	constant	no	move: operating limit #7627	slack/web:TIMEOUT
-state	beside_reads_per_second	250	service	no	move: service policy #7628	state/program:Settings
 state	days.BYTES	512 * 1024	constant	no	move: operating limit #7628	state/days:BYTES
 state	days.HEAD	1024	constant	no	move: operating limit #7628	state/days:HEAD
 state	days.KEPT_DAYS	14	constant	no	move: operating limit #7628	state/days:KEPT_DAYS

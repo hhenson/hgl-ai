@@ -75,7 +75,9 @@ case "$2" in
     system/org.hgl-ai.v3.bridge) [ ! -d "${HOME%/*}/units/bridge" ] || exit 113 ;;
     *) exit 1 ;;
 esac
-if [ -e "$HOME/queue-bridge/ready" ]; then echo 'state = running'; else echo 'state = not running'; fi
+if [ -e "$HOME/spawn-scheduled" ]; then echo 'state = spawn scheduled'
+elif [ -e "$HOME/queue-bridge/ready" ]; then echo 'state = running'
+else echo 'state = not running'; fi
 EOF
 cat >"$b/tools/ps" <<'EOF'
 #!/bin/sh
@@ -294,14 +296,51 @@ jq -e --arg u "$(id -un)" --slurpfile r "$b/usage" '
     . == ($r[0] | {host,login,runtime,account,user:$u})' "$b/reading" >/dev/null
 echo "PASS seat-codex usage, all 5h and week, seat reading"
 # Roll to a different build of the adaptor at the same commit.
+cp "$seat/host.toml" "$b/host-before"
+cp "$seat/.host-generation" "$b/gen-before"
+cp "$seat/bin/seat-codex" "$b/codex-before"
 cargo build --locked -j "${JOBS:-4}" --manifest-path units/seat-codex/Cargo.toml --bins
 cp "$CARGO_TARGET_DIR/debug/seat-codex" "$set_/seat/bin/"
 (cd "$set_/seat" && find COMMIT VERSIONS bin manifests -type f | LC_ALL=C sort | xargs shasum -a 256 >SHA256SUMS)
 build pack "$set_" >"$b/next.tar"
 mac put set next <"$b/next.tar"
+echo "STEP roll seat-codex to next"
 account codex codex-host-1 add "$kit/sets/next" >"$b/roll"
 cmp "$seat/bin/seat-codex" "$CARGO_TARGET_DIR/debug/seat-codex"
+cmp "$seat/.local/bin/v3/bin/seat-codex" "$CARGO_TARGET_DIR/debug/seat-codex"
 grep -q 'already registered' "$b/roll"
+! cmp -s "$b/host-before" "$seat/host.toml"
+! cmp -s "$b/gen-before" "$seat/.host-generation"
+cmp "$seat/host.toml" "$seat/.host-recorded"
+host_file() { env -i HOME="$seat" PATH=/usr/bin:/bin "$kit/sets/next/bin/install" install host-file "$@"; }
+# A way back that restores host.toml alone leaves drift; host-file shows and restores it.
+echo "STEP way back with host.toml alone (expect drift and host-file --restore)"
+install -m 600 "$b/host-before" "$seat/host.toml"
+refuses account codex codex-host-1 add "$kit/sets/next"
+grep -q 'unexplained host file drift' "$b/refused"
+host_file >"$b/host-file"
+grep -qx 'host file drift: use --accept REASON or --restore REASON' "$b/host-file"
+host_file --restore 'restore recorded stage' >"$b/repaired"
+grep -q '^restored host file ' "$b/repaired"
+host_file >"$b/host-file"
+grep -qx 'host file matches its generation' "$b/host-file"
+echo "STEP re-stage after host-file --restore"
+account codex codex-host-1 add "$kit/sets/next" >"$b/after-restore"
+cmp "$seat/host.toml" "$seat/.host-recorded"
+# A way back that restores the host file, its generation and every pinned copy stages again.
+echo "STEP way back with host.toml, .host-generation and both seat-codex copies"
+install -m 700 "$b/codex-before" "$seat/bin/seat-codex"
+install -m 700 "$b/codex-before" "$seat/.local/bin/v3/bin/seat-codex"
+install -m 600 "$b/host-before" "$seat/host.toml"
+install -m 600 "$b/gen-before" "$seat/.host-generation"
+host_file >"$b/host-file"
+grep -qx 'host file matches its generation' "$b/host-file"
+echo "STEP re-stage after full way back"
+account codex codex-host-1 add "$kit/sets/next" >"$b/after-back"
+cmp "$seat/bin/seat-codex" "$CARGO_TARGET_DIR/debug/seat-codex"
+cmp "$seat/.local/bin/v3/bin/seat-codex" "$CARGO_TARGET_DIR/debug/seat-codex"
+cmp "$seat/host.toml" "$seat/.host-recorded"
+echo "PASS way back with host file and generation restored together, drift restore and re-stage"
 clients
 for name in agy-host-1 codex-host-1 codex-another; do
     [ -f "$seat/bridge/logins/$name.toml" ]
@@ -313,7 +352,14 @@ touch "$seat/turn"
 refuses mac stop
 [ -f "$seat/queue-bridge/ready" ]
 rm "$seat/turn"
-echo "PASS Mac build, pack, put, check, stage, Agy and two Codex sign-ins and roll"
+touch "$seat/spawn-scheduled"
+( STOP_SECONDS=0 mac stop ) >"$b/stopped"
+[ ! -e "$seat/queue-bridge/ready" ]
+grep -qx 'bridge stopped (launch job spawn scheduled)' "$b/stopped"
+rm "$seat/spawn-scheduled"
+mac start >"$b/started"
+grep -qx 'bridge running (123)' "$b/started"
+echo "PASS Mac build, pack, put, check, stage, Agy and two Codex sign-ins, roll and stop"
 
 # cap cannot apply a second Seatbelt profile inside an existing seat. Only
 # accept inherited confinement when explicitly requested and proven by cap.

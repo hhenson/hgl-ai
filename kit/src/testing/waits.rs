@@ -12,6 +12,8 @@
 //!
 //! Paused time takes no account of a thread of the test's own or of another process. A wait for
 //! one of these can fail too early, so it is no wait for this module.
+//!
+//! [`assert_covered`] instead checks the `wait.v1` records of a test's open items.
 
 use std::cell::Cell;
 use std::future::Future;
@@ -25,6 +27,30 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 
 use crate::hub::{Doc, Revisions};
+use crate::wait::Item;
+
+/// Assert that each open item has exactly one record and that its `until` is after now.
+pub async fn assert_covered(hub: &dyn crate::Hub, unit: &str, open: &[Item]) {
+    let waits = crate::wait::list(hub, unit, 32).await.unwrap();
+    let now = hub.clock().now();
+    assert_eq!(
+        waits.len(),
+        open.len(),
+        "wait records do not cover open items"
+    );
+    for item in open {
+        let records: Vec<_> = waits.iter().filter(|wait| &wait.item == item).collect();
+        assert_eq!(
+            records.len(),
+            1,
+            "open item {item:?} has not exactly one wait"
+        );
+        assert!(
+            records[0].until > now,
+            "wait of {item:?} is not in the future"
+        );
+    }
+}
 
 /// How far Tokio's time may go in one wait: more than a wait of a test needs.
 pub const PAUSED: Duration = Duration::from_secs(24 * 60 * 60);
@@ -389,6 +415,7 @@ mod tests {
     use tokio::time::advance;
 
     use super::*;
+    use crate::Clock;
     use crate::hub::Hub;
     use crate::hub::memory::{MemoryClient, MemoryHub};
 
@@ -694,5 +721,42 @@ mod tests {
         let said = failure(ends("the lock", pending::<()>())).await;
         assert!(said.contains("the wait for \"the lock\""), "{said}");
         assert_eq!(ends("a value", async { 3 }).await, 3);
+    }
+
+    #[tokio::test]
+    async fn coverage_requires_one_future_record_for_each_open_item() {
+        use crate::wait::{Debtor, Then, Wait, put};
+
+        let (memory, clock) = MemoryHub::scripted();
+        let hub = memory.connect("demo");
+        let item = Item::Task {
+            repo: "demo".into(),
+            issue: 12,
+        };
+        let open = [item.clone()];
+        let said = failure(assert_covered(&hub, "demo", &open)).await;
+        assert!(said.contains("do not cover"), "{said}");
+
+        let wait = Wait {
+            item,
+            on: "review".into(),
+            says: "The reviewer owes a verdict.".into(),
+            owed_by: Debtor::Owner,
+            since: clock.now(),
+            until: clock.now() + chrono::Duration::minutes(1),
+            then: Then::Alarm,
+            tries: 0,
+            way: None,
+        };
+        put(&hub, "demo", &wait).await.unwrap();
+        assert_covered(&hub, "demo", &open).await;
+
+        let late = Wait {
+            until: clock.now(),
+            ..wait
+        };
+        put(&hub, "demo", &late).await.unwrap();
+        let said = failure(assert_covered(&hub, "demo", &open)).await;
+        assert!(said.contains("not in the future"), "{said}");
     }
 }

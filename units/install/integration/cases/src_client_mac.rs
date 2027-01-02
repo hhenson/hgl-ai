@@ -552,6 +552,80 @@ echo confined
     }
 
     #[test]
+    fn a_host_file_way_back_can_be_repaired_and_staged_again() -> Result<()> {
+        let f = Fixture::new(SEAT_DIRS)?;
+        let layout = crate::hub::contracts()?;
+        let adaptor = f.table("seat-claude", "#!/bin/sh\nexit 0\n", "")?;
+        f.stage(&layout, &adaptor, true)?;
+        let file = f.home.path.join("host.toml");
+        let first = fs::read_to_string(&file)?;
+        let replacement = f.table("seat-claude", "#!/bin/sh\nexit 1\n", "replace=true\n")?;
+        f.stage(&layout, &replacement, true)?;
+        let second = fs::read_to_string(&file)?;
+        let recorded = f.home.path.join(".host-recorded");
+        assert_eq!(fs::read_to_string(&recorded)?, second);
+        assert!(!second.contains("next ="), "{second}");
+
+        // Play a way back that puts the old host file there without its generation.
+        put(&file, &first, 0o600)?;
+        let why = f
+            .home
+            .open()
+            .err()
+            .context("drift was accepted")?
+            .to_string();
+        assert!(why.contains("unexplained host file drift"), "{why}");
+        let mut repair = Host::repair_at(f.home.path.clone(), true)?;
+        crate::MESSAGES.set(Some(vec![]));
+        repair.show_host_file()?;
+        assert_eq!(
+            crate::MESSAGES.take().unwrap().last().unwrap(),
+            "host file drift: use --accept REASON or --restore REASON"
+        );
+        repair.repair_host_file(HostRepair::Restore, "restore the recorded stage")?;
+        crate::MESSAGES.set(Some(vec![]));
+        repair.show_host_file()?;
+        assert_eq!(
+            crate::MESSAGES.take().unwrap().last().unwrap(),
+            "host file matches its generation"
+        );
+        drop(repair);
+        assert_eq!(fs::read_to_string(&file)?, second);
+        f.home.open()?;
+        f.stage(&layout, "[bridge.tuning]\nquiet_beats=4\n", true)?;
+
+        let journal = f.home.path.join(".host-generation");
+        let before = fs::read_to_string(&journal)?;
+        put(&file, "not = [\n", 0o600)?;
+        let mut repair = Host::repair_at(f.home.path.clone(), true)?;
+        assert!(
+            repair
+                .repair_host_file(HostRepair::Accept, "accept malformed input")
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&journal)?, before);
+        repair.repair_host_file(HostRepair::Restore, "restore valid recorded input")?;
+        drop(repair);
+        f.home.open()?;
+
+        let current = fs::read_to_string(&file)? + "# Reviewed by the operator.\n";
+        put(&file, &current, 0o600)?;
+        let mut repair = Host::repair_at(f.home.path.clone(), true)?;
+        repair.repair_host_file(HostRepair::Accept, "keep the reviewed comment")?;
+        crate::MESSAGES.set(Some(vec![]));
+        repair.show_host_file()?;
+        assert_eq!(
+            crate::MESSAGES.take().unwrap().last().unwrap(),
+            "host file matches its generation"
+        );
+        drop(repair);
+        assert_eq!(fs::read_to_string(&recorded)?, current);
+        assert_eq!(fs::read_to_string(&journal)?, digest(current.as_bytes()));
+        f.home.open()?;
+        f.stage(&layout, "[bridge.tuning]\nquiet_beats=5\n", true)
+    }
+
+    #[test]
     fn neither_home_takes_what_belongs_to_the_other() -> Result<()> {
         let (build, seat) = (Fixture::new(BUILD_DIRS)?, Fixture::new(SEAT_DIRS)?);
         let layout = crate::hub::workers(true)?;

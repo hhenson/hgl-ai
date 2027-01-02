@@ -1,0 +1,24 @@
+{
+  "rule": "two-stages",
+  "path": "first-then-final",
+  "stage": "final",
+  "role": "review-final",
+  "last": true,
+  "accepts": {
+    "who": {},
+    "proof": ["bridge"],
+    "writers_count": true,
+    "wrote": {"known": ["gpt"]},
+    "family_not": [],
+    "seat_not": [],
+    "main": "any",
+    "carry": [],
+    "after": [{"stage": "first", "seq": 41}],
+    "after_finding": {"known": 50},
+    "early": []
+  },
+  "refused": [
+    {"seq": 40, "seat": "worker.review.demo.12", "cause": {"order": {"seq": 40, "after": {"stage": "first", "seq": 41}}}},
+    {"seq": 45, "seat": "worker.review.demo.12", "cause": {"finding": {"seq": 45, "finding": 50}}}
+  ]
+}

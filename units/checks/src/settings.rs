@@ -115,6 +115,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Dis
     let mut calls = Calls {
         targets: records::Targets::ALL,
         matched: &mut matched,
+        path: String::new(),
         scope: String::new(),
         manual: &manual,
         pending: Vec::new(),
@@ -157,6 +158,7 @@ fn discover(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<Dis
         }
         calls.targets = targets[&path].with(&file.attrs);
         calls.actual.module(&module, &file.attrs, calls.out);
+        calls.path = path;
         calls.scope = module;
         calls.visit_file(&file);
     }
@@ -1533,5 +1535,31 @@ mod tests {
                 .iter()
                 .any(|f| f.message.contains("Count field other "))
         );
+    }
+
+    #[test]
+    fn unresolved_call_keys_are_refused_unless_module_is_registered() {
+        let source = r#"
+            fn read(key: &str) {
+                Every::new(file, key, 1, 5);
+                Every::new(file, &key, 1, 5);
+                Count::new(file, concat!("a", "b"), 1, 5);
+            }
+            #[cfg(test)]
+            fn in_tests(key: &str) {
+                Every::new(file, key, 1, 5);
+            }
+        "#;
+        let result = registered("", source, "");
+        assert_eq!(result.len(), 3, "{result:?}");
+        assert!(result.iter().all(|f| !f.advisory && f.rule == RULE));
+        assert!(result.iter().all(|f| f.file == "units/demo/src/main.rs"));
+
+        let manual_source = format!(
+            "//! setting hint ok: 1 | no | move: registered manual reader\n\
+             fn manual() {{ hint(\"ok\", 1); }}\n{source}"
+        );
+        let manual = registered("demo/main:@\t-", &manual_source, "");
+        assert!(manual.is_empty(), "{manual:?}");
     }
 }

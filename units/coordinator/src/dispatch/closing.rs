@@ -831,8 +831,13 @@ impl Handling<'_> {
         if let Some(silent) = silent {
             self.bind_later(hub, task, at, silent.into()).await?;
         }
-        self.route_reviews(hub, at, Look::waiting(), None, None)
-            .await?;
+        let look = Look::waiting().touched(BTreeSet::from([
+            touch::Key::Hand,
+            touch::Key::Cap(task.repo.clone()),
+            touch::item(task),
+            touch::Key::Fold(task.clone()),
+        ]));
+        self.route_reviews(hub, at, look, None, None).await?;
         Box::pin(self.wake_waiting(hub, Some(task), at)).await?;
         Box::pin(self.fill_room(hub, at, false)).await?;
         Ok(Ok(set_aside))

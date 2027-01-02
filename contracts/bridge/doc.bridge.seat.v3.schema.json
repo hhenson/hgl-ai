@@ -92,7 +92,7 @@
             "pattern": "^[A-Za-z0-9_-]{1,160}$",
             "description": "A note's envelope id."
           },
-          "description": "Added: every note the turn admitted, written before it starts, so a restart failure names them (evt.bridge.turn notes). Empty only for a turn with no note: a probe, a round end alone, and a turn that the `ready` override started (`override` then names its request)."
+          "description": "Added: every note the turn admitted, written before it starts, so a restart failure names them (evt.bridge.turn notes). Empty only for a turn with no note: a probe, a round end alone, a turn that the `ready` override started (`override` then names its request), and a wrong-branch Ready mend (`mend` then names its refusal)."
         },
         "matched": {
           "type": "object",
@@ -231,6 +231,11 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,160}$",
           "description": "Added (card): the envelope id of the `ready` override request that started the turn, where it has no note."
+        },
+        "mend": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "Added (hgl-ai#8865): the envelope id of the evt.forge.refused whose expected_branch started this no-model wrong-branch Ready mend through cmd.roles.turn.v5. Present only where notes is empty and override is absent. The bridge writes it before starting the turn and preserves it in the ended turn, so a restart cannot start the same mend again and the coordinator can route a failed mend to the controller without an AI turn."
         },
         "flow": {
           "$ref": "../roles/evt.roles.ready.v1.schema.json#/properties/rule",
