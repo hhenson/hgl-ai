@@ -1,0 +1,24 @@
+{
+  "args": [
+    "8G",
+    "--",
+    "cargo",
+    "test"
+  ],
+  "exit": 143,
+  "lines": [],
+  "result": {
+    "cap": "result",
+    "status": 143,
+    "command_status": 143,
+    "admitted": true,
+    "waited_ms": 500,
+    "method": "scope",
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": true,
+    "killed": false,
+    "forwarded": true,
+    "text": "hgl-ai cap: stopped (exit status 143)"
+  }
+}

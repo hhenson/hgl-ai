@@ -202,6 +202,7 @@ impl Unit for Builder {
                 checks.extend(self.jobs.placement_check());
             }
             checks.extend(self.jobs.left_check());
+            checks.extend(self.jobs.kept_records_check());
             checks.push(self.jobs.authors_check(ctx.hub.clock().now()));
             checks
         }
@@ -344,6 +345,7 @@ pub struct Worker {
     /// [`Worker::on_checkout`].
     checkouts: Arc<tokio::sync::RwLock<()>>,
     kept: Arc<owner::Kept>,
+    refusals: Arc<stalls::Refusals>,
     cleanup_warnings: Arc<Mutex<[Option<String>; 3]>>,
     /// The builds that this process runs, for the others of this host.
     live: Arc<crate::live::Live>,
@@ -433,6 +435,7 @@ impl Worker {
             cleanup: Default::default(),
             checkouts: Default::default(),
             kept: Default::default(),
+            refusals: Default::default(),
             cleanup_warnings: Default::default(),
             admits: Default::default(),
             signs: Default::default(),
