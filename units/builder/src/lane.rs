@@ -47,8 +47,7 @@ use crate::{
         local::Local,
         ssh::{Conn, Dialect, Ssh},
     },
-    request,
-    turn::Turn,
+    rank, request,
 };
 use anyhow::{Context, Result, bail, ensure};
 pub use checks::Landed;
@@ -101,6 +100,9 @@ pub struct Settings {
     /// first 12 digits of it: the way past one that cannot judge (hgl-ai#4453).
     #[serde(default)]
     pub checks_skip: Vec<String>,
+    /// setting: rights: exact repository whose builds run generated checks and reviewed plans
+    #[serde(default)]
+    pub judge_repository: Option<String>,
     // Optional read-only Git object stores on the executor, by repository.
     #[serde(default)]
     pub placement_sources: BTreeMap<String, String>,
@@ -116,6 +118,12 @@ pub struct Settings {
     pub waits: crate::waits::Live,
 }
 impl Settings {
+    /// Whether `repo` is the configured repository whose builds run generated
+    /// checks, target verification and reviewed first-unit plans.
+    pub(crate) fn is_judge(&self, repo: &str) -> bool {
+        self.judge_repository.as_deref() == Some(repo)
+    }
+
     /// The directory of the recipes that `recipe activate` installed for `repo`. A unit
     /// can have the same name in two repositories. `=` is in no unit's name.
     pub(crate) fn installed_recipes(&self, repo: &str) -> PathBuf {
@@ -420,6 +428,12 @@ impl Lane {
             cfg.checks_skip.iter().all(|v| (12..=40).contains(&v.len())
                 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
             "checks_skip takes commits, each with 12 to 40 lowercase hex digits"
+        );
+        ensure!(
+            cfg.judge_repository
+                .as_deref()
+                .is_none_or(hgl_ai_kit::hub::is_repo),
+            "invalid judge_repository"
         );
         fs::create_dir_all(&cfg.root)?;
         let mut arch = std::env::consts::ARCH.to_owned();

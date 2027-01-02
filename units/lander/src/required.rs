@@ -3,7 +3,7 @@
 //! rows and the installed `checks`, again at each check of an attempt. No ask,
 //! label or result adds a target or takes one away.
 use crate::{
-    git::{GitWorkspace, MOST_LIST, small_enough},
+    git::{GitWorkspace, MOST_LIST, SURE_BATCH, small_enough},
     journal::{GateUnit, platforms},
     landing::Staged,
     libs::{LibGraph, either_lib, only_own_user_change},
@@ -384,6 +384,25 @@ fn extra_library_targets(
     extra
 }
 
+/// Values sent in `base` and `tree` to `checks change` for one diff entry.
+/// For `M`, equal or missing texts (e.g. a mode-only change) fall back to distinct
+/// placeholders so `checks change` still sees the path as changed.
+fn confirm_pair<'a>(
+    status: &str,
+    before: Option<&'a str>,
+    after: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    match status {
+        "A" => (None, Some(after.unwrap_or("after"))),
+        "D" => (Some(before.unwrap_or("before")), None),
+        "M" => match (before, after) {
+            (Some(b), Some(a)) if b != a => (Some(b), Some(a)),
+            _ => (Some("before"), Some("after")),
+        },
+        _ => (Some("before"), Some("after")),
+    }
+}
+
 impl Source<'_> {
     /// The combined review scope can hide a different primary on one
     /// side of the merge, in particular a lock file in a kit refresh.
@@ -694,7 +713,10 @@ impl Source<'_> {
         let mut lib_texts: BTreeMap<(bool, &str), String> = BTreeMap::new();
         if !lib_specs.is_empty() {
             let names: Vec<String> = lib_specs.iter().map(|(_, _, spec)| spec.clone()).collect();
-            let texts = self.ws.texts(&names).await?;
+            let mut texts = Vec::with_capacity(names.len());
+            for group in names.chunks(SURE_BATCH) {
+                texts.extend(self.ws.texts(group).await?);
+            }
             for ((is_after, path, _), text) in lib_specs.into_iter().zip(texts) {
                 if let Some(text) = text {
                     lib_texts.insert((is_after, path), text);
@@ -705,16 +727,13 @@ impl Source<'_> {
         let mut areas = BTreeSet::new();
         let mut paths = BTreeSet::new();
         for (status, path) in entries {
-            if status != "A" {
-                let text = lib_texts
-                    .get(&(false, path.as_str()))
-                    .map_or("before", String::as_str);
+            let before = lib_texts.get(&(false, path.as_str())).map(String::as_str);
+            let after = lib_texts.get(&(true, path.as_str())).map(String::as_str);
+            let (base_val, tree_val) = confirm_pair(status, before, after);
+            if let Some(text) = base_val {
                 base[path.as_str()] = text.into();
             }
-            if status != "D" {
-                let text = lib_texts
-                    .get(&(true, path.as_str()))
-                    .map_or("after", String::as_str);
+            if let Some(text) = tree_val {
                 tree[path.as_str()] = text.into();
             }
             areas.insert(area(path));
@@ -1088,6 +1107,31 @@ mod tests {
         assert_eq!(
             extra_library_targets("capcall", true, &set(&["recipe"]), &main_two, &merge_two),
             set(&["checks", "cli", "recipe"])
+        );
+    }
+
+    #[test]
+    fn confirm_pair_keeps_mode_only_lib_manifest_visible_to_checks() {
+        let same = "name='recipe'\n";
+        assert_eq!(
+            confirm_pair("M", Some(same), Some(same)),
+            (Some("before"), Some("after"))
+        );
+        assert_eq!(
+            confirm_pair("M", Some("a"), Some("b")),
+            (Some("a"), Some("b"))
+        );
+        assert_eq!(
+            confirm_pair("M", Some("a"), None),
+            (Some("before"), Some("after"))
+        );
+        assert_eq!(confirm_pair("A", None, Some("a")), (None, Some("a")));
+        assert_eq!(confirm_pair("A", None, None), (None, Some("after")));
+        assert_eq!(confirm_pair("D", Some("a"), None), (Some("a"), None));
+        assert_eq!(confirm_pair("D", None, None), (Some("before"), None));
+        assert_eq!(
+            confirm_pair("T", Some(same), Some(same)),
+            (Some("before"), Some("after"))
         );
     }
 }

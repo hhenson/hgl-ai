@@ -865,7 +865,10 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
     let step = "coordinator override step hgl-ai#66 assign --reason now --id ov-1";
     let aside = "  set aside: tasks in hand: 1 of 1 (hgl-ai#2385)\n";
     assert_eq!(ask(step).await, (0, format!("done ov-1\n{aside}")));
+    // The repeated answer carries the list, so its record need not be readable.
+    p.hub.reads("operator", &["doc.rules.>".into()]);
     assert_eq!(ask(step).await, (0, format!("done before ov-1\n{aside}")));
+    assert!(p.hub.refused_reads().is_empty());
     assert_eq!(assigned(&p), [2385, 66]);
     let (code, said) =
         ask("override step hgl-ai#999 assign --reason now --id ov-2 --wait 50").await;

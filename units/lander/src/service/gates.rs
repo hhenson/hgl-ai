@@ -81,6 +81,7 @@ impl Lander {
         };
         let rows = plan::rows(&file, &lane.repo);
         let repository_only = plan::whole(rows);
+        let mut main_libs: Option<BTreeSet<String>> = None;
         let mut started_rows = Vec::new();
         for (ask, _) in asks {
             let Some(change) = lane.changes.get(&ask.request) else {
@@ -96,7 +97,23 @@ impl Lander {
             {
                 continue;
             }
-            let targets = admission_targets(&change.unit, rows);
+            let libs = if change.unit == plan::KIT {
+                if main_libs.is_none() {
+                    let Some(remotes) = &lane.remotes else {
+                        continue;
+                    };
+                    match remotes.ws.lib_manifests(main, "libs/ in main", &[]).await {
+                        Ok(dirs) => main_libs = Some(dirs.into_keys().collect()),
+                        Err(e) if e.is::<Unmet>() => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                main_libs.as_ref().expect("loaded")
+            } else {
+                static EMPTY: BTreeSet<String> = BTreeSet::new();
+                &EMPTY
+            };
+            let targets = admission_targets(&change.unit, rows, libs);
             if targets.is_empty() {
                 continue;
             }
@@ -326,7 +343,20 @@ impl Lander {
 
     /// The pass of each target on each platform into `work`, and what is still
     /// to ask for.
-    pub(super) async fn gate(
+    #[inline(never)]
+    pub(super) fn gate<'f>(
+        &'f self,
+        lane: &'f Lane,
+        ask: &'f LandAsk,
+        asked: Result<&'f Asked, &'f str>,
+        view: &'f View,
+        on: (&'f Staged, &'f Past<'f>, Option<&'f Above>),
+        j: &'f mut Judged,
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
+        Box::pin(self.gate_inner(lane, ask, asked, view, on, j))
+    }
+
+    async fn gate_inner(
         &self,
         lane: &Lane,
         ask: &LandAsk,
@@ -957,7 +987,11 @@ impl Lander {
 }
 
 /// Candidate `(unit, platform)` pairs from the landing settings for a gate with live admission.
-pub(super) fn admission_targets(primary: &str, rows: &Value) -> Vec<(String, String)> {
+pub(super) fn admission_targets(
+    primary: &str,
+    rows: &Value,
+    libs: &BTreeSet<String>,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let Some(map) = rows.as_object() else {
         return out;
@@ -972,10 +1006,39 @@ pub(super) fn admission_targets(primary: &str, rows: &Value) -> Vec<(String, Str
     push_row(primary);
     if primary == plan::KIT {
         for unit in map.keys() {
-            if plan::is_unit(unit) {
+            if plan::is_unit(unit) && !libs.contains(unit) {
                 push_row(unit);
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kit_admission_targets_exclude_shared_libraries() {
+        let row = json!({"verdicts": ["linux-x86_64"]});
+        let rows = json!({
+            "kit": {"verdicts": ["linux-x86_64", "macos-arm64"]},
+            "contracts": row,
+            "repository": row,
+            "builder": row,
+            "recipe": row,
+            "tree": row,
+        });
+        let libs = BTreeSet::from(["recipe".to_owned()]);
+        let targets = admission_targets(plan::KIT, &rows, &libs);
+        assert_eq!(
+            targets,
+            vec![
+                ("kit".into(), "linux-x86_64".into()),
+                ("kit".into(), "macos-arm64".into()),
+                ("builder".into(), "linux-x86_64".into()),
+                ("tree".into(), "linux-x86_64".into()),
+            ]
+        );
+    }
 }

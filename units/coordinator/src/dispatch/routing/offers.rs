@@ -41,10 +41,16 @@ pub(super) fn plan_item(
     };
     // The designer reads such a change before the last review is asked for.
     let unread = read.filter(|r| !r.open());
+    let turn = row
+        .routing
+        .read
+        .as_ref()
+        .and_then(|read| read.turn())
+        .map(|(id, _)| id);
     if let Some(read) = unread
         && misses_last(doc, &judgement.outcome)
     {
-        return Ok(read.reason(c, pool.rules, &tuning));
+        return Ok(read.reason(c, pool.rules, &tuning, turn));
     }
     let mut waits = false;
     let mut stage_waits = BTreeMap::new();
@@ -142,7 +148,7 @@ pub(super) fn plan_item(
     }
     plan(None).or_else(|why| {
         if waits && let Some(read) = unread {
-            return Ok(read.reason(c, pool.rules, &tuning));
+            return Ok(read.reason(c, pool.rules, &tuning, turn));
         }
         let mut pass = Intent::refused(c, pool.rules, why, tuning.escalation_bytes);
         if allowance_wait && matches!(pass.waits, Some(For::Room | For::Allowance)) {

@@ -4,7 +4,7 @@
 //! as it is now, so a gate that joins a running build or leaves it, and a changed setting,
 //! change it without another launch. A weight holds nothing back and reserves nothing.
 use super::figures::Rules;
-use crate::{container::valid_slice, turn::Turn};
+use crate::container::valid_slice;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 /// The build of an admitted step, and the number of its slice.
 struct Placed {
     run: String,
-    turn: Turn,
+    gate: bool,
     place: usize,
 }
 
@@ -23,14 +23,14 @@ struct Placed {
 struct Places(BTreeMap<u64, Placed>);
 
 impl Places {
-    fn enter(&mut self, step: u64, run: &str, turn: Turn) {
+    fn enter(&mut self, step: u64, run: &str, gate: bool) {
         let known = self.0.values().find(|p| p.run == run).map(|p| p.place);
         let place = known.unwrap_or_else(|| {
             let used: BTreeSet<usize> = self.0.values().map(|p| p.place).collect();
             (0..).find(|n| !used.contains(n)).expect("a free number")
         });
         let run = run.to_owned();
-        self.0.insert(step, Placed { run, turn, place });
+        self.0.insert(step, Placed { run, gate, place });
     }
 
     fn leave(&mut self, step: u64) {
@@ -50,11 +50,11 @@ impl Places {
         &self,
         start: &str,
         (build, gate): (u32, u32),
-        is_gate: impl Fn(&str, Turn) -> bool,
+        is_gate: impl Fn(&str, bool) -> bool,
     ) -> BTreeMap<String, u32> {
         let mut weights = BTreeMap::new();
         for p in self.0.values() {
-            let weight = if is_gate(&p.run, p.turn) { gate } else { build };
+            let weight = if is_gate(&p.run, p.gate) { gate } else { build };
             weights.extend(within(start, p.place).map(|name| (name, weight)));
         }
         let sum = match weights.values().sum::<u32>() {
@@ -102,8 +102,8 @@ impl Weights {
     }
 
     /// `step` is admitted. Its launch sets the weights, in [`Self::slice_in`].
-    pub fn enter(&self, step: u64, run: &str, turn: Turn) {
-        self.builds.lock().unwrap().places.enter(step, run, turn);
+    pub fn enter(&self, step: u64, run: &str, gate: bool) {
+        self.builds.lock().unwrap().places.enter(step, run, gate);
     }
 
     pub fn leave(&self, step: u64) {
@@ -137,7 +137,7 @@ impl Weights {
     /// The CPU weights of the slices with running steps in `start`, as the builds are now.
     pub fn within(&self, start: &str) -> BTreeMap<String, u32> {
         let builds = self.builds.lock().unwrap();
-        let is_gate = |run: &str, turn| turn == Turn::Gate || builds.joined.contains(run);
+        let is_gate = |run: &str, gate| gate || builds.joined.contains(run);
         builds.places.weights(start, builds.figures, is_gate)
     }
 
@@ -230,18 +230,18 @@ mod tests {
     #[test]
     fn a_build_keeps_its_slice_and_the_next_one_takes_a_free_number() {
         let mut places = Places::default();
-        places.enter(1, "a", Turn::Asked);
-        places.enter(2, "b", Turn::Asked);
-        places.enter(3, "a", Turn::Asked);
+        places.enter(1, "a", false);
+        places.enter(2, "b", false);
+        places.enter(3, "a", false);
         let slice = |p: &Places, step| p.slice(step, START);
         assert_eq!(slice(&places, 1), Some(name(0)));
         assert_eq!(slice(&places, 2), Some(name(1)));
         assert_eq!(slice(&places, 3), Some(name(0)));
         places.leave(1);
-        places.enter(4, "c", Turn::Asked);
+        places.enter(4, "c", false);
         assert_eq!(slice(&places, 4), Some(name(2)));
         places.leave(3);
-        places.enter(5, "d", Turn::Asked);
+        places.enter(5, "d", false);
         assert_eq!(slice(&places, 5), Some(name(0)));
         assert_eq!(slice(&places, 1), None);
         // cap would take no such name.
@@ -251,21 +251,21 @@ mod tests {
     #[test]
     fn the_slice_around_the_builds_has_the_sum_of_their_weights() {
         let mut places = Places::default();
-        let weights = |p: &Places| p.weights(START, (100, 400), |_, turn| turn == Turn::Gate);
+        let weights = |p: &Places| p.weights(START, (100, 400), |_, gate| gate);
         let start = |weight: u32| (START.to_owned(), weight);
         assert_eq!(weights(&places), BTreeMap::from([start(100)]));
-        places.enter(1, "a", Turn::Asked);
+        places.enter(1, "a", false);
         assert_eq!(
             weights(&places),
             BTreeMap::from([start(100), (name(0), 100)])
         );
-        places.enter(2, "b", Turn::Gate);
+        places.enter(2, "b", true);
         assert_eq!(
             weights(&places),
             BTreeMap::from([start(500), (name(0), 100), (name(1), 400)])
         );
         // Another step of a build adds nothing.
-        places.enter(3, "b", Turn::Gate);
+        places.enter(3, "b", true);
         assert_eq!(weights(&places)[START], 500);
         places.leave(2);
         places.leave(3);
@@ -281,7 +281,7 @@ mod tests {
                 for (build, gate) in [(100, 400), (10_000, 10_000)] {
                     let mut places = Places::default();
                     for n in 0..builds {
-                        places.enter(n, &n.to_string(), Turn::Asked);
+                        places.enter(n, &n.to_string(), false);
                     }
                     let is_gate = |run: &str, _| joined && run == "0";
                     let mut weights = places.weights(START, (build, gate), is_gate);

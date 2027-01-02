@@ -82,6 +82,7 @@ pub struct Rules {
     /// By repository, the labels that its tasks start by.
     pub start_labels: BTreeMap<String, Vec<String>>,
     pub triage: Triage,
+    lander: LanderRules,
     /// The repositories that the rules name.
     pub repos: Vec<String>,
     /// By repository. A frozen one starts no task.
@@ -91,6 +92,12 @@ pub struct Rules {
     /// Absent, or not readable: no reviewer of a writer's family counts.
     #[serde(deserialize_with = "review_rows")]
     pub review: Option<review_policy::Policy>,
+}
+
+#[derive(Default, Debug, Deserialize)]
+#[serde(default)]
+struct LanderRules {
+    hold_labels: BTreeMap<String, Vec<String>>,
 }
 
 /// When the triage seat goes through a repository's open issues.
@@ -422,6 +429,17 @@ impl Rules {
     pub(crate) fn priority(&self, repo: &str) -> usize {
         let mut order = self.queue_priority.iter();
         order.position(|r| r == repo).unwrap_or(usize::MAX)
+    }
+
+    pub(crate) fn label_hold(&self, repo: &str, labels: &[String]) -> bool {
+        match self.lander.hold_labels.get(repo) {
+            Some(holds) => holds
+                .iter()
+                .any(|held| crate::tier::has_label(labels, held)),
+            None => ["hold", "freeze"]
+                .iter()
+                .any(|held| crate::tier::has_label(labels, held)),
+        }
     }
 
     /// Whether a task with these labels starts by rule. It needs a listed

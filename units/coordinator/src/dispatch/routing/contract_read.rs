@@ -95,6 +95,51 @@ pub(in crate::dispatch) struct Read {
     again: bool,
 }
 
+/// The refused reads that a person was told of. They stay beside the review's
+/// order, which another can take the place of.
+#[derive(Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Alerts {
+    /// Those of one turn.
+    told: Vec<Refusal>,
+    /// Whether a label held the task at the last look.
+    held: bool,
+    /// The turn that gives no new alert while the hold lasts.
+    before: Option<String>,
+    /// A hold has ended, so what still stands is told once more.
+    renew: bool,
+}
+
+impl Alerts {
+    pub(super) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct Refusal {
+    pr: u64,
+    head: String,
+    turn: Option<String>,
+    /// The digest of the whole reason.
+    whole: String,
+}
+
+impl Refusal {
+    fn of(i: &Intent) -> Self {
+        Self {
+            pr: i.pr,
+            head: i.head.clone(),
+            turn: i.cause.clone(),
+            whole: i.whole.clone(),
+        }
+    }
+
+    fn same_turn(&self, other: &Self) -> bool {
+        (self.pr, &self.head, &self.turn) == (other.pr, &other.head, &other.turn)
+    }
+}
+
 fn is_zero(rounds: &usize) -> bool {
     *rounds == 0
 }
@@ -259,13 +304,20 @@ impl Gate {
     }
 
     /// The reason to show a person, if there is one.
-    pub(super) fn reason(&self, c: &Candidate, rules: &Rules, tuning: &Tuning) -> Option<Intent> {
+    pub(super) fn reason(
+        &self,
+        c: &Candidate,
+        rules: &Rules,
+        tuning: &Tuning,
+        turn: Option<&str>,
+    ) -> Option<Intent> {
         let Self::Refused(why) = self else {
             return None;
         };
         let why = why.clone().into();
         let mut intent = Intent::escalate(c, rules, why, tuning.escalation_bytes);
         intent.rule = Some(RULE.into());
+        intent.cause = turn.map(str::to_owned);
         Some(intent)
     }
 }
@@ -360,6 +412,10 @@ impl Read {
 
     pub(super) fn order_mut(&mut self) -> &mut Order {
         &mut self.order
+    }
+
+    pub(super) fn turn(&self) -> Option<(&str, u64)> {
+        self.end.as_ref().map(|end| (end.turn.as_str(), end.seq))
     }
 
     /// Find the EVT of what the designer said and of the turn's end, where an
@@ -514,7 +570,96 @@ impl Row {
     }
 }
 
+impl Intent {
+    /// Whether it tells a person that the designer's read was refused.
+    pub(super) fn refuses_read(&self) -> bool {
+        self.action == "escalate" && self.rule.as_deref() == Some(RULE)
+    }
+}
+
 impl Routing {
+    /// Take up whether a label holds the task. True if that has changed.
+    pub(super) fn see_hold(&mut self, held: bool, trigger: u64) -> bool {
+        let alerts = &mut self.read_alerts;
+        if alerts.held == held {
+            return false;
+        }
+        alerts.held = held;
+        // A turn that ends with this very event is a new one.
+        let turn = self.read.as_ref().and_then(|r| r.turn());
+        alerts.before = turn
+            .filter(|(_, seq)| held && *seq != trigger)
+            .map(|(id, _)| id.to_owned());
+        alerts.renew |= !held;
+        true
+    }
+
+    /// Whether the end of a hold has this refusal told once more.
+    pub(super) fn renews(&self, want: &Intent) -> bool {
+        self.read_alerts.renew && want.refuses_read()
+    }
+
+    /// An order for this refusal takes the slot. Until it is sent nobody was
+    /// told by it. What was told of the turn's other reasons stays.
+    pub(super) fn ordered(&mut self, intent: &Intent) {
+        if intent.refuses_read() {
+            let refusal = Refusal::of(intent);
+            self.read_alerts.told.retain(|old| *old != refusal);
+            self.read_alerts.renew = false;
+        }
+    }
+
+    /// An alert whose note may be out with no checkpoint of it.
+    pub(super) fn unsent_read_alert(&mut self) -> Option<&mut Order> {
+        let order = self.review.as_mut();
+        order.filter(|o| !o.sent && o.intent.refuses_read())
+    }
+
+    /// Put the sent alert of the review's slot on record. True if it was not there.
+    pub(super) fn keep_read_alert(&mut self) -> bool {
+        let order = self.review.as_ref();
+        // Without a controller nobody was told.
+        let Some(order) =
+            order.filter(|o| o.sent && o.intent.refuses_read() && o.intent.recipient.is_some())
+        else {
+            return false;
+        };
+        let mut refusal = Refusal::of(&order.intent);
+        // An earlier version saved no turn. It is the saved one, unless that
+        // ended after the alert.
+        if refusal.turn.is_none()
+            && let Some(read) = &self.read
+            && let Some(end) = &read.end
+            && !end.at().newer(&order.cause())
+        {
+            refusal.turn = Some(end.turn.clone());
+        }
+        let alerts = &mut self.read_alerts;
+        if alerts.told.contains(&refusal) {
+            return false;
+        }
+        if alerts.held {
+            alerts.before.clone_from(&refusal.turn);
+        }
+        alerts.told.retain(|old| old.same_turn(&refusal));
+        alerts.told.push(refusal);
+        true
+    }
+
+    /// Whether this refusal is not to be told now: a person knows of it, or a
+    /// hold keeps it back.
+    pub(super) fn mutes(&self, want: &Intent) -> bool {
+        let alerts = &self.read_alerts;
+        let kept_back = alerts.held && (want.cause.is_none() || want.cause == alerts.before);
+        kept_back || (!alerts.renew && alerts.told.contains(&Refusal::of(want)))
+    }
+
+    /// Whether the order in the review's slot stays while a refusal is muted.
+    pub(super) fn keeps_read_order(&self) -> bool {
+        let order = self.review.as_ref().filter(|o| o.intent.refuses_read());
+        order.is_some_and(|o| o.sent || self.read_alerts.held)
+    }
+
     /// Keep what the designer says of the request in force.
     pub(in crate::dispatch) fn said(&mut self, s: Said, max_bytes: usize) {
         let Some(read) = self.read.as_mut().filter(|r| r.asked(&s)) else {

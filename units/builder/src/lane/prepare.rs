@@ -73,10 +73,12 @@ impl Lane {
     // (hgl-ai#2688), from answering a gate. The base pins a reviewed plan.
     // `checks`: see `checks_choice`.
     pub(crate) fn ready_key(&self, b: &Value, base: &str, checks: &Value) -> Option<String> {
+        let repo = b["repo"].as_str().unwrap_or_default();
+        let judge = self.cfg.is_judge(repo);
         // A pass from before #7961 can lack the integration lint of the checked-out unit.
         let policy = if b["unit"] != crate::unit::REPOSITORY {
             "ready.v7"
-        } else if b["repo"] != crate::unit::HOME && ready_can_answer_full_gate(b) {
+        } else if !judge && ready_can_answer_full_gate(b) {
             "ready.v6"
         } else {
             "ready.v5"
@@ -91,7 +93,7 @@ impl Lane {
                 .push(json!({"plan":1,"full":full}));
         }
         // Older checks passes did not run compile with the trusted proof input.
-        if driver::checks_unit(b["repo"].as_str().unwrap_or_default(), b["unit"].as_str()) {
+        if driver::checks_unit(judge, b["unit"].as_str()) {
             input
                 .as_array_mut()
                 .unwrap()
@@ -270,19 +272,20 @@ impl Lane {
         };
         let main = main.as_str();
         let proof = matches!(purpose, "gate" | "ready");
+        let is_judge = self.cfg.is_judge(repo);
         // A build of purpose `main` runs no built-in check.
-        let installed = match purpose {
-            "main" => None,
-            _ => self.installed_checks(repo)?,
+        let (judge, installed) = match purpose {
+            "main" => (None, None),
+            _ => match self.judge(repo, &ws, main, programs)? {
+                Some((judge, installed)) => (Some(judge), installed),
+                None => (None, None),
+            },
         };
-        let judge = (installed.as_ref())
-            .map(|installed| self.judge(&ws, main, programs, installed))
-            .transpose()?;
         let train = if let Some(judge) = judge.as_ref().filter(|_| proof) {
             let tip = (purpose == "gate" && sha == head).then_some((head, meta.issue));
             self.check_target(
                 &ws,
-                (unit, purpose),
+                (repo, unit, purpose),
                 (main, &tree),
                 judge,
                 tip,
@@ -329,7 +332,7 @@ impl Lane {
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
         self.check_jobs(&candidate)?;
         // A proof reads the change's, so that none lands which no artifact could be built by.
-        if stamped(repo, purpose) || proof && repo == crate::unit::HOME {
+        if stamped(repo, purpose) || proof && stamped(repo, "artifact") {
             self.keeps_stamp(&ws.src, unit, [&candidate, &landed])?;
         }
         let omissions = candidate.left_out.clone();
@@ -457,7 +460,7 @@ impl Lane {
         });
         let mut compile_archived = None;
         if compiling {
-            compile::select_for(&mut recipe, b, platform, whole.as_ref())?;
+            compile::select_for(&mut recipe, b, platform, whole.as_ref(), is_judge)?;
             compile_archived = Some(compile::pin_packers(
                 self,
                 &ws.src,
@@ -545,6 +548,7 @@ impl Lane {
         if kept_full {
             planning.compile_only = false;
         }
+        planning.judge = is_judge;
         if let Some(base) = driver::checks_proof_base(&recipe, &ws, &planning, meta.builder_job)
             .map_err(anyhow::Error::msg)?
         {
@@ -589,12 +593,12 @@ impl Lane {
             whole.bind_proof(&mut inputs, meta.base_sha.as_deref(), id);
         }
         // The original producer must itself be a gate for this task and tip.
-        // Outside HOME there is no local target check, so use the batch marker
+        // Outside the judge repository there is no local target check, so use the batch marker
         // to isolate admission without changing the artifact work key.
         if purpose == "gate"
             && b["full"] == true
             && !compiling
-            && (train || (repo != crate::unit::HOME && self.batch_tip(&ws.src, head)?))
+            && (train || (!is_judge && self.batch_tip(&ws.src, head)?))
         {
             inputs["train_gate"] = json!({
                 "base":main, "tip":head, "checkout":sha,
@@ -602,9 +606,10 @@ impl Lane {
                 "requester":b["requester"]
             });
         }
-        let screen_batch = repo == crate::unit::HOME || ready_can_answer_full_gate(b);
+        let screen_batch = is_judge || ready_can_answer_full_gate(b);
         let ready_key = if purpose == "ready"
             && !left_for_train
+            && (!is_judge || installed.is_some())
             && (!screen_batch || !self.batch_tip(&ws.src, head)?)
             && compare::ready_reusable(&recipe, &ws)
             && whole.as_ref().is_none_or(|w| w.compared.is_some())
@@ -725,7 +730,7 @@ impl Lane {
             git_urls: self.cfg.git_urls.clone(),
             keep_going: b["keep_going"] == true,
             admission: (self.admission.as_ref())
-                .map(|a| a.build().of(Turn::of(purpose)).for_run(id)),
+                .map(|a| a.build().ranked(rank::of_record(record), repo).for_run(id)),
             measured_as: driver::peaks::scope(record),
             artifact_limit: self.artifact_limit.clone(),
             waits: self.cfg.waits.clone(),

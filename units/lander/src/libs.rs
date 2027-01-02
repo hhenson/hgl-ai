@@ -127,6 +127,26 @@ pub(crate) fn only_own_user_change(
     Ok(())
 }
 
+/// Validate a direct directory name under `libs/` before forming Git object specs.
+/// Matches `file.lib.v1`'s `name` pattern (`^[a-z][a-z0-9-]{0,31}$`) and forbids reserved names
+/// so invalid names (including newlines) fail with `fails(1, ...)` rather than a Git error.
+fn valid_lib_dir(lib: &str) -> Result<()> {
+    let mut bytes = lib.bytes();
+    let ok = !lib.is_empty()
+        && lib.len() <= 32
+        && bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && plan::is_unit(lib);
+    if ok {
+        Ok(())
+    } else {
+        Err(fails(
+            1,
+            format!("libs/{lib:?} is not a valid library directory name"),
+        ))
+    }
+}
+
 /// All libraries under `libs/` in one commit, with their parsed `lib.toml` manifests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LibGraph {
@@ -239,7 +259,19 @@ impl LibGraph {
         if dirs.is_empty() {
             return Ok(Self::default());
         }
-        let names: Vec<String> = dirs.into_keys().collect();
+        let mut names = Vec::with_capacity(dirs.len());
+        for (lib, files) in dirs {
+            valid_lib_dir(&lib)?;
+            if !files.contains("lib.toml") {
+                return Err(fails(
+                    1,
+                    format!(
+                        "libs/{lib}/lib.toml is missing or does not name the library and its platforms"
+                    ),
+                ));
+            }
+            names.push(lib);
+        }
         let files: Vec<String> = names
             .iter()
             .map(|lib| format!("{commit}:libs/{lib}/lib.toml"))
@@ -495,6 +527,30 @@ mod tests {
                     .is_some_and(crate::standing::Unmet::is_end),
                 "{e}"
             );
+        }
+    }
+
+    #[test]
+    fn invalid_and_newline_lib_dir_names_fail_as_unmet() {
+        for good in ["a", "recipe", "cap-call-2", &"a".repeat(32)] {
+            valid_lib_dir(good).unwrap();
+        }
+        for bad in [
+            "",
+            "a\nb",
+            "Bad",
+            "1lib",
+            "a_b",
+            "kit",
+            "contracts",
+            "repository",
+            &"a".repeat(33),
+        ] {
+            let e = valid_lib_dir(bad).unwrap_err();
+            let unmet = e
+                .downcast_ref::<crate::standing::Unmet>()
+                .expect("fails(1, ...) unmet");
+            assert!(!unmet.is_end(), "{bad:?}: {e}");
         }
     }
 }

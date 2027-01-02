@@ -10,7 +10,7 @@ use std::time::Duration;
 
 /// What to keep of a build that starts anew elsewhere, besides what was asked. The rest is
 /// of the former attempt.
-pub(super) const KEPT: [&str; 14] = [
+const KEPT: [&str; 18] = [
     "asked_order",
     "reservation_parent",
     "reservation_ended",
@@ -25,7 +25,21 @@ pub(super) const KEPT: [&str; 14] = [
     "again_of",
     "without",
     "replaces",
+    "batch",
+    "main_head",
+    "main_place",
+    "ask",
 ];
+
+/// Carry [`KEPT`] from `row` to `next`, and the rank, also of a record that has none yet.
+pub(super) fn keep(row: &Value, next: &mut Value) {
+    for k in KEPT {
+        if !row[k].is_null() {
+            next[k] = row[k].clone();
+        }
+    }
+    next["rank"] = json!(rank::of_record(row));
+}
 
 /// The commit of main and the recipe revision that an attempt of the build `r` had chosen,
 /// or null. Main can have moved on since.
@@ -46,17 +60,20 @@ pub(super) fn sdk_mismatch(r: &Value, host: &str) -> bool {
 }
 
 fn carry_attempt(h: &dyn Hub, row: &Value, r: &mut Value, resolved: Value, mismatch: bool) {
-    for k in KEPT {
-        if !row[k].is_null() {
-            r[k] = row[k].clone();
-        }
-    }
+    keep(row, r);
     if !resolved.is_null() {
         r["resolved"] = resolved;
     }
-    let mut moved = row["moved"].as_array().cloned().unwrap_or_default();
-    let mut movement = json!({"from":row["host"],"at":utc_stamp(h.clock().now())});
-    if mismatch || row["compile_return"].is_string() {
+    r["moved"] = row["moved"].clone();
+    let mismatch = mismatch || row["compile_return"].is_string();
+    moves(h, r, &row["host"], mismatch);
+}
+
+/// Note in `r` that it moves away from the host `from`.
+pub(super) fn moves(h: &dyn Hub, r: &mut Value, from: &Value, mismatch: bool) {
+    let mut moved = r["moved"].as_array().cloned().unwrap_or_default();
+    let mut movement = json!({"from":from,"at":utc_stamp(h.clock().now())});
+    if mismatch {
         movement["sdk_mismatch"] = true.into();
     }
     moved.push(movement);

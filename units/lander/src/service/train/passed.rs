@@ -121,8 +121,8 @@ impl Lander {
             stack: Some(stack.mirror_refs),
         };
         let mark = lane.mark.take().context("no stack mark")?;
-        let land = self.land_train(s, r, remote, mark, work, &candidates, None);
-        Box::pin(land).await?;
+        self.land_train(s, r, remote, mark, work, &candidates, None)
+            .await?;
         Ok(true)
     }
 }

@@ -54,6 +54,8 @@ struct Repo {
     tags: Vec<String>,
     /// The commit of each tag of the forge that was put there with it.
     forge_tags: BTreeMap<String, String>,
+    /// The tags of the forge as the last [`Forge::look`] saw them (matches `Fleet::own_tag`).
+    seen_tags: BTreeMap<String, String>,
     public: BTreeMap<String, Tagged>,
     /// The commits that GitHub's `main` has.
     pushed: BTreeSet<String>,
@@ -478,7 +480,10 @@ impl World {
 
     /// The copy of the repository is made anew.
     pub fn bare(&self, repo: &str) {
-        self.lock().repos.get_mut(repo).unwrap().bare = true;
+        let mut state = self.lock();
+        let of = state.repos.get_mut(repo).unwrap();
+        of.bare = true;
+        of.seen_tags.clear();
     }
 
     /// What the public has open on GitHub from now on.
@@ -593,7 +598,10 @@ impl Forge for World {
             main: r.line.last().unwrap().landing.commit.clone(),
             tags: r.tags.clone(),
         })?;
-        self.lock().repos.get_mut(repo).unwrap().bare = false;
+        let mut state = self.lock();
+        let of = state.repos.get_mut(repo).unwrap();
+        of.bare = false;
+        of.seen_tags = of.forge_tags.clone();
         Ok(seen)
     }
     async fn line(&self, repo: &str, upto: &str) -> anyhow::Result<Vec<Landing>> {
@@ -626,7 +634,7 @@ impl Forge for World {
         })
     }
     async fn own_tag(&self, repo: &str, tag: &str) -> anyhow::Result<Option<String>> {
-        self.of(repo, |r| r.forge_tags.get(tag).cloned())
+        self.of(repo, |r| r.seen_tags.get(tag).cloned())
     }
     async fn push_tag(&self, repo: &str, tag: &str, commit: &str) -> anyhow::Result<()> {
         self.up(repo)?;
@@ -1368,6 +1376,27 @@ impl Bench {
             .unwrap()
     }
 
+    /// Drive a request to a running service whose forge or GitHub reads run off the handler and
+    /// defer the delivery until the next retry on the scripted clock.
+    pub async fn ask_service<T>(
+        &self,
+        running: &mut Running,
+        ask: impl std::future::Future<Output = T>,
+    ) -> T {
+        let mut ask = Box::pin(ask);
+        let mut seen = running.status().deferred.len();
+        loop {
+            let more = running.wait(|s| s.deferred.len() > seen);
+            tokio::select! {
+                done = &mut ask => return done,
+                status = more => {
+                    seen = status.deferred.len();
+                    self.clock.advance(Duration::seconds(30));
+                }
+            }
+        }
+    }
+
     pub fn installed(&self) -> Installed {
         Installed::new(Some(self.file()))
     }
@@ -1436,6 +1465,20 @@ impl Bench {
             Started::No(why) => why,
             Started::Yes => panic!("a run was started"),
         }
+    }
+
+    /// Wait until `doc.release.run.<repo>` has been written with `id`.
+    pub async fn wait_run_id(&self, repo: &str, id: &str) {
+        let key = run::key(repo).unwrap();
+        let id = id.to_owned();
+        self.bus
+            .until(move |hub| {
+                hub.writes()
+                    .iter()
+                    .rfind(|w| w.name == key)
+                    .is_some_and(|w| w.value["id"] == id)
+            })
+            .await;
     }
 
     /// The run's document, which its contract accepts.

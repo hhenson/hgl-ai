@@ -269,7 +269,6 @@ impl End {
 
 /// `hgl-ai roles run-tests`, as the run gives it to the role.
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Wanted {
     steps: Vec<String>,
 }
