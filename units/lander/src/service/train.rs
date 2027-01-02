@@ -107,6 +107,8 @@ pub(super) struct Train {
     pub(super) passed: bool,
     pub(super) again: bool,
     draining: Option<String>,
+    /// That gate has finished, and stays until the forge has read labels again: its pulls.
+    rereads: BTreeSet<u64>,
     isolating: Option<String>,
     /// Why the train waits for a person, for the health check.
     pub(super) alarm: Option<String>,

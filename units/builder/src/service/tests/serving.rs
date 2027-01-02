@@ -1243,7 +1243,12 @@ async fn an_end_still_stops_a_step_that_runs() {
         (_, signal) = async { tokio::join!(site.memory.until(started), up) } => signal.unwrap(),
         row = site.ended(FIRST) => panic!("ended before step start and progress: {row}"),
     }
-    let row = site.worker.end(site.h.as_ref(), FIRST).await.unwrap().value;
+    let row = site
+        .worker
+        .end(site.h.as_ref(), FIRST, None)
+        .await
+        .unwrap()
+        .value;
     assert_eq!(row["status"], "not-run", "{row}");
     assert_eq!(row["not_run_cause"], "ended", "{row}");
     site.worker.drained().await;
@@ -1775,7 +1780,7 @@ async fn a_stuck_queue_report_holds_up_neither_the_deadline_nor_an_end() {
         site.submit(SECOND).await;
         report.reached().await;
         let row = if end {
-            let ended = site.worker.end(site.h.as_ref(), SECOND).await;
+            let ended = site.worker.end(site.h.as_ref(), SECOND, None).await;
             ended.unwrap().value
         } else {
             site.clock.advance(chrono::Duration::minutes(15));
@@ -2017,7 +2022,7 @@ async fn cancellation_wins_over_expiry_while_tree_is_blocked() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
     site.list_build();
     let make = site.hold_make().await;
-    let mut end = Box::pin(site.worker.end(site.h.as_ref(), FIRST));
+    let mut end = Box::pin(site.worker.end(site.h.as_ref(), FIRST, None));
     assert!(end.as_mut().now_or_never().is_none());
     site.clock.advance(chrono::Duration::minutes(15));
     let ended = end.await.unwrap().value;
@@ -2045,7 +2050,11 @@ async fn a_lost_job_is_ended_once_and_releases_its_active_entry() {
     site.worker.drained().await;
     assert_eq!(site.worker.slots.available_permits(), 1);
     assert_eq!(
-        site.worker.end(site.h.as_ref(), FIRST).await.unwrap().value["status"],
+        site.worker
+            .end(site.h.as_ref(), FIRST, None)
+            .await
+            .unwrap()
+            .value["status"],
         "not-run"
     );
 }
