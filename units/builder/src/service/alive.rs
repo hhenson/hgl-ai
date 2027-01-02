@@ -151,9 +151,20 @@ pub(super) struct Signs {
     /// Only the latest activation may finish updating the inventory.
     scan: u64,
     /// The last sign was withdrawn. What still runs here goes on.
-    withdrawn: bool,
+    pub(super) withdrawn: bool,
     /// The interval that was in force for that sign. It may not last for a longer one.
     every: Duration,
+}
+
+impl Signs {
+    /// The repositories whose installed recipes have been shared with peers.
+    /// `None` while the scan or share has not completed yet.
+    pub(super) fn repos(&self) -> Option<BTreeSet<String>> {
+        self.installed
+            .as_ref()
+            .filter(|_| self.shared)
+            .map(|installed| installed.keys().cloned().collect())
+    }
 }
 
 /// [`give`], by a builder that can make a new checkout.
@@ -424,6 +435,7 @@ impl Worker {
         if h.host().is_some() {
             let keeps = self.keeps(&waits);
             withdrawn(h, &self.lane.cfg.host, signs.owner, keeps).await?;
+            self.publish_offer(h, &signs).await;
         }
         Ok(())
     }
@@ -559,6 +571,7 @@ impl Worker {
                 sign["buildable_repositories"] = json!(installed.keys().collect::<Vec<_>>());
             }
             owner::post_own(h, &name(&cfg.host), signs.owner, sign).await?;
+            self.publish_offer(h, &signs).await;
         }
         Ok(())
     }
