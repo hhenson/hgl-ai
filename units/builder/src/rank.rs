@@ -1,15 +1,14 @@
-//! Who goes first on this host (hgl-ai#8247): the builder's classes, and one order of the
-//! kit's [`Rank`] for the builds that wait for a place and for the steps of the pool.
+//! Build-record ranks and their conversion to the fleet's pure queue ordering.
 use hgl_ai_kit::{
     clock::Time,
+    contract::Open,
+    fleet::{self, Asked, Class, Hosts},
     rank::{Key, Rank, Setting, key},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
-/// The classes in their usual order. Any other comes after them.
 const CLASSES: [&str; 4] = ["gate", "ready", "artifact", "iterate"];
 const GATE: &str = CLASSES[0];
-const MAIN: &str = "main";
 
 /// The rank of a build with this purpose, before its priority and its time are known.
 pub(crate) fn of(purpose: &str) -> Rank {
@@ -41,98 +40,145 @@ pub(crate) fn ask_at(r: &mut Value, at: Time) {
     r["rank"] = serde_json::json!(rank);
 }
 
+pub(crate) fn is_main(rank: &Rank) -> bool {
+    rank.class == "main"
+}
+
 pub(crate) fn is_gate(rank: &Rank) -> bool {
     rank.class == GATE
 }
 
-pub(crate) fn is_main(rank: &Rank) -> bool {
-    rank.class == MAIN
+/// One build or running ask in the form the fleet's pure ranking functions take. A missing
+/// time sorts last among equals and never ages, as the old optional build-record time did.
+pub(crate) fn asked(id: impl Into<String>, rank: &Rank, repo: &str, joined: bool) -> Asked {
+    let class = if joined || is_gate(rank) {
+        Class::Gate
+    } else {
+        match rank.class.as_str() {
+            "ready" => Class::Ready,
+            "iterate" => Class::Iterate,
+            "artifact" | "release" => Class::Artifact,
+            _ => Class::Other,
+        }
+    };
+    Asked {
+        id: id.into(),
+        class: Open::Known(class),
+        priority: rank.priority,
+        repo: Some(repo.to_owned()),
+        asked_at: rank.asked.unwrap_or(Time::MAX_UTC),
+    }
 }
 
-/// Lower goes first: a build of main goes after all others, and never by its age.
-/// Equal places keep the order of arrival.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PlaceKey {
+    Fleet(fleet::Rank),
+    Legacy(Key),
+}
+
+/// A fixed main still goes after foreground builds and never ages.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Place {
-    /// A build of main goes after all others, and never by its age.
-    pub main: bool,
-    key: Key,
+    main: bool,
+    key: PlaceKey,
 }
 
-/// `queue_order` and `queue_wait_minutes` of the live rules, for this host.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Order(Setting);
+/// `hosts` of the whole rules document. While that section is absent, the builder's former
+/// `queue_order.<host>` still selects the classes and the former defaults stay in force.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Order {
+    hosts: Hosts,
+    gates_only: bool,
+}
 
-impl Default for Order {
-    fn default() -> Self {
-        Self(Setting {
-            order: CLASSES.map(String::from).into(),
-            wait_minutes: 60,
-        })
+impl std::ops::Deref for Order {
+    type Target = Hosts;
+
+    fn deref(&self) -> &Self::Target {
+        &self.hosts
     }
 }
 
 impl Order {
+    #[cfg(test)]
     pub fn read(section: &Value, host: &str) -> Result<Self, String> {
-        let Self(mut setting) = Self::default();
-        let of_host = |name: &str| match section.get(name) {
-            None => Ok(None),
-            Some(hosts) => hosts
+        Self::read_rules(&Value::Null, section, host)
+    }
+
+    pub fn read_rules(rules: &Value, section: &Value, host: &str) -> Result<Self, String> {
+        if rules.get("hosts").is_some() {
+            return Hosts::read(rules).map(|hosts| Self {
+                hosts,
+                gates_only: false,
+            });
+        }
+        let mut effective = json!({"hosts": {
+            "order": CLASSES,
+            "aged_minutes": 60,
+        }});
+        let mut gates_only = false;
+        if let Some(hosts) = section.get("queue_order") {
+            let hosts = hosts
                 .as_object()
-                .map(|hosts| hosts.get(host).cloned())
-                .ok_or_else(|| format!("{name} needs a table by host")),
-        };
-        if let Some(value) = of_host("queue_order")? {
-            let order: Vec<String> =
-                serde_json::from_value(value).map_err(|e| format!("queue_order: {e}"))?;
-            let whole = order.len() == CLASSES.len()
-                && CLASSES.iter().all(|c| order.iter().any(|o| o == c));
-            if !order.is_empty() && !whole {
-                return Err(
-                    "queue_order needs gate, ready, artifact and iterate once each, or []".into(),
-                );
+                .ok_or_else(|| "queue_order needs a table by host".to_owned())?;
+            if let Some(value) = hosts.get(host) {
+                let order: Vec<String> = serde_json::from_value(value.clone())
+                    .map_err(|e| format!("queue_order: {e}"))?;
+                let whole = order.len() == CLASSES.len()
+                    && CLASSES.iter().all(|c| order.iter().any(|o| o == c));
+                if !order.is_empty() && !whole {
+                    return Err(
+                        "queue_order needs gate, ready, artifact and iterate once each, or []"
+                            .into(),
+                    );
+                }
+                gates_only = order.is_empty();
+                effective["hosts"]["order"] = json!(order);
             }
-            setting.order = order;
         }
-        if let Some(value) = of_host("queue_wait_minutes")? {
-            setting.wait_minutes =
-                serde_json::from_value(value).map_err(|e| format!("queue_wait_minutes: {e}"))?;
-        }
-        Ok(Self(setting))
+        let hosts = Hosts::read(&effective)?;
+        Ok(Self { hosts, gates_only })
     }
 
-    /// Gates first, with neither class nor priority nor age.
     pub fn gates_only(&self) -> bool {
-        self.0.order.is_empty()
+        self.gates_only
     }
 
-    pub fn wait_minutes(&self) -> u32 {
-        self.0.wait_minutes
-    }
-
-    /// From when on its age puts it first.
-    pub fn deadline(&self, rank: &Rank) -> Option<Time> {
-        if self.gates_only() || is_main(rank) {
-            return None;
-        }
-        rank.asked?
-            .checked_add_signed(chrono::Duration::minutes(self.0.wait_minutes.into()))
-    }
-
-    /// `joined`: a gate waits for this build, so it goes as one. `running`: the gates of its
-    /// repository that run here, which count for a gate alone. Without `now` no age counts.
-    pub fn place(&self, rank: &Rank, joined: bool, running: usize, now: Option<Time>) -> Place {
+    pub fn place(
+        &self,
+        id: impl Into<String>,
+        rank: &Rank,
+        repo: &str,
+        joined: bool,
+        running: &[Asked],
+        now: Option<Time>,
+    ) -> Place {
         let main = is_main(rank);
         let gate = !main && (joined || is_gate(rank));
-        let rank = Rank {
-            class: if gate { GATE } else { &rank.class }.into(),
-            priority: rank.priority && !main,
-            asked: rank.asked,
-        };
-        // Nothing has waited at the earliest time there is.
+        if self.gates_only {
+            let rank = Rank {
+                class: if gate { GATE } else { &rank.class }.into(),
+                priority: rank.priority && !main,
+                asked: rank.asked,
+            };
+            let running = running
+                .iter()
+                .filter(|a| a.class() == Class::Gate && a.repo.as_deref() == Some(repo))
+                .count();
+            let setting = Setting {
+                order: Vec::new(),
+                wait_minutes: 0,
+            };
+            return Place {
+                main,
+                key: PlaceKey::Legacy(key(&rank, &setting, Time::MIN_UTC, gate.then_some(running))),
+            };
+        }
+        let asked = asked(id, rank, repo, gate);
         let now = now.filter(|_| !main).unwrap_or(Time::MIN_UTC);
         Place {
             main,
-            key: key(&rank, &self.0, now, gate.then_some(running)),
+            key: PlaceKey::Fleet(fleet::rank::rank(&asked, running, &self.hosts, now)),
         }
     }
 }
@@ -140,64 +186,101 @@ impl Order {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn at() -> Time {
         crate::parse_stamp("20261218T163500Z").unwrap()
     }
 
     #[test]
-    fn configured_wait_is_per_host_and_empty_order_turns_it_off() {
-        let section = json!({"queue_wait_minutes":{"a":5,"b":7},"queue_order":{"b":[]}});
-        let rank = Rank {
-            asked: Some(at()),
-            ..of("ready")
-        };
-        let deadline = |host| Order::read(&section, host).unwrap().deadline(&rank);
-        assert_eq!(deadline("a"), Some(at() + chrono::Duration::minutes(5)));
-        assert_eq!(deadline("b"), None);
-        assert_eq!(deadline("c"), Some(at() + chrono::Duration::minutes(60)));
+    fn hosts_override_the_legacy_order_and_the_absent_section_keeps_its_fallback() {
+        let legacy = json!({"queue_order":{"a":["iterate","ready","artifact","gate"]}});
+        let order = Order::read(&legacy, "a").unwrap();
+        assert_eq!(order.order()[0], Class::Iterate);
+        assert_eq!(order.aged(), std::time::Duration::from_secs(60 * 60));
+
+        let present = json!({"hosts":{}});
+        let order = Order::read_rules(&present, &legacy, "a").unwrap();
+        assert_eq!(
+            order.order(),
+            &[Class::Gate, Class::Ready, Class::Iterate, Class::Artifact]
+        );
+        assert_eq!(order.aged(), std::time::Duration::from_secs(20 * 60));
     }
 
     #[test]
-    fn main_goes_last_whatever_its_age_or_a_gate_that_joins_it() {
-        let old = |purpose| Rank {
-            priority: true,
-            asked: Some(at() - chrono::Duration::days(1)),
-            ..of(purpose)
-        };
-        for section in [json!({}), json!({"queue_order":{"a":[]}})] {
-            let order = Order::read(&section, "a").unwrap();
-            let main = order.place(&old("main"), true, 0, Some(at()));
-            assert!(order.place(&of("custom"), false, 0, Some(at())) < main);
+    fn the_legacy_order_keeps_its_validation() {
+        for bad in [
+            json!({"queue_order": 1}),
+            json!({"queue_order": {"a": 1}}),
+            json!({"queue_order": {"a": ["gate"]}}),
+            json!({"queue_order": {"a": ["gate","gate","ready","artifact"]}}),
+        ] {
+            assert!(Order::read(&bad, "a").is_err(), "{bad}");
         }
+        let empty = Order::read(&json!({"queue_order":{"a":[]}}), "a").unwrap();
+        assert!(empty.order().is_empty() && empty.gates_only());
+    }
+
+    #[test]
+    fn a_build_without_a_time_or_clock_does_not_age() {
+        let order = Order::default();
+        let main = order.place("main", &of("main"), "demo", false, &[], Some(at()));
+        let fresh = order.place(
+            "fresh",
+            &Rank {
+                asked: Some(at()),
+                ..of("custom")
+            },
+            "demo",
+            false,
+            &[],
+            Some(at()),
+        );
+        assert!(fresh < main);
+
+        let old = of("main");
+        let old = order.place(
+            "main",
+            &Rank {
+                asked: Some(at() - chrono::Duration::days(1)),
+                ..old
+            },
+            "demo",
+            false,
+            &[],
+            Some(at()),
+        );
+        assert!(fresh < old);
     }
 
     #[test]
     fn the_time_asked_orders_equals_after_the_running_gates() {
         let order = Order::default();
-        let place = |purpose, seconds: Option<i64>, running| {
-            let asked = seconds.map(|s| at() - chrono::Duration::seconds(s));
+        let place = |purpose, seconds: Option<i64>, running: Vec<Asked>| {
             let rank = Rank {
-                asked,
+                asked: seconds.map(|s| at() - chrono::Duration::seconds(s)),
                 ..of(purpose)
             };
-            order.place(&rank, false, running, Some(at()))
+            order.place("next", &rank, "demo", false, &running, Some(at()))
         };
         for purpose in ["gate", "main"] {
-            assert!(place(purpose, Some(40), 1) < place(purpose, Some(10), 1));
-            assert!(place(purpose, Some(10), 1) < place(purpose, None, 1));
+            assert!(place(purpose, Some(40), vec![]) < place(purpose, Some(10), vec![]));
+            assert!(place(purpose, Some(10), vec![]) < place(purpose, None, vec![]));
         }
-        assert!(place("gate", Some(10), 0) < place("gate", Some(40), 1));
+        let running = |repo| asked("running", &of("gate"), repo, false);
+        assert!(place("gate", Some(10), vec![]) < place("gate", Some(40), vec![running("demo")]));
     }
 
     #[test]
     fn a_joined_build_goes_as_a_gate_and_a_release_as_an_artifact() {
-        let order = Order::default();
-        let place = |purpose, joined| order.place(&of(purpose), joined, 1, None);
-        assert_eq!(place("iterate", true), place("gate", false));
-        assert_eq!(place("release", false), place("artifact", false));
-        assert!(place("ready", true) < place("ready", false));
+        let joined = asked("joined", &of("iterate"), "demo", true);
+        let gate = asked("gate", &of("gate"), "demo", false);
+        assert_eq!(joined.class(), Class::Gate);
+        assert_eq!(gate.class(), Class::Gate);
+        assert_eq!(
+            asked("release", &of("release"), "demo", false).class(),
+            Class::Artifact
+        );
     }
 
     #[test]

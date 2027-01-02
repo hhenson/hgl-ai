@@ -159,7 +159,8 @@ impl Following {
         };
         let host = self.worker.lane.cfg.host.clone();
         let mut set = figures::of_host(&section, &host);
-        let (applied, mut now) = self.apply(section).await?;
+        let rules = doc.map(|d| &d.value).unwrap_or(&Value::Null);
+        let (applied, mut now) = self.apply_rules(rules, section).await?;
         let error = applied.as_ref().err();
         let mut restored = None;
         if error.is_some() {
@@ -167,7 +168,9 @@ impl Following {
             if self.good.is_null()
                 && let Some(last) = self.last_good(h).await?
             {
-                let (applied, then) = self.apply(figures::section_of(&last["set"], &host)).await?;
+                let (applied, then) = self
+                    .apply_rules(&last["hosts"], figures::section_of(&last["set"], &host))
+                    .await?;
                 match applied {
                     Ok(_) => {
                         now = then;
@@ -203,7 +206,7 @@ impl Following {
             self.good = json!({"figures":figures,"pool_bytes":pool_bytes,
                 "since":utc_stamp(h.clock().now()),
                 "rules_revision":revision.filter(|_| error.is_none())});
-            if let Some(last) = restored {
+            if let Some(last) = &restored {
                 self.good["rules_revision"] = last["rules_revision"].clone();
                 if last["figures"] == self.good["figures"] {
                     self.good["since"] = last["since"].clone();
@@ -211,6 +214,14 @@ impl Following {
             }
         }
         self.good["set"] = set;
+        if let Some(last) = &restored {
+            self.good["hosts"] = last["hosts"].clone();
+        } else if error.is_none() {
+            self.good["hosts"] = rules
+                .get("hosts")
+                .map(|hosts| json!({"hosts": hosts}))
+                .unwrap_or(Value::Null);
+        }
         self.unknown = applied.unwrap_or_default();
         self.show(h).await;
         Ok(())
@@ -286,18 +297,28 @@ impl Following {
 
     /// Apply the section: the names there that this version does not know, or why the
     /// last good set stays. And what is in force then, with the bytes of the step pool.
+    #[cfg(test)]
     async fn apply(&self, section: Value) -> Result<(Applied, (Value, Option<u64>))> {
+        self.apply_rules(&Value::Null, section).await
+    }
+
+    async fn apply_rules(
+        &self,
+        rules: &Value,
+        section: Value,
+    ) -> Result<(Applied, (Value, Option<u64>))> {
         let lane = self.worker.lane.clone();
         // The pool's ledger is on disk.
         let processors = lane.processors();
         let slots = self.worker.slots.clone();
+        let rules = rules.clone();
         Ok(tokio::task::spawn_blocking(move || {
             let pool = lane.pool();
             let applied = figures::live(&lane.cfg.resources, &section, &lane.cfg.host).and_then(
                 |(cfg, unknown)| {
                     let tests = slots_by_repo(&section, "test_slots", &lane.cfg.host)?;
                     let named = slots_by_repo(&section, "author_step_slots", &lane.cfg.host)?;
-                    let ranks = rank::Order::read(&section, &lane.cfg.host)?;
+                    let ranks = rank::Order::read_rules(&rules, &section, &lane.cfg.host)?;
                     let artifacts = figures::artifacts(&cfg)?;
                     let artifacts_listed = figures::artifacts_listed(&cfg)?;
                     let (mut operating, waits) = crate::operating::Rules::parse(&section, &lane.cfg.host)?;
