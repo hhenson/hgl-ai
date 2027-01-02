@@ -439,6 +439,8 @@ in the name of a turn that never was frees nothing, and its `in-use` names who i
 A turn there that runs no more is freed as one from the listing. Where tree does not say,
 the turn waits, the check `claims` warns, and tree is asked again at each beat until it
 says or a listing has told. An answer that comes after the listing counts for nothing.
+Where tree refuses the question itself (`bad-request`), asking again would not help: that
+is logged, and the turn starts with no warning in `claims`.
 
 - `trees` is `hgl-ai tree list --local --json`, by the front on the PATH as `roles`
   calls it, without the paths and what the event has no field for.

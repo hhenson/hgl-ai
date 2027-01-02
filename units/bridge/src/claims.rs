@@ -159,6 +159,12 @@ impl Shown {
         }
     }
 
+    /// Leave out each [`Ask::row`], also of one that is being asked again. A claim names a turn.
+    fn end_asks(&self) {
+        let turn = |(claim, _): &(Claim, String)| claim.users.iter().any(|u| identity(u).is_some());
+        self.0.lock().unwrap().retain(turn);
+    }
+
     pub fn check(&self) -> kit::Check {
         const NAME: &str = "claims";
         let held = self.0.lock().unwrap();
@@ -254,9 +260,8 @@ impl Claims {
     /// It has told of every tree, so no start asks any longer.
     fn listed(&mut self, bus: &Bus, mut claims: Vec<Claim>) {
         *bus.bound.holders.0.lock().unwrap() = None;
-        for ask in std::mem::take(&mut self.unknown) {
-            self.shown.set(&ask.row(), None);
-        }
+        self.unknown.clear();
+        self.shown.end_asks();
         self.unsettled(&mut claims);
         self.before_list.clear();
         for claim in claims {
@@ -1268,19 +1273,44 @@ mod tests {
         assert!(t.claims.shown().check().line().starts_with("ok"));
     }
 
-    /// A good listing ends the wait of a start that tree never told.
+    /// A good listing ends the wait of a start that tree never told, and its warning, also
+    /// while tree is asked again. The warning of a claim stays.
     #[tokio::test]
     async fn a_listing_lets_a_start_go_that_tree_did_not_tell() {
-        let mut t = T::new(vec![in_use("another command holds the place lock")]);
-        t.asks();
-        let said = t.holder().await;
-        t.answered(said);
-        assert!(!t.known());
-        t.claims.listed(&t.bus, vec![]);
-        assert!(t.known());
-        assert!(t.claims.shown().check().line().starts_with("ok"));
-        t.claims.again(&t.bus);
-        assert!(t.claims.holders.is_empty());
+        let busy = || in_use("another command holds the place lock");
+        for retried in [false, true] {
+            let mut t = T::new(vec![busy(), busy()]);
+            t.asks();
+            let said = t.holder().await;
+            t.answered(said);
+            assert!(!t.known());
+            let mut other = claim(&[CUT]);
+            other.key = "host-a=demo=13".into();
+            t.claims.held.push(other.clone());
+            t.claims.settle(other, Freed::Later("locked".into()));
+            let waiting = std::mem::take(&mut t.claims.waiting);
+            if retried {
+                t.claims.again(&t.bus);
+            }
+            t.claims.listed = None;
+            t.claims.listed(&t.bus, vec![]);
+            assert!(t.known());
+            let shows_the_claim_alone = |t: &T| {
+                let line = t.claims.shown().check().line();
+                assert!(line.contains("host-a=demo=13: locked"), "{line}");
+                assert!(!line.contains(KEY), "{line}");
+            };
+            shows_the_claim_alone(&t);
+            if retried {
+                let late = t.holder().await;
+                t.answered(late);
+                shows_the_claim_alone(&t);
+            }
+            t.claims.again(&t.bus);
+            assert!(t.claims.holders.is_empty());
+            t.claims.settle(waiting[0].clone(), Freed::Yes);
+            assert!(t.claims.shown().check().line().starts_with("ok"));
+        }
     }
 
     #[tokio::test]
