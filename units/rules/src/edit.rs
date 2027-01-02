@@ -332,6 +332,87 @@ fn replace(map: &mut Value, key: &str, v: &Value) {
     }
 }
 
+struct HostRepoField {
+    expected: &'static str,
+    allow_host_row: bool,
+}
+
+/// Only these fields take HOST.REPO. Keep the existing whole-host writes
+/// for author_cargo, including clearing a row with null.
+fn host_repo_field(section: &str, field: &str) -> Option<HostRepoField> {
+    Some(match (section, field) {
+        ("builder", "test_slots") => HostRepoField {
+            expected: "an integer from 0 to 4294967295",
+            allow_host_row: false,
+        },
+        ("roles", "author_cargo") => HostRepoField {
+            expected: "true or false",
+            allow_host_row: true,
+        },
+        _ => return None,
+    })
+}
+
+/// Both v1 messages limit the entire map key, including the dot.
+pub fn check_pair_length(body: &Value) -> Result<()> {
+    const LIMIT: usize = 100;
+    let Some(key) = body["key"].as_str() else {
+        return Ok(());
+    };
+    let mut parts = key.splitn(3, '.');
+    if let (Some(section), Some(field), Some(pair)) = (parts.next(), parts.next(), parts.next())
+        && host_repo_field(section, field).is_some()
+        && pair.contains('.')
+    {
+        let length = pair.chars().count();
+        ensure!(
+            length <= LIMIT,
+            "{} has {length} characters in HOST.REPO, limit {LIMIT}",
+            single_line(key, 200)
+        );
+    }
+    Ok(())
+}
+
+fn host_repo_key<'a>(
+    section: &str,
+    field: &str,
+    key: &str,
+    names: &'a str,
+    value: &Value,
+) -> Result<Option<(&'a str, &'a str)>> {
+    let Some(spec) = host_repo_field(section, field) else {
+        return Ok(None);
+    };
+    let Some((host, repo)) = names.split_once('.') else {
+        ensure!(
+            spec.allow_host_row && (value.is_object() || value.is_null()),
+            "{key} expects {section}.{field}.HOST.REPO with {}",
+            spec.expected
+        );
+        ensure!(
+            value.is_null() || schema::host_repo_value(section, field, true, value),
+            "{key} expects a map of repository names to {}",
+            spec.expected
+        );
+        return Ok(None);
+    };
+    ensure!(
+        hub::is_host(host),
+        "{key} needs a host name before the repository"
+    );
+    ensure!(
+        hub::is_repo(repo),
+        "{key} needs a repository name after the host"
+    );
+    ensure!(
+        value.is_null() || schema::host_repo_value(section, field, false, value),
+        "{key} expects {}",
+        spec.expected
+    );
+    Ok(Some((host, repo)))
+}
+
 /// One figure of the lander's service, within the limits of the schema.
 fn lander_figure(doc: &mut Value, name: &str, value: &Value) -> Result<()> {
     let figure = schema::sections()["lander"]["properties"]["figures"]["properties"]
@@ -352,7 +433,6 @@ fn lander_figure(doc: &mut Value, name: &str, value: &Value) -> Result<()> {
     replace(&mut doc["lander"]["figures"], name, value);
     Ok(())
 }
-
 fn write(
     doc: &mut Value,
     key: &str,
@@ -428,14 +508,22 @@ fn write(
     let (field, k) = if shape.get("additionalProperties").is_some() {
         (None, sub)
     } else {
-        let (f, k) = sub
-            .split_once('.')
-            .context("expected a map field and key")?;
+        let (f, k) = sub.split_once('.').with_context(|| {
+            if host_repo_field(section, sub).is_some() {
+                format!("{key} expects {key}.HOST.REPO")
+            } else {
+                "expected a map field and key".into()
+            }
+        })?;
         ensure!(
             shape["properties"][f].get("additionalProperties").is_some(),
             "not a map field"
         );
         (Some(f), k)
+    };
+    let pair = match field {
+        Some(f) => host_repo_key(section, f, key, k, value)?,
+        None => None,
     };
     if value.is_null()
         && (doc.get(section).is_none() || field.is_some_and(|f| doc[section].get(f).is_none()))
@@ -453,12 +541,10 @@ fn write(
     if let Some(f) = field {
         map = &mut map[f];
     }
-    if section == "builder" && field == Some("test_slots") {
-        let (host, repo) = k.split_once('.').context("expected test_slots.HOST.REPO")?;
-        ensure!(
-            hub::is_host(host) && hub::is_repo(repo),
-            "invalid host or repository"
-        );
+    if let Some((host, repo)) = pair {
+        if value.is_null() && map.get(host).is_none() {
+            return Ok(());
+        }
         replace(&mut map[host], repo, value);
         if map[host].as_object().is_none_or(|v| v.is_empty()) {
             replace(map, host, &Value::Null);

@@ -181,6 +181,14 @@ case $1 in
         ctl enable "$other"
         ctl disable "$unit"
         ctl --no-block stop "$unit" ;;
+    # Once more, for a stop that is under way: systemd signals it only once. One that has
+    # ended meanwhile needs nothing. It does not wait.
+    again)
+        if run /bin/sh -c '
+            [ "$(/usr/bin/systemctl "$1" show --property=ActiveState --value "$2")" = deactivating ]
+        ' again "$scope" "$unit"; then
+            run /usr/bin/systemctl "$scope" kill --signal=SIGTERM --kill-whom=main "$unit" || :
+        fi ;;
     keep)
         [ -z "$3" ] || end_rejected "$unit" "$3" "$4"
         clear_failed "$unit"

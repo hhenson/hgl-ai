@@ -10,7 +10,7 @@ use crate::{
     note_checks::check_pass,
     note_send::{self, Cause, Outbox, Pass, TurnHandler},
     prepared::{self, Answer, Bridge},
-    prompt, record,
+    programs, prompt, record,
     redact::single_line,
     review::Kind,
     run_lock::{Idle, RunLock},
@@ -24,6 +24,7 @@ use crate::{
     },
 };
 use anyhow::{Context as _, Result, ensure};
+use hgl_ai_kit::clock::{Clock as _, UtcClock};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell, collections::BTreeMap, fs::File, io::Write, os::unix::fs::OpenOptionsExt,
@@ -116,6 +117,14 @@ enum Unmade {
 }
 
 impl Checkout {
+    /// Make the programs of landed main ready, before the prompt says which are there.
+    fn programs(&self, env: &Env, j: &Job, limits: &Limits, session: &std::path::Path) {
+        let own = [self.dir.as_path(), self.trees.checkout.as_path(), session];
+        let _ = j
+            .runnable
+            .set(programs::prepare(env, j, limits, own, UtcClock.now()));
+    }
+
     fn lock_primary(made: &Value, j: &Job) -> Result<Self> {
         let meta = made["file"].clone();
         let file: TaskFile = serde_json::from_value(meta.clone())?;
@@ -1954,6 +1963,8 @@ async fn run_held(
             ensure!(control.ended().is_none(), "ended before the run");
             let main = work::read_work(&ck.dir)?.main;
             let ready = Ask::of(&ck.trees, main.as_deref())?;
+            let session = launch::session(env, &handler, &ck.dir, control, &mut run).await?;
+            ck.programs(env, j, &limits, session.dir());
             let prompt_limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
             let fitted = prompt::build_fitted(
                 prompt::Context {
@@ -1982,7 +1993,10 @@ async fn run_held(
             record::reset_audit(&ck.dir);
             ck.forget_given(j)?;
             let prompt = fitted.prompt;
-            launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
+            launch::run_with(
+                env, &handler, &ck.dir, session, prompt, idle, out, control, &mut run,
+            )
+            .await
         };
         if let Err(e) = launched.await {
             run.failed(e);
@@ -2378,7 +2392,7 @@ async fn review_turn(
     let diff = scope.render_diff(&ck.trees, review, limit)?;
     let base_text = prompt::start(&base);
     let given = j.resume().and_then(|_| prior.given.get(&j.session_name()));
-    let fitted = prompt::review_fitted(
+    let mut fitted = prompt::review_fitted(
         j, review, &scope, given, &limits, relay, &base_text, &diff, &ck.dir, limit,
     )?;
     let prepared = prepared::request(
@@ -2394,10 +2408,21 @@ async fn review_turn(
     }
     ck.forget_given(j)?;
     let mut run = Run::default();
-    let prompt = fitted.prompt;
-    if let Err(e) =
-        launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
-    {
+    let launched = async {
+        let session = launch::session(env, &handler, &ck.dir, control, &mut run).await?;
+        if review.kind == Kind::Review && j.programs.as_ref().is_some_and(|rows| !rows.is_empty()) {
+            ck.programs(env, j, &limits, session.dir());
+            fitted = prompt::review_fitted(
+                j, review, &scope, given, &limits, relay, &base_text, &diff, &ck.dir, limit,
+            )?;
+        }
+        let prompt = std::mem::take(&mut fitted.prompt);
+        launch::run_with(
+            env, &handler, &ck.dir, session, prompt, idle, out, control, &mut run,
+        )
+        .await
+    };
+    if let Err(e) = launched.await {
         run.failed(e);
     }
     // What is left of the run can still write, so the checkout is looked at after its end.

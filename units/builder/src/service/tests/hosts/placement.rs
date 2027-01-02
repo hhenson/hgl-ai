@@ -560,8 +560,12 @@ async fn a_reserved_check_cannot_mask_a_missing_sdk_at_either_consumer() {
 async fn unsupported_manual(repo: &str, recipe: &str) {
     for arm_first in [false, true] {
         let (memory, _) = fleet();
-        let a = Site::new(&memory, LINUX).await;
-        let b = Site::new(&memory, MAC).await;
+        let mut a = Site::new(&memory, LINUX).await;
+        let mut b = Site::new(&memory, MAC).await;
+        if repo == crate::unit::HOME {
+            a.set_judge(Some(repo)).await;
+            b.set_judge(Some(repo)).await;
+        }
         let x86 = pair(&a, "aarch64").await;
         let mut lane = Lane::for_shell(b.worker.lane.cfg.clone()).await.unwrap();
         lane.arch = "aarch64".into();
@@ -697,29 +701,35 @@ async fn local_choice_survives_a_load_change_before_admission() {
     worker.drained().await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
-    let (memory, _) = fleet();
-    let site = Site::new(&memory, LINUX).await;
-    up(&memory, MAC).await;
-    let worker = pair(&site, "aarch64").await;
-    let dir = worker.lane.cfg.root.join("placement").join("a".repeat(40));
-    fs::create_dir(&dir).unwrap();
+fn reserved_check_request(dir: &std::path::Path, repo: &str) -> Message {
     fs::write(
         dir.join("demo"),
         format!(
             "{}[[step]]\nname='checks-units'\narch=['x86_64']\nrun='false'\n",
-            RECIPE.replace("repo='demo'", "repo='hgl-ai'")
+            RECIPE.replace("repo='demo'", &format!("repo='{repo}'"))
         ),
     )
     .unwrap();
     let mut ask = role_request(FIRST);
-    ask.body["repo"] = "hgl-ai".into();
-    ask.env.about.as_mut().unwrap().repo = Some("hgl-ai".into());
+    ask.body["repo"] = repo.into();
+    ask.env.about.as_mut().unwrap().repo = Some(repo.into());
     ask.body["purpose"] = "iterate".into();
     ask.body["worktree_trigger"] = "manual".into();
     ask.body["steps"] = json!(["checks-units"]);
     ask.body.as_object_mut().unwrap().remove("arch");
+    ask
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
+    let (memory, _) = fleet();
+    let mut site = Site::new(&memory, LINUX).await;
+    site.set_judge(Some("hgl-ai")).await;
+    up(&memory, MAC).await;
+    let worker = pair(&site, "aarch64").await;
+    let dir = worker.lane.cfg.root.join("placement").join("a".repeat(40));
+    fs::create_dir(&dir).unwrap();
+    let mut ask = reserved_check_request(&dir, "hgl-ai");
     assert_eq!(
         worker
             .route(site.h.as_ref(), &ask)
@@ -763,7 +773,8 @@ async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
 #[tokio::test(start_paused = true)]
 async fn an_explicit_artifact_check_uses_the_declared_sdk() {
     let (memory, _) = fleet();
-    let site = Site::new(&memory, LINUX).await;
+    let mut site = Site::new(&memory, LINUX).await;
+    site.set_judge(Some("hgl-ai")).await;
     up(&memory, MAC).await;
     let worker = pair(&site, "aarch64").await;
     let h = site.h.as_ref();
@@ -808,7 +819,8 @@ async fn an_explicit_artifact_check_uses_the_declared_sdk() {
 #[tokio::test(start_paused = true)]
 async fn explicit_names_include_generated_checks_and_require_every_cpu_match() {
     let (memory, _) = fleet();
-    let site = Site::new(&memory, LINUX).await;
+    let mut site = Site::new(&memory, LINUX).await;
+    site.set_judge(Some("hgl-ai")).await;
     up(&memory, MAC).await;
     let worker = pair(&site, "aarch64").await;
     let h = site.h.as_ref();
@@ -840,6 +852,92 @@ async fn explicit_names_include_generated_checks_and_require_every_cpu_match() {
         worker.select(h, &b, None, None).await.unwrap().as_deref(),
         Some(MAC)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_configured_second_judge_repository_gets_generated_checks_and_reserved_name_routing() {
+    let (memory, _) = fleet();
+    let mut site = Site::new(&memory, LINUX).await;
+    site.set_judge(Some("second")).await;
+    up(&memory, MAC).await;
+    let worker = pair(&site, "aarch64").await;
+    let h = site.h.as_ref();
+    let head = "a".repeat(40);
+    let dir = worker.lane.cfg.root.join("placement").join(&head);
+    fs::create_dir(&dir).unwrap();
+
+    // Explicit generated check names and compile-only quick checks follow judge_repository.
+    for (repo, expect_judge) in [("second", true), ("hgl-ai", false)] {
+        let recipe = format!(
+            "repo='{repo}'\nunit='demo'\n[[step]]\nname='compile'\nrun='cargo test --no-run --message-format=json'\nparser='cargo'\n"
+        );
+        fs::write(dir.join("demo"), &recipe).unwrap();
+
+        let mut manual = ready(FIRST).body;
+        manual["repo"] = repo.into();
+        manual["purpose"] = "iterate".into();
+        manual["worktree_trigger"] = "manual".into();
+        manual["steps"] = json!(["checks-units"]);
+        assert_eq!(
+            worker
+                .select(h, &manual, None, None)
+                .await
+                .unwrap()
+                .as_deref(),
+            expect_judge.then_some(LINUX),
+            "manual generated check for {repo}"
+        );
+
+        let mut compile = gate().body;
+        compile["repo"] = repo.into();
+        compile["unit"] = "demo".into();
+        compile["base"] = head.clone().into();
+        compile["head"] = head.clone().into();
+        compile["platform"] = "linux".into();
+        compile["arch"] = "x86_64".into();
+        compile["compile_only"] = json!({"quick_steps":["checks-change","checks-units"]});
+        assert_eq!(
+            worker
+                .select(h, &compile, None, None)
+                .await
+                .unwrap()
+                .as_deref(),
+            expect_judge.then_some(LINUX),
+            "compile-only quick checks for {repo}"
+        );
+
+        // Reserved check name conflict screening applies only to the configured judge.
+        let ask = reserved_check_request(&dir, repo);
+        assert_eq!(
+            worker.route(h, &ask).await.unwrap().as_deref(),
+            Some(if expect_judge { MAC } else { LINUX }),
+            "reserved name conflict routing for {repo}"
+        );
+    }
+
+    // Without judge_repository configured, neither repository receives generated checks.
+    site.set_judge(None).await;
+    let h = site.h.as_ref();
+    let unjudged = pair(&site, "aarch64").await;
+    for repo in ["second", "hgl-ai"] {
+        fs::write(
+            dir.join("demo"),
+            RECIPE.replace("repo='demo'", &format!("repo='{repo}'")),
+        )
+        .unwrap();
+        let mut manual = ready(FIRST).body;
+        manual["repo"] = repo.into();
+        manual["purpose"] = "iterate".into();
+        manual["worktree_trigger"] = "manual".into();
+        manual["steps"] = json!(["checks-units"]);
+        assert!(
+            unjudged
+                .select(h, &manual, None, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 const SPLIT: &str = r#"

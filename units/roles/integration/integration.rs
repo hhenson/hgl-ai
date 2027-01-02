@@ -32,6 +32,8 @@ mod distil;
 mod ended;
 #[path = "escalate/mod.rs"]
 mod escalate;
+#[path = "exchange/mod.rs"]
+mod exchange;
 #[path = "follow_check/mod.rs"]
 mod follow_check;
 #[path = "layers/mod.rs"]
@@ -54,6 +56,8 @@ mod place;
 mod platform;
 #[path = "prepared/mod.rs"]
 mod prepared;
+#[path = "programs/mod.rs"]
+mod programs;
 #[path = "record/mod.rs"]
 mod record;
 #[path = "relay/mod.rs"]
@@ -792,30 +796,27 @@ fn assert_writer(r: &Value, j: &Value, start: &str) {
     assert_eq!(r["record"]["start_head"], start);
 }
 
+/// The program `bin` of another unit, built here.
+fn built(unit: &str, bin: &str) -> PathBuf {
+    let build_dir = std::env::var_os("HGL_AI_BUILD_DIR")
+        .expect("run the Roles integration recipe to build another unit");
+    let target = PathBuf::from(build_dir).join(unit);
+    let status = Command::new(env!("CARGO"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["build", "--locked", "--manifest-path"])
+        .arg(format!("../{unit}/Cargo.toml"))
+        .args(["--bin", bin, "--target-dir"])
+        .arg(&target)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not build {unit}: {status}");
+    target.join("debug").join(bin)
+}
+
 impl Fixture {
     fn use_real_tree(&mut self) {
         static TREE: OnceLock<PathBuf> = OnceLock::new();
-        let binary = TREE.get_or_init(|| {
-            let build_dir = std::env::var_os("HGL_AI_BUILD_DIR")
-                .expect("run the Roles integration recipe to build Tree");
-            let target = PathBuf::from(build_dir).join("tree");
-            let status = Command::new(env!("CARGO"))
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
-                .args([
-                    "build",
-                    "--locked",
-                    "--manifest-path",
-                    "../tree/Cargo.toml",
-                    "--bin",
-                    "tree",
-                    "--target-dir",
-                ])
-                .arg(&target)
-                .status()
-                .unwrap();
-            assert!(status.success(), "could not build Tree: {status}");
-            target.join("debug/tree")
-        });
+        let binary = TREE.get_or_init(|| built("tree", "tree"));
         assert!(
             binary.is_file(),
             "missing staged Tree at {}",

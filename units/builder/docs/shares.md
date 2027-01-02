@@ -136,8 +136,15 @@ neither. [Order](../../../design/v3/hosts.md#order) says which build that can st
 first, and [Until it is built](../../../design/v3/hosts.md#until-it-is-built) has the
 defaults and settings of today.
 A gate whose checkout is in use changes the order of no other build.
-Within a step pool gates also pass ordinary requests, even after their
-backfill window expires.
+The steps of the pool go in the same order as the builds, by the `rank` in the build's
+record: a class, the task's priority and the time asked, by the hub's clock.
+So where `queue_order` has Ready first, its steps go before those of a gate, and the steps
+of a build past `queue_wait_minutes` go before all others.
+A gate also holds back the steps that go after it while it does not fit itself. Any other
+step is passed by those that fit until its backfill window expires. A small step passes
+only what cannot run now.
+During a handover each builder orders its own steps. Ordinary steps of the new one
+wait for the queue of the old one.
 
 Artifact and release builds take turns by repository, unit, platform and
 architecture across hosts. Each host records its intent before checking for

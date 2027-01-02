@@ -59,6 +59,7 @@ impl Worker {
         };
         crate::build::check_build_id(&id)?;
         let mut r = self.initial(h, &id, asked);
+        date(h, m, &mut r);
         if let Some(old) = old {
             repeats(&mut r, m, old);
             if !old["asked_order"].is_null() {
@@ -273,11 +274,7 @@ impl Worker {
             return Ok(false);
         }
         let mut next = self.initial(hub, &id, asked);
-        for k in absent::KEPT {
-            if !d.value[k].is_null() {
-                next[k] = d.value[k].clone();
-            }
-        }
+        absent::keep(&d.value, &mut next);
         let why = reason_key(&next);
         next[why] = choice["reason"].clone();
         // The revision decides, also against a stop or if another choice came meanwhile.

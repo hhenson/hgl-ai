@@ -1376,6 +1376,27 @@ impl Bench {
             .unwrap()
     }
 
+    /// Drive a request to a running service whose forge or GitHub reads run off the handler and
+    /// defer the delivery until the next retry on the scripted clock.
+    pub async fn ask_service<T>(
+        &self,
+        running: &mut Running,
+        ask: impl std::future::Future<Output = T>,
+    ) -> T {
+        let mut ask = Box::pin(ask);
+        let mut seen = running.status().deferred.len();
+        loop {
+            let more = running.wait(|s| s.deferred.len() > seen);
+            tokio::select! {
+                done = &mut ask => return done,
+                status = more => {
+                    seen = status.deferred.len();
+                    self.clock.advance(Duration::seconds(30));
+                }
+            }
+        }
+    }
+
     pub fn installed(&self) -> Installed {
         Installed::new(Some(self.file()))
     }
@@ -1444,6 +1465,20 @@ impl Bench {
             Started::No(why) => why,
             Started::Yes => panic!("a run was started"),
         }
+    }
+
+    /// Wait until `doc.release.run.<repo>` has been written with `id`.
+    pub async fn wait_run_id(&self, repo: &str, id: &str) {
+        let key = run::key(repo).unwrap();
+        let id = id.to_owned();
+        self.bus
+            .until(move |hub| {
+                hub.writes()
+                    .iter()
+                    .rfind(|w| w.name == key)
+                    .is_some_and(|w| w.value["id"] == id)
+            })
+            .await;
     }
 
     /// The run's document, which its contract accepts.

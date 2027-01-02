@@ -48,9 +48,9 @@ pub(super) async fn limits(memory: &MemoryHub, workers: &[&Worker], host: &str, 
             let n = set[figure].as_u64().map(|n| ("demo".to_owned(), n as u32));
             n.into_iter().collect()
         };
-        let policy = queue::policy::Policy::default();
+        let ranks = rank::Order::default();
         let (tests, named) = (of("test_slots"), of("author_step_slots"));
-        (worker.slots).configure(worker.slots.limit(), tests, named, policy);
+        (worker.slots).configure(worker.slots.limit(), tests, named, ranks);
         let (rules, _) = crate::operating::Rules::parse(&section, host).unwrap();
         worker.lane.operating.set(rules);
     }
@@ -358,9 +358,9 @@ async fn a_host_counts_by_what_an_author_may_name_there() {
     a.control("active").await;
     let slots = |n| {
         let (tests, named) = ([("demo".into(), 2)], [("demo".into(), n)]);
-        let policy = queue::policy::Policy::default();
+        let ranks = rank::Order::default();
         let limit = a.worker.slots.limit();
-        (a.worker.slots).configure(limit, tests.into(), named.into(), policy);
+        (a.worker.slots).configure(limit, tests.into(), named.into(), ranks);
     };
     slots(0);
     assert_eq!(found(&ask).await, [LINUX]);

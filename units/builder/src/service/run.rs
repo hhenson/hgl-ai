@@ -536,7 +536,10 @@ impl Worker {
         self.save(h.as_ref(), &mut d).await?;
         let r = &mut d.value;
         // One choice of the checks program for the whole build.
-        let mut landed = if r["repo"] == crate::unit::HOME {
+        let mut landed = if r["repo"]
+            .as_str()
+            .is_some_and(|repo| self.lane.cfg.is_judge(repo))
+        {
             self.landed_checks(rows())
         } else {
             Vec::new()
@@ -882,10 +885,13 @@ impl Worker {
         &self,
         rows: impl Iterator<Item = &'a Value> + Clone,
     ) -> Vec<crate::lane::Landed> {
-        let home = json!({"repo":crate::unit::HOME});
+        let Some(judge) = self.lane.cfg.judge_repository.as_deref() else {
+            return Vec::new();
+        };
+        let judge = json!({"repo": judge});
         let (os, arch) = (self.lane.exec.platform(), self.lane.arch.as_str());
         let host = &self.lane.cfg.host;
-        let here = |r: &&Value| package_available(rows.clone(), r, &home, host, os.as_str(), arch);
+        let here = |r: &&Value| package_available(rows.clone(), r, &judge, host, os.as_str(), arch);
         let mut found: Vec<_> = rows.clone().filter(here).collect();
         // The ids begin with the time of the ask.
         found.sort_by_key(|r| r["id"].as_str());
@@ -1140,7 +1146,7 @@ pub(super) async fn admit_while(
             {
                 // Give the leader priority before releasing the follower's place.
                 let _priority = match worker {
-                    Some(worker) if turn(r) == Turn::Gate && turn(&d.value) != Turn::Gate => {
+                    Some(worker) if is_gate(r) && !is_gate(&d.value) => {
                         Some(worker.attach_gate(field(&d.value, "id")?))
                     }
                     _ => None,

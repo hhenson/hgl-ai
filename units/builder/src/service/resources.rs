@@ -272,20 +272,21 @@ impl Following {
                 |(cfg, unknown)| {
                     let tests = slots_by_repo(&section, "test_slots", &lane.cfg.host)?;
                     let named = slots_by_repo(&section, "author_step_slots", &lane.cfg.host)?;
-                    let policy = queue::policy::Policy::read(&section, &lane.cfg.host)?;
+                    let ranks = rank::Order::read(&section, &lane.cfg.host)?;
                     let artifacts = figures::artifacts(&cfg)?;
                     let (mut operating, waits) = crate::operating::Rules::parse(&section, &lane.cfg.host)?;
                     operating.peer_slots.retain(|peer, _| lane.cfg.peers.contains_key(peer));
                     lane.cfg.waits.apply_rules(waits, || {
                         if let Some(pool) = pool {
                             pool.adjust(&cfg)?;
+                            pool.set_order(ranks.clone());
                         } else {
                             let rules = figures::Rules::unpooled(&cfg);
                             *lane.serial_jobs.write().unwrap() = rules;
                         }
                         apply_resource_limit(&lane, figures::resource_store(&cfg));
                         lane.artifact_limit.set(artifacts);
-                        slots.configure(cfg.slots.unwrap_or(cfg.concurrency.max(1)), tests, named, policy);
+                        slots.configure(cfg.slots.unwrap_or(cfg.concurrency.max(1)), tests, named, ranks);
                         lane.operating.set(operating);
                         Ok(())
                     })?;

@@ -106,6 +106,15 @@ impl Site {
         .await
         .unwrap();
     }
+
+    pub(super) async fn set_judge(&mut self, repo: Option<&str>) {
+        let mut cfg = self.worker.lane.cfg.clone();
+        cfg.judge_repository = repo.map(str::to_owned);
+        let mut lane = Lane::for_shell(cfg).await.unwrap();
+        lane.exec = self.worker.lane.exec.clone();
+        lane.arch = self.worker.lane.arch.clone();
+        self.worker = Worker::new(lane);
+    }
 }
 
 /// A builder that runs, where a test needs no more of it.
@@ -187,6 +196,65 @@ async fn mac_seat_asks_linux_once_even_if_passer_stops_before_ack() {
     service.stop().await.unwrap();
     linux.worker.quiesce();
     linux.worker.drained().await;
+}
+
+/// hgl-ai#8247: a passed request keeps the original hub time, both on a remote first
+/// choice and when a local choice stops before creating the build and is passed later.
+#[tokio::test(start_paused = true)]
+async fn a_passed_build_keeps_when_the_hub_took_the_original() {
+    for local_first in [false, true] {
+        let (memory, clock) = fleet();
+        clock.advance(chrono::Duration::milliseconds(345));
+        let linux = Site::new(&memory, LINUX).await;
+        let mac = Site::new(&memory, MAC).await;
+        linux.control("draining").await;
+        let bridge = memory.connect("bridge.host-b");
+        let asked = bridge.clock().now();
+        let ask = bridge.request(ready(FIRST), asked + chrono::Duration::hours(2));
+        tokio::pin!(ask);
+        assert!(ask.as_mut().now_or_never().is_none());
+        let route = "doc.builder.request-host.req.builder.run.original";
+        if local_first {
+            memory.cut("doc.builder.request-claim.req.builder.run.original", 0);
+            assert!(linux.serve().await.join().await.is_err());
+            assert!(records(linux.h.as_ref()).await.unwrap().is_empty());
+            let saved = linux.h.doc_get(route).await.unwrap().unwrap().value;
+            assert_eq!(saved["host"], LINUX);
+            assert_eq!(saved["passed"], false);
+        }
+        clock.advance(chrono::Duration::minutes(61));
+        sign(linux.h.as_ref(), LINUX).await;
+        sign(mac.h.as_ref(), MAC).await;
+        let mut passer = mac.serve().await;
+        passer.wait(|s| !s.passed.is_empty()).await;
+        let copy = memory.stored().last().unwrap().decode().unwrap();
+        passer.stop().await.unwrap();
+        let saved = linux.h.doc_get(route).await.unwrap().unwrap().value;
+        assert_eq!(saved["passed"], true);
+        clock.advance(chrono::Duration::minutes(5));
+        sign(linux.h.as_ref(), LINUX).await;
+        // Before the kit attaches the route's original time, a passed copy has none,
+        // and `date` falls back to the copy's hub acceptance time, not local now.
+        assert_eq!(copy.original_accepted_at(), None);
+        let copy_at = copy.accepted_at().unwrap();
+        assert!(copy_at > asked && copy_at < linux.h.clock().now());
+        let mut fallback = json!({"purpose":"ready"});
+        date(linux.h.as_ref(), &copy, &mut fallback);
+        assert_eq!(crate::rank::of_record(&fallback).asked, Some(copy_at));
+        let service = linux.serve().await;
+        let answer = reply(ask.await);
+        assert_eq!(answer.env.sender, "builder.host-a");
+        assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+        let saved = get(linux.h.as_ref(), FIRST).await.unwrap().value;
+        assert_eq!(
+            crate::rank::of_record(&saved).asked,
+            Some(asked),
+            "local_first={local_first}"
+        );
+        service.stop().await.unwrap();
+        linux.worker.quiesce();
+        linux.worker.drained().await;
+    }
 }
 
 /// Ask at once for a range of the log and of the piece that [`log_fixture`] made with
