@@ -823,11 +823,11 @@ fn merge_args<'a>(start: &'a str, head: &'a str) -> [&'a str; 6] {
     ]
 }
 
-const MERGES: &[&str] = &["--no-replace-objects"];
+pub(crate) const MERGES: &[&str] = &["--no-replace-objects"];
 
 /// The rest of [`MERGES`] for each merge. Git takes the attributes of one commit for a whole
 /// command, so each merge has a command of its own.
-fn merge_lines(merges: &[(&str, &str)]) -> String {
+pub(crate) fn merge_lines(merges: &[(&str, &str)]) -> String {
     let lines = merges.iter().map(|(start, head)| {
         format!("--attr-source={start} merge-tree --write-tree --no-messages {start} {head}\n")
     });

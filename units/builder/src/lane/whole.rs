@@ -380,7 +380,14 @@ run = "true"
                 b["compile_only"]["quick_steps"] = json!(["manual", "sdk"]);
             }
             let proof = compile::evidence(&recipe, Some(&w), true, &b, "tree", 1);
-            compile::select_for(&mut recipe, &b, crate::build::Platform::Linux, Some(&w)).unwrap();
+            compile::select_for(
+                &mut recipe,
+                &b,
+                crate::build::Platform::Linux,
+                Some(&w),
+                false,
+            )
+            .unwrap();
             assert_eq!(recipe.steps.len(), 3);
             assert_eq!(w.compared, base());
             assert_eq!(proof["build"][0]["name"], "checks-change");

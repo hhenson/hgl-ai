@@ -106,6 +106,15 @@ impl Site {
         .await
         .unwrap();
     }
+
+    pub(super) async fn set_judge(&mut self, repo: Option<&str>) {
+        let mut cfg = self.worker.lane.cfg.clone();
+        cfg.judge_repository = repo.map(str::to_owned);
+        let mut lane = Lane::for_shell(cfg).await.unwrap();
+        lane.exec = self.worker.lane.exec.clone();
+        lane.arch = self.worker.lane.arch.clone();
+        self.worker = Worker::new(lane);
+    }
 }
 
 /// A builder that runs, where a test needs no more of it.
