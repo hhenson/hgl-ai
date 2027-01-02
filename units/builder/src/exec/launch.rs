@@ -4,6 +4,8 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use hgl_ai_kit::cap;
+
 use crate::cap::{CapSpec, Method};
 use crate::container::{self, NONCE_ENV, SLICE_ENV};
 
@@ -19,13 +21,12 @@ impl Method {
         {
             static METHOD: std::sync::OnceLock<Method> = std::sync::OnceLock::new();
             *METHOD.get_or_init(|| {
-                let cap = std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into());
-                let out = probe(cap).output();
+                let program = std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into());
+                let out = probe(program).output();
                 if let Ok(out) = out
                     && out.status.success()
-                    && let Ok(CapReply::Result(r)) =
-                        cap_output(out.stderr.as_slice(), Box::new(io::sink()))
-                    && r.method.as_deref() == Some("scope")
+                    && let Ok(CapReply::Result(r)) = cap_output(out.stderr.as_slice(), io::sink())
+                    && r.method == Some(cap::Method::Scope)
                     && r.started != Some(false)
                 {
                     return Method::Scope;
@@ -44,12 +45,15 @@ impl Method {
 /// on a full host cap would hold it back or refuse it, and the answer is kept (hgl-ai#5076).
 #[cfg(any(target_os = "linux", test))]
 fn probe(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut cap = Command::new(program);
-    cap.args(["1G", "--time", "10s", "--profile", Profile::Build.name()])
-        .args(["--", "/usr/bin/true"])
+    let ask = cap::Ask {
+        time: Some(Duration::from_secs(10)),
+        ..cap::Ask::new(1 << 30)
+    };
+    let mut cmd = cap::command(program.as_ref(), &ask);
+    cmd.args(["--profile", Profile::Build.name(), "--", "/usr/bin/true"])
         .stdin(Stdio::null());
-    mark_pooled(&mut cap, true);
-    cap
+    mark_pooled(&mut cmd, true);
+    cmd
 }
 
 /// The probe changes only its own namespace and exits before exec. It has
@@ -1345,23 +1349,19 @@ impl Launch {
 
     fn cap_command(&self, spec: &CapSpec) -> Command {
         #[cfg(all(test, feature = "integration"))]
-        let mut command = Command::new(
-            std::path::Path::new("tests/support/cap")
-                .canonicalize()
-                .unwrap(),
-        );
+        let program = std::path::Path::new("tests/support/cap")
+            .canonicalize()
+            .unwrap()
+            .into_os_string();
         #[cfg(not(all(test, feature = "integration")))]
-        let mut command =
-            Command::new(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()));
+        let program = std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into());
+        let ask = cap::Ask {
+            time: spec.time,
+            ..cap::Ask::new(spec.mem_bytes)
+        };
+        let mut command = cap::command(&program, &ask);
         command
-            .arg(format!("{}B", spec.mem_bytes))
-            .args(["--profile", self.profile.name()]);
-        if let Some(time) = spec.time {
-            command
-                .arg("--time")
-                .arg(format!("{}s", time.as_secs().max(1)));
-        }
-        command
+            .args(["--profile", self.profile.name()])
             .arg("--kill-after")
             .arg(format!("{}s", spec.kill_after.as_secs()));
         if !spec.address_limit {
@@ -1821,26 +1821,13 @@ fn wait_for_exit(child: &std::process::Child) -> io::Result<()> {
         }
     }
 }
-#[derive(serde::Deserialize)]
-struct Outcome {
-    started: Option<bool>,
-    method: Option<String>,
-    local_oom: Option<bool>,
-    oom_kills: Option<u64>,
-    status: i32,
-    command_status: i32,
-    memory_limit: bool,
-    time_limit: bool,
-    stopped: bool,
-    peak_bytes: Option<u64>,
-}
 enum CapReply {
-    Result(Outcome),
+    Result(cap::Outcome),
     Error(String),
 }
 pub(super) fn remote_reply(r: &mut StepRun, status: i32, bytes: &[u8]) -> io::Result<()> {
     r.exit = None;
-    apply_reply(r, status, cap_output(bytes, Box::new(io::sink()))?)
+    apply_reply(r, status, cap_output(bytes, io::sink())?)
 }
 
 fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> {
@@ -1853,25 +1840,29 @@ fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> 
         }
         CapReply::Error(_) => return Err(io::Error::other("cap error status mismatch")),
     };
+    if status != outcome.status {
+        return Err(io::Error::other("cap status mismatch"));
+    }
+    if !outcome.admitted {
+        r.launched = None;
+        let message = outcome
+            .text
+            .as_deref()
+            .unwrap_or("cap did not admit command");
+        r.error = Some(crate::redact::single_line(message, 240));
+        return Ok(());
+    }
     if outcome.started == Some(false) {
         r.launched = None;
         r.error = Some("cap could not start command".into());
         return Ok(());
     }
-    if outcome.method.as_deref() == Some("scope")
+    if outcome.method == Some(cap::Method::Scope)
         && outcome.oom_kills.unwrap_or(0) > 0
         && outcome.local_oom == Some(false)
     {
         r.error = Some(crate::build::HOST_OOM.into());
         return Ok(());
-    }
-    if status != outcome.status
-        || (!(outcome.memory_limit || outcome.time_limit || outcome.stopped)
-            && status != outcome.command_status)
-        || ((outcome.memory_limit || outcome.time_limit || outcome.stopped)
-            && !matches!(status, 137 | 143))
-    {
-        return Err(io::Error::other("cap status mismatch"));
     }
     r.peak = outcome.peak_bytes;
     r.exit = Some(status);
@@ -1902,14 +1893,13 @@ fn command_ended(status: std::process::ExitStatus, reply: &io::Result<CapReply>)
 
 /// If cap's messages end with its result: whether it ran the command in a scope.
 pub(super) fn cap_result(report: impl io::Read) -> Option<bool> {
-    match cap_output(report, Box::new(io::sink())) {
-        Ok(CapReply::Result(outcome)) => Some(outcome.method.as_deref() == Some("scope")),
+    match cap_output(report, io::sink()) {
+        Ok(CapReply::Result(outcome)) => Some(outcome.method == Some(cap::Method::Scope)),
         _ => None,
     }
 }
 
-fn cap_output(mut reader: impl io::Read, mut dest: Box<dyn io::Write>) -> io::Result<CapReply> {
-    use std::io::Write;
+fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result<CapReply> {
     let mut bytes = [0; 8192];
     let mut line = Vec::new();
     let mut result = None;
@@ -1926,12 +1916,22 @@ fn cap_output(mut reader: impl io::Read, mut dest: Box<dyn io::Write>) -> io::Re
                 invalid = true;
             }
             if b == b'\n' {
-                if !long_line
-                    && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line)
-                    && value["cap"] == "result"
-                {
-                    result = serde_json::from_value(value).ok();
-                    invalid |= result.is_none();
+                if !long_line && let Ok(text) = std::str::from_utf8(&line) {
+                    match cap::read_line(text) {
+                        Some(cap::Line::Result(outcome)) => result = Some(outcome),
+                        Some(cap::Line::Soft(_) | cap::Line::Waiting(_)) => {
+                            let _ = dest.write_all(&line);
+                            let _ = dest.write_all(b"\n");
+                        }
+                        None if is_cap_result(text) => invalid = true,
+                        None => {
+                            if !line.is_empty() {
+                                diagnostic = Some(text.to_owned());
+                            }
+                            let _ = dest.write_all(&line);
+                            let _ = dest.write_all(b"\n");
+                        }
+                    }
                 } else {
                     if !line.is_empty() {
                         diagnostic = Some(String::from_utf8_lossy(&line).into_owned());
@@ -1962,6 +1962,13 @@ fn cap_output(mut reader: impl io::Read, mut dest: Box<dyn io::Write>) -> io::Re
         .map(CapReply::Result)
         .filter(|_| !invalid)
         .ok_or_else(|| io::Error::other("missing or invalid final cap result"))
+}
+
+fn is_cap_result(text: &str) -> bool {
+    text.trim_start().starts_with('{')
+        && serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .is_some_and(|v| v["cap"] == "result")
 }
 /// The start token of a session's leader that waits behind its gate. macOS can answer
 /// `ESRCH` for a child in the moment after it started (seen on a builder): the gate
@@ -2122,22 +2129,20 @@ mod tests {
     fn launch_failures_and_host_oom_are_not_build_failures() {
         let mut run = StepRun::default();
         let line = b"hgl-ai cap: cannot start\n";
-        apply_reply(
-            &mut run,
-            126,
-            cap_output(&line[..], Box::new(io::sink())).unwrap(),
-        )
-        .unwrap();
+        apply_reply(&mut run, 126, cap_output(&line[..], io::sink()).unwrap()).unwrap();
         assert!(run.exit.is_none() && run.error.unwrap().contains("cannot start"));
         for (started, local) in [(false, false), (true, false), (true, true)] {
-            let data = serde_json::json!({"status":137,"command_status":137,"method":"scope",
-                "started":started,"memory_limit":local,"time_limit":false,"stopped":false,
-                "oom_kills":1,"local_oom":local});
+            let line = format!(
+                "{}\n",
+                serde_json::json!({"cap":"result","status":137,"command_status":137,"method":"scope",
+                    "started":started,"memory_limit":local,"time_limit":false,"stopped":false,
+                    "oom_kills":1,"local_oom":local})
+            );
             let mut run = StepRun::default();
             apply_reply(
                 &mut run,
                 137,
-                CapReply::Result(serde_json::from_value(data).unwrap()),
+                cap_output(line.as_bytes(), io::sink()).unwrap(),
             )
             .unwrap();
             if !started {
@@ -2150,7 +2155,8 @@ mod tests {
         }
     }
 
-    /// cmd.cap.run.v2: 125 with an error is cap's own, with a result the command's.
+    /// cmd.cap.run.v2 and v3: 125 with an error or `admitted: false` is cap's own,
+    /// with an admitted result the command's.
     #[tokio::test(start_paused = true)]
     async fn a_cap_that_was_not_admitted_did_not_launch_the_step() {
         let reply = |bytes: &[u8]| {
@@ -2158,7 +2164,7 @@ mod tests {
                 launched: Some(tokio::time::Instant::now().into_std()),
                 ..StepRun::default()
             };
-            let reply = cap_output(bytes, Box::new(io::sink())).unwrap();
+            let reply = cap_output(bytes, io::sink()).unwrap();
             apply_reply(&mut run, 125, reply).unwrap();
             run
         };
@@ -2167,11 +2173,81 @@ mod tests {
         assert!(run.launched.is_none() && run.exit.is_none(), "{run:?}");
         assert_eq!(run.error.as_deref(), Some(why));
 
+        let v3_refused = format!(
+            "{}\n",
+            serde_json::json!({
+                "cap": "result",
+                "status": 125,
+                "admitted": false,
+                "waited_ms": 1800000,
+                "memory_limit": false,
+                "time_limit": false,
+                "stopped": false,
+                "text": why,
+            })
+        );
+        let run = reply(v3_refused.as_bytes());
+        assert!(run.launched.is_none() && run.exit.is_none(), "{run:?}");
+        assert_eq!(run.error.as_deref(), Some(why));
+
+        let v3_refused_no_text = br#"{"cap":"result","status":125,"admitted":false,"waited_ms":0,"memory_limit":false,"time_limit":false,"stopped":false}
+"#;
+        let run = reply(v3_refused_no_text);
+        assert!(run.launched.is_none() && run.exit.is_none(), "{run:?}");
+        assert_eq!(run.error.as_deref(), Some("cap did not admit command"));
+
         let own = br#"{"cap":"result","status":125,"command_status":125,"method":"scope","memory_limit":false,"time_limit":false,"stopped":false}
 "#;
         let run = reply(own);
         assert!(run.launched.is_some() && run.error.is_none(), "{run:?}");
         assert_eq!(run.exit, Some(125));
+    }
+
+    #[test]
+    fn cap_output_handles_v3_waiting_soft_and_rejects_malformed_results() {
+        let waiting = concat!(
+            r#"{"cap":"waiting","why":"total","ask":1073741824,"counted":4294967296,"#,
+            r#""total":4294967296,"available":1073741824,"ahead":0,"waited_ms":0,"#,
+            r#""text":"hgl-ai cap: waiting for memory"}"#,
+            "\n"
+        );
+        let soft = r#"{"cap":"soft","limit":"time","soft":"10m","text":"hgl-ai cap: soft time"}
+"#;
+        let ok_result = concat!(
+            r#"{"cap":"result","status":0,"command_status":0,"admitted":true,"waited_ms":500,"#,
+            r#""method":"scope","memory_limit":false,"time_limit":false,"stopped":false,"#,
+            r#""peak_bytes":2048,"held_peak_bytes":1024}"#,
+            "\n"
+        );
+
+        let stream = format!("{waiting}{soft}{ok_result}");
+        let mut logged = Vec::new();
+        let reply = cap_output(stream.as_bytes(), &mut logged).unwrap();
+        let mut run = StepRun::default();
+        apply_reply(&mut run, 0, reply).unwrap();
+        assert_eq!(run.exit, Some(0));
+        assert_eq!(run.peak, Some(2048));
+        assert_eq!(
+            String::from_utf8(logged).unwrap(),
+            format!("{waiting}{soft}")
+        );
+
+        // Waiting or soft lines without a final result or plain-text error are incomplete.
+        assert!(cap_output(waiting.as_bytes(), io::sink()).is_err());
+        assert!(cap_output(soft.as_bytes(), io::sink()).is_err());
+
+        // Malformed result records must fail rather than falling back to CapReply::Error.
+        for bad in [
+            "{\"cap\":\"result\",\"status\":0}\n",
+            "{\"cap\":\"result\",\"status\":1,\"command_status\":2,\"memory_limit\":false,\"time_limit\":false,\"stopped\":false}\n",
+            "{\"cap\":\"result\",\"status\":125,\"command_status\":125,\"admitted\":false,\"waited_ms\":0,\"memory_limit\":false,\"time_limit\":false,\"stopped\":false}\n",
+            &format!("{ok_result}extra\n"),
+        ] {
+            assert!(
+                cap_output(bad.as_bytes(), io::sink()).is_err(),
+                "accepted malformed result: {bad}"
+            );
+        }
     }
 
     /// hgl-ai#8164: the pipe has no end before the child opens it, and the copy is bounded.
@@ -2220,9 +2296,59 @@ mod tests {
     /// hgl-ai#5076: a full host neither holds back nor refuses the probe.
     #[test]
     fn the_probe_asks_the_host_for_no_memory() {
-        let cap = probe("cap");
-        let marked = cap.get_envs().find(|(k, _)| *k == POOLED_ENV);
-        assert_eq!(marked.and_then(|(_, v)| v?.to_str()), Some("1"));
+        for (program, prefix) in [("cap", &[][..]), ("hgl-ai", &["cap"][..])] {
+            let cmd = probe(program);
+            let marked = cmd.get_envs().find(|(k, _)| *k == POOLED_ENV);
+            assert_eq!(marked.and_then(|(_, v)| v?.to_str()), Some("1"));
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+            let mut expected = prefix.to_vec();
+            expected.extend([
+                "1073741824B",
+                "--time",
+                "10s",
+                "--profile",
+                "build",
+                "--",
+                "/usr/bin/true",
+            ]);
+            assert_eq!(args, expected, "{program}");
+        }
+    }
+
+    #[test]
+    fn cap_command_builds_arguments_through_the_kit_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let read_dir = dir.path().join("read");
+        let launch = Launcher::unrecorded()
+            .start("fetch", &[dir.path()], &[&read_dir])
+            .unwrap();
+        let spec = CapSpec::new(2 << 30)
+            .with_time(Duration::from_millis(1500))
+            .with_kill_after(Duration::from_secs(7))
+            .with_address_limit(false)
+            .with_pooled(true);
+        let cmd = launch.cap_command(&spec);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        let rest = args.strip_prefix(&["cap"]).unwrap_or(&args);
+        assert_eq!(
+            rest,
+            [
+                "2147483648B",
+                "--time",
+                "2s",
+                "--profile",
+                "fetch",
+                "--kill-after",
+                "7s",
+                "--no-address-limit",
+                "--writable",
+                dir.path().to_str().unwrap(),
+                "--readable",
+                read_dir.to_str().unwrap(),
+            ]
+        );
+        let pooled = cmd.get_envs().find(|(k, _)| *k == POOLED_ENV);
+        assert_eq!(pooled.and_then(|(_, v)| v?.to_str()), Some("1"));
     }
 
     #[test]
@@ -2675,7 +2801,7 @@ mod tests {
             (libc::SIGKILL, RESULT, false),
             (libc::SIGKILL, "", false),
         ] {
-            let reply = cap_output(said.as_bytes(), Box::new(io::sink()));
+            let reply = cap_output(said.as_bytes(), io::sink());
             let status = std::process::ExitStatus::from_raw(status);
             assert_eq!(command_ended(status, &reply), ended, "{status}: {said:?}");
         }
