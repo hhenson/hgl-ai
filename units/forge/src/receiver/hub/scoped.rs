@@ -409,16 +409,39 @@ async fn scan(source: &impl Events, bounds: &[Bound], tasks: &Tasks) -> Result<(
     Ok(())
 }
 
+/// Check stream identity, bound coverage, and absence of interior deletions,
+/// returning the retained floor (`first_seq.max(1)`).
+fn intact_floor(info: &Value, b: &Bound, previous: u64) -> Result<u64> {
+    let last = tail(info, std::slice::from_ref(b), previous)?;
+    let state = &info["state"];
+    let first = state["first_seq"].as_u64().context("missing EVT start")?;
+    let messages = state["messages"]
+        .as_u64()
+        .context("missing EVT message count")?;
+    let deleted = state
+        .get("num_deleted")
+        .map(|v| v.as_u64().context("invalid EVT deleted count"))
+        .transpose()?
+        .unwrap_or(0);
+    let expected = if first > 0 && last >= first {
+        last - first + 1
+    } else {
+        0
+    };
+    ensure!(
+        deleted == 0 && messages == expected,
+        "EVT has deleted sequences"
+    );
+    Ok(first.max(1))
+}
+
 impl Reader {
-    /// Check the bound and stream identity and return the retained floor.
-    /// The floor can advance during a scan as old events expire.
+    /// Check the bound, stream identity, and absence of interior deletions,
+    /// returning the retained floor. The floor can advance during a scan as
+    /// old events expire.
     pub(in crate::receiver) async fn coverage(&self, b: &Bound, previous: u64) -> Result<u64> {
         let info = self.info().await?;
-        tail(&info, std::slice::from_ref(b), previous)?;
-        Ok(info["state"]["first_seq"]
-            .as_u64()
-            .context("missing EVT start")?
-            .max(1))
+        intact_floor(&info, b, previous)
     }
 
     pub(in crate::receiver) async fn check(
@@ -545,6 +568,36 @@ mod tests {
             let mut changed = info.clone();
             *changed.pointer_mut(path).unwrap() = bad;
             assert!(tail(&changed, &bounds, 4110).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn interior_deletions_refuse_coverage_separately_from_prefix_expiry() {
+        let (_, mut bounds) = evidence();
+        bounds.retain(|b| b.subject == TURN);
+        let mut b = bounds[0].clone();
+        b.after = 9;
+        let info = |first: u64, last: u64, messages: u64, num_deleted: Option<u64>| {
+            let mut state = json!({"first_seq": first, "last_seq": last, "messages": messages});
+            if let Some(n) = num_deleted {
+                state["num_deleted"] = json!(n);
+            }
+            json!({"config":{"name":"EVT"},"created":b.created,"state":state})
+        };
+        // Intact from sequence 1 and intact after prefix expiry both pass.
+        assert_eq!(intact_floor(&info(1, 9, 9, None), &b, 0).unwrap(), 1);
+        assert_eq!(intact_floor(&info(1, 9, 9, Some(0)), &b, 0).unwrap(), 1);
+        assert_eq!(intact_floor(&info(7, 9, 3, Some(0)), &b, 0).unwrap(), 7);
+        assert_eq!(intact_floor(&info(10, 9, 0, None), &b, 9).unwrap(), 10);
+        // Interior hole at seq 5 (with seq 1 retained) refuses whether or not
+        // `num_deleted` is reported.
+        for bad in [
+            info(1, 9, 8, Some(1)),
+            info(1, 9, 8, None),
+            info(1, 9, 9, Some(1)),
+            json!({"config":{"name":"EVT"},"created":b.created,"state":{"first_seq":1,"last_seq":9}}),
+        ] {
+            assert!(intact_floor(&bad, &b, 0).is_err(), "{bad}");
         }
     }
 }

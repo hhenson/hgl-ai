@@ -96,31 +96,18 @@ impl Entry {
     }
 }
 
-/// One cited compilation with the hub timestamps of its stored record and
-/// cited event.
-struct Cited {
-    entry: Entry,
-    doc_at: chrono::DateTime<chrono::Utc>,
-    event_at: chrono::DateTime<chrono::Utc>,
-}
-
 /// A builder that recovers publishes the same event again, which changes
 /// nothing. The mark cites the first place. Another event under the same
 /// identities conflicts, and a later compilation of the pair replaces this one.
-/// Across a coverage gap, first publication holds only when the immutable
-/// compile record was written strictly after the first retained event following
-/// the gap.
-fn originals(cited: &[Cited], all: &[Entry], gap: Option<index::Gap>) -> Result<()> {
-    for item in cited {
-        let entry = &item.entry;
+/// Without continuous coverage from sequence 1 (no prefix gap or deletion),
+/// first publication cannot be proved from EVT alone and is refused.
+fn originals(cited: &[Entry], all: &[Entry], gap: u64) -> Result<()> {
+    ensure!(
+        gap == 0,
+        "cannot prove first publication across coverage gap through {gap}"
+    );
+    for entry in cited {
         let seq = entry.seq;
-        if let Some(gap) = gap {
-            ensure!(
-                seq > gap.seq && item.doc_at > gap.at && item.doc_at <= item.event_at,
-                "cannot prove first publication of {seq} across coverage gap through {}",
-                gap.seq
-            );
-        }
         let same = || {
             all.iter()
                 .filter(|e| e.id == entry.id || e.job == entry.job)
@@ -288,14 +275,12 @@ impl Compile {
         let mut cited = Vec::new();
         let mut event_ids = BTreeSet::new();
         for job in &self.gate {
-            let (event_bytes, event_at) = source.exact_timed(EVENTS, EVENT, job.compiled).await?;
-            let event = decode(&event_bytes)?;
+            let event = decode(&source.exact(EVENTS, EVENT, job.compiled).await?)?;
             let id = event["body"]["job"]["id"]
                 .as_str()
                 .context("missing compile id")?;
             let b = bound(bounds, &format!("{DOCUMENT}{id}"))?;
-            let (doc_bytes, doc_at) = source.exact_timed(&b.stream, &b.subject, b.after).await?;
-            let doc = decode(&doc_bytes)?;
+            let doc = decode(&source.exact(&b.stream, &b.subject, b.after).await?)?;
             ensure!(
                 schemas
                     .check_value("doc.builder.compile.v1", &doc)
@@ -309,24 +294,19 @@ impl Compile {
             let msg = Message::from_value(event, Place::new(EVENTS, job.compiled))
                 .map_err(anyhow::Error::msg)?;
             event_ids.insert(msg.env.id.clone());
-            cited.push(Cited {
-                entry: Entry::read(&msg)?,
-                doc_at,
-                event_at,
-            });
+            cited.push(Entry::read(&msg)?);
         }
         let b = bound(bounds, EVENT)?;
         let tables = format!("{}{COMPILED}", index::COVERAGE);
         let mut db = Database::at(history, &tables, Duration::from_millis(250))?;
         let gap = index::extend_checked(source, b, &mut db, Entry::row).await?;
-        let entries: Vec<Entry> = cited.iter().map(|c| c.entry.clone()).collect();
-        let all: Vec<Entry> = db.rows(&Entry::query(&entries, &b.created.to_rfc3339(), b.after))?;
+        let all: Vec<Entry> = db.rows(&Entry::query(&cited, &b.created.to_rfc3339(), b.after))?;
         originals(&cited, &all, gap)?;
         // Older events may expire meanwhile, but not those that the mark cites.
         // A later one of the same pair is then retained too.
         let floor = source.coverage(b, b.after).await?;
         ensure!(
-            cited.iter().all(|c| c.entry.seq >= floor),
+            cited.iter().all(|e| e.seq >= floor),
             "compile evidence expired during the check"
         );
         Ok(event_ids)
@@ -545,25 +525,13 @@ mod tests {
         Entry::read(&Message::from_value(event, Place::new(EVENTS, seq)).unwrap()).unwrap()
     }
 
-    fn stamp(secs: i64) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::from_timestamp(secs, 0).unwrap()
-    }
-
-    fn cited_at(entry: Entry, doc_secs: i64, event_secs: i64) -> Cited {
-        Cited {
-            entry,
-            doc_at: stamp(doc_secs),
-            event_at: stamp(event_secs),
-        }
-    }
-
     #[test]
     fn a_repeated_publication_changes_nothing_and_a_conflicting_one_refuses() {
         let again = |seq| delivery(seq, |_| {});
-        let cited = [cited_at(again(5), 10, 11)];
-        let refusal = |all: &[Entry]| originals(&cited, all, None).unwrap_err().to_string();
-        originals(&cited, &[again(5)], None).unwrap();
-        originals(&cited, &[again(5), again(9)], None).unwrap();
+        let cited = [again(5)];
+        let refusal = |all: &[Entry]| originals(&cited, all, 0).unwrap_err().to_string();
+        originals(&cited, &cited, 0).unwrap();
+        originals(&cited, &[again(5), again(9)], 0).unwrap();
         for all in [vec![], vec![again(3), again(5)]] {
             assert_eq!(refusal(&all), "compilation 5 is not its first publication");
         }
@@ -584,53 +552,57 @@ mod tests {
     }
 
     #[test]
-    fn a_cold_index_across_a_gap_refuses_unproved_recovery_and_admits_newer_work() {
-        // Original pass at 5 (doc saved at t=100) expired before a cold index
-        // started at 7 (fail for the same pair at t=200), then recovery
-        // republished the old pass at 9 (t=300).
+    fn a_coverage_gap_refuses_even_when_only_later_deliveries_remain() {
+        // Original pass at 5 expired before a cold index started at 7 (fail for
+        // the same pair at 7), then recovery republished the old pass at 9.
+        let original = delivery(5, |_| {});
         let fail = delivery(7, |e| {
             e["env"]["id"] = json!("compiled-fail");
             e["body"]["job"]["id"] = json!("20261231-120000-ab7607");
             e["body"]["status"] = json!("fail");
         });
         let recovered = delivery(9, |_| {});
-        let gap = Some(index::Gap {
-            seq: 6,
-            at: stamp(200),
-        });
         let err = originals(
-            &[cited_at(recovered.clone(), 100, 300)],
+            std::slice::from_ref(&recovered),
             &[fail.clone(), recovered.clone()],
-            gap,
+            6,
         )
         .unwrap_err()
         .to_string();
         assert_eq!(
             err,
-            "cannot prove first publication of 9 across coverage gap through 6"
+            "cannot prove first publication across coverage gap through 6"
         );
-        // Boundary timestamp equality and backward clock steps refuse too.
+        // Even a fresh publication cannot prove its origin across a gap without
+        // durable sequence evidence.
+        let fresh = delivery(11, |e| {
+            e["env"]["id"] = json!("compiled-fresh");
+            e["body"]["job"]["id"] = json!("20261231-120000-ab7608");
+        });
         assert!(
             originals(
-                &[cited_at(recovered.clone(), 200, 300)],
-                std::slice::from_ref(&recovered),
-                gap
+                std::slice::from_ref(&fresh),
+                std::slice::from_ref(&fresh),
+                6
             )
             .is_err()
         );
-        assert!(
+        // With continuous coverage from sequence 1 (gap = 0), the warm index
+        // still holds seq 5 so citing the replay at 9 refuses while fresh 11 passes.
+        assert_eq!(
             originals(
-                &[cited_at(recovered.clone(), 301, 300)],
                 std::slice::from_ref(&recovered),
-                gap
+                &[original.clone(), fail.clone(), recovered.clone()],
+                0,
             )
-            .is_err()
+            .unwrap_err()
+            .to_string(),
+            "compilation 9 is not its first publication"
         );
-        // A brand-new compilation persisted strictly after the gap boundary passes.
         originals(
-            &[cited_at(recovered.clone(), 201, 300)],
-            &[fail, recovered],
-            gap,
+            std::slice::from_ref(&fresh),
+            &[original, fail, recovered, fresh.clone()],
+            0,
         )
         .unwrap();
     }
@@ -644,10 +616,8 @@ mod tests {
                 e["body"]["job"][key] = json!(value);
             })
         };
-        let entry = delivery(5, |_| {});
-        let cited = [cited_at(entry.clone(), 10, 11)];
-        let check =
-            |others: &[Entry]| originals(&cited, &[&[entry.clone()][..], others].concat(), None);
+        let cited = [delivery(5, |_| {})];
+        let check = |others: &[Entry]| originals(&cited, &[&cited[..], others].concat(), 0);
         let pair = |seq| other(seq, "unit", "repository");
         assert_eq!(
             check(&[pair(9)]).unwrap_err().to_string(),

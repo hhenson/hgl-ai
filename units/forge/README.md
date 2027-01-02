@@ -1236,9 +1236,8 @@ name as the protected settings spell it. The mark may use another case. The
 receiver indexes the compilations in `forge-history-v2.sqlite` too, so a large
 stream can take several attempts once. A mark cites the first publication of a
 compilation. The same event published again changes nothing, another one under
-its event or job ID refuses. Across a gap in the index, such as a cold start
-after older events expired, a compilation is accepted only when its stored
-record is newer than the first retained event after the gap. A job planned with another command list is refused
+its event or job ID refuses. Without continuous, deletion-free EVT coverage from
+sequence 1, the receiver cannot prove first publication and refuses the mark. A job planned with another command list is refused
 with `compile command list differs`. So install the receiver, the builder and
 the lander with the same list before v8 is written.
 
