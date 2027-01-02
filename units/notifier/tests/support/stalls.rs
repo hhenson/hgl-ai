@@ -902,6 +902,28 @@ impl test_hub::Hooks for InvalidDocHooks {
     }
 }
 
+fn gate_task_doc(issue: u64, pr: u64, head: &str) -> Value {
+    let mut t = task_doc(issue, false);
+    t["pr"] = json!({ "number": pr, "head": head });
+    t["open_waits"] = json!([{ "on": "gate", "since": "20261218T203000Z" }]);
+    assert!(schema::accepts("doc.state.task.v1", &t), "{t}");
+    t
+}
+
+fn pr_review_doc(pr: u64, head: &str, linked_issue: Option<u64>) -> Value {
+    let mut p = pr_doc(
+        "hgl-ai",
+        pr,
+        head,
+        Some(json!({ "on": "review", "since": "20261218T190000Z" })),
+    );
+    if let Some(issue) = linked_issue {
+        p["task"] = json!({ "repo": "hgl-ai", "issue": issue });
+    }
+    assert!(schema::accepts("doc.state.pr.v1", &p), "{p}");
+    p
+}
+
 /// A failed or schema-invalid `doc.state.task.*` read scopes uncertainty to affected PRs
 /// (preserving active alarms and deferring active pushes, overdue restart retries, and
 /// retries becoming due between ticks) without aborting ticks or blocking healthy targets.
@@ -921,44 +943,24 @@ async fn unreadable_task_defers_affected_pr_while_other_targets_and_queued_remin
 
     // Unlinked PR #2410 with a matching task #42 plus an unreadable unrelated task #99 in
     // the same repo, alongside linked PR #2411 pointing directly to healthy task #43.
-    let make_gate_task = |issue: u64, pr: u64| {
-        let mut t = task_doc(issue, false);
-        t["pr"] = json!({ "number": pr, "head": head });
-        t["open_waits"] = json!([{ "on": "gate", "since": "20261218T203000Z" }]);
-        assert!(schema::accepts("doc.state.task.v1", &t), "{t}");
-        t
-    };
     fleet
-        .set_state_doc(
-            "doc.state.pr.hgl-ai.2410",
-            pr_doc(
-                "hgl-ai",
-                2410,
-                head,
-                Some(json!({ "on": "review", "since": "20261218T190000Z" })),
-            ),
-        )
+        .set_state_doc("doc.state.pr.hgl-ai.2410", pr_review_doc(2410, head, None))
         .await;
     fleet
-        .set_state_doc("doc.state.task.hgl-ai.42", make_gate_task(42, 2410))
+        .set_state_doc("doc.state.task.hgl-ai.42", gate_task_doc(42, 2410, head))
         .await;
     fleet
         .set_state_doc("doc.state.task.hgl-ai.99", task_doc(99, false))
         .await;
 
-    let mut pr_linked = pr_doc(
-        "hgl-ai",
-        2411,
-        head,
-        Some(json!({ "on": "review", "since": "20261218T190000Z" })),
-    );
-    pr_linked["task"] = json!({ "repo": "hgl-ai", "issue": 43 });
-    assert!(schema::accepts("doc.state.pr.v1", &pr_linked));
     fleet
-        .set_state_doc("doc.state.pr.hgl-ai.2411", pr_linked)
+        .set_state_doc(
+            "doc.state.pr.hgl-ai.2411",
+            pr_review_doc(2411, head, Some(43)),
+        )
         .await;
     fleet
-        .set_state_doc("doc.state.task.hgl-ai.43", make_gate_task(43, 2411))
+        .set_state_doc("doc.state.task.hgl-ai.43", gate_task_doc(43, 2411, head))
         .await;
 
     let mut up = fleet.start_with(hub(&fleet)).await;
@@ -1944,6 +1946,9 @@ async fn evicted_and_pending_disk_reminders_reconcile_on_live_state_and_reports(
     assert_eq!(fleet.item(&rem_e).await.unwrap()["state"], "dropped");
 
     // Advance 30s (still NO watch tick!): retry delivers `rem_f` with live `50 GB free`!
+    fleet
+        .set_state_doc("doc.state.host.host-f", host_doc("host-f", 50, 200))
+        .await;
     fleet.after(30);
     let recovered_f = fleet.attempts.recv().await.unwrap();
     assert_eq!(recovered_f.title, want_f);
@@ -3922,4 +3927,584 @@ async fn the_tasks_of_turns_at_the_limit_are_not_cut() {
     }
     let none = stall::show_tasks(&fleet.notifier(), "0123456789abcdef").await;
     assert!(none.unwrap().is_none());
+}
+
+/// Point 1: while `task.open_waits` still lists `review` and `queue`, a running gate on
+/// `doc.state.pr` resolves an active `review` alarm on the next watch tick while keeping a
+/// `landing` alarm active.
+#[tokio::test]
+async fn pr_gate_resolves_review_alarm_while_task_open_waits_lists_review_and_queue() {
+    let mut fleet = Fleet::new(&[]).await;
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let pr_key = "doc.state.pr.hgl-ai.2410";
+    let task_key = "doc.state.task.hgl-ai.42";
+
+    let mut pr_review = pr_doc(
+        "hgl-ai",
+        2410,
+        head,
+        Some(json!({ "on": "review", "since": "20261218T200000Z" })),
+    );
+    pr_review["task"] = json!({ "repo": "hgl-ai", "issue": 42 });
+    assert!(schema::accepts("doc.state.pr.v1", &pr_review));
+
+    let mut task = task_doc(42, false);
+    task["pr"] = json!({ "number": 2410, "head": head });
+    task["open_waits"] = json!([
+        { "on": "review", "since": "20261218T200000Z" },
+        { "on": "queue", "since": "20261218T203000Z" }
+    ]);
+    assert!(schema::accepts("doc.state.task.v1", &task));
+
+    fleet.set_state_doc(pr_key, pr_review).await;
+    fleet.set_state_doc(task_key, task).await;
+    let mut up = fleet.start().await;
+
+    let review = stall_example("ready-stalled");
+    fleet
+        .push_initial_stall(
+            &mut up,
+            &review,
+            "stall: hgl-ai#2410 waiting on review since 20261218T200000Z",
+        )
+        .await;
+
+    // The PR starts a gate while `task.open_waits` still lists only `review` and `queue`.
+    let mut pr_gate = pr_doc(
+        "hgl-ai",
+        2410,
+        head,
+        Some(json!({ "on": "gate", "since": "20261218T203000Z" })),
+    );
+    pr_gate["task"] = json!({ "repo": "hgl-ai", "issue": 42 });
+    assert!(schema::accepts("doc.state.pr.v1", &pr_gate));
+    fleet.set_state_doc(pr_key, pr_gate).await;
+
+    let landing = stall_example("ready-stalled-landing");
+    fleet
+        .push_initial_stall(
+            &mut up,
+            &landing,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
+        .await;
+
+    // On the next due watch tick: review resolves without reminding, landing stays and reminds.
+    fleet.after(3600);
+    fleet.stall_tick("tick-pr-gate-1", "watch", 1, 300).await;
+    let repush = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        repush.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    assert_eq!(handled(&mut up, "tick-pr-gate-1").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(
+        fleet.check("stalls").await,
+        (
+            Level::Ok,
+            "1 active stall tracked for re-notification".into()
+        )
+    );
+}
+
+/// Point 2: a schema-invalid `{}` PR document is treated as uncertain (preserving the active
+/// alarm and deferring its pending reminder) instead of counting as a changed head.
+#[tokio::test]
+async fn empty_json_pr_document_defers_alarm_and_reminder_instead_of_resolving() {
+    let mut fleet = Fleet::new(&[]).await;
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let pr_key = "doc.state.pr.hgl-ai.2410";
+    let wait = json!({ "on": "landing", "since": "20261218T203000Z" });
+    fleet
+        .set_state_doc(pr_key, pr_doc("hgl-ai", 2410, head, Some(wait.clone())))
+        .await;
+    let mut up = fleet.start().await;
+
+    let landing = stall_example("ready-stalled-landing");
+    let place = fleet
+        .push_initial_stall(
+            &mut up,
+            &landing,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
+        .await;
+    up.stop().await;
+
+    let key = stall::key(&landing["body"]);
+    let rem_id = stall::reminder_id("tick-corrupt-pr", &key);
+    let now_stamp = utc_stamp(fleet.clock.now());
+    fleet
+        .notifier()
+        .doc_create(
+            &format!("doc.notifier.item.{rem_id}"),
+            unsent_pr_ready_reminder(&rem_id, &key, 2410, head, place.seq, &now_stamp, &now_stamp),
+        )
+        .await
+        .unwrap();
+
+    // Replace `doc.state.pr.hgl-ai.2410` with invalid `{}`: must defer, never drop/resolve.
+    fleet.set_state_doc(pr_key, json!({})).await;
+    let mut up = fleet.start().await;
+    fleet.after(3600);
+    fleet.stall_tick("tick-empty-pr-1", "watch", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-empty-pr-1").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.item(&rem_id).await.unwrap()["state"], "unsent");
+    assert_eq!(
+        fleet.check("stalls").await,
+        (
+            Level::Ok,
+            "1 active stall tracked for re-notification".into()
+        )
+    );
+
+    // Once the valid PR document returns, the deferred reminder delivers on the next tick.
+    fleet
+        .set_state_doc(pr_key, pr_doc("hgl-ai", 2410, head, Some(wait)))
+        .await;
+    fleet.after(300);
+    fleet.stall_tick("tick-empty-pr-2", "watch", 2, 300).await;
+    let recovered = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        recovered.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    assert_eq!(handled(&mut up, "tick-empty-pr-2").await, Handled::Done);
+    fleet.settled(&rem_id, "sent", "").await;
+}
+
+/// Point 3: a legacy unsent reminder serialized without `stall.target` stays deferred across
+/// watch ticks and sender retries while its active alarm's linked task is unreadable.
+#[tokio::test]
+async fn legacy_reminder_without_target_stays_deferred_while_linked_task_is_unreadable() {
+    let mut fleet = Fleet::new(&[]).await;
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let invalid = Arc::new(Mutex::new(std::collections::BTreeSet::<String>::new()));
+    let hub = |fleet: &Fleet| -> Arc<dyn Hub> {
+        Arc::new(test_hub::FaultHub::wrap(
+            Arc::new(fleet.notifier()),
+            InvalidDocHooks(invalid.clone()),
+        ))
+    };
+
+    fleet
+        .set_state_doc(
+            "doc.state.pr.hgl-ai.2410",
+            pr_review_doc(2410, head, Some(42)),
+        )
+        .await;
+    fleet
+        .set_state_doc("doc.state.task.hgl-ai.42", gate_task_doc(42, 2410, head))
+        .await;
+
+    let mut up = fleet.start_with(hub(&fleet)).await;
+    let landing = stall_example("ready-stalled-landing");
+    let place = fleet
+        .push_initial_stall(
+            &mut up,
+            &landing,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
+        .await;
+    up.stop().await;
+
+    let key = stall::key(&landing["body"]);
+    let legacy_doc = |id: &str, created_at: &str, next_at: &str| {
+        let doc = json!({
+            "id": id,
+            "title": "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+            "priority": "urgent",
+            "link": "https://forge.example/o/hgl-ai/issues/2410",
+            "stall": {
+                "key": key,
+                "event_id": "coord-ready-stalled-5d1c0a97",
+                "event_seq": place.seq
+            },
+            "state": "unsent",
+            "failures": [{ "kind": "ntfy", "reason": "down" }],
+            "created_at": created_at,
+            "next_at": next_at,
+        });
+        assert!(schema::accepts("doc.notifier.item.v1", &doc));
+        doc
+    };
+
+    // Part A: unreadable task at restore defers the legacy reminder, and the next watch tick
+    // must keep it deferred instead of clearing deferral via `Unknown` and sending it.
+    let rem_tick = stall::reminder_id("tick-legacy-1", &key);
+    let now_stamp = utc_stamp(fleet.clock.now());
+    fleet
+        .notifier()
+        .doc_create(
+            &format!("doc.notifier.item.{rem_tick}"),
+            legacy_doc(&rem_tick, &now_stamp, &now_stamp),
+        )
+        .await
+        .unwrap();
+    invalid
+        .lock()
+        .unwrap()
+        .insert("doc.state.task.hgl-ai.42".into());
+
+    let mut up = fleet.start_with(hub(&fleet)).await;
+    fleet.after(300);
+    fleet
+        .stall_tick("tick-legacy-watch-1", "watch", 1, 300)
+        .await;
+    assert_eq!(handled(&mut up, "tick-legacy-watch-1").await, Handled::Done);
+    fleet.check("delivery").await;
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.item(&rem_tick).await.unwrap()["state"], "unsent");
+
+    // Once readable again, the next tick un-defers and delivers it.
+    invalid.lock().unwrap().clear();
+    fleet.after(300);
+    fleet
+        .stall_tick("tick-legacy-watch-2", "watch", 2, 300)
+        .await;
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    assert_eq!(handled(&mut up, "tick-legacy-watch-2").await, Handled::Done);
+    fleet.settled(&rem_tick, "sent", "").await;
+    up.stop().await;
+
+    // Part B: task becomes unreadable AFTER restore and BEFORE retry becomes due (no tick):
+    // Sender::one must also borrow the active target and defer instead of sending on `Unknown`.
+    let rem_sender = stall::reminder_id("tick-legacy-2", &key);
+    let mid_now = utc_stamp(fleet.clock.now());
+    let mid_due = utc_stamp(fleet.clock.now() + Duration::seconds(60));
+    fleet
+        .notifier()
+        .doc_create(
+            &format!("doc.notifier.item.{rem_sender}"),
+            legacy_doc(&rem_sender, &mid_now, &mid_due),
+        )
+        .await
+        .unwrap();
+    let _up = fleet.start_with(hub(&fleet)).await;
+    invalid
+        .lock()
+        .unwrap()
+        .insert("doc.state.task.hgl-ai.42".into());
+    fleet.after(60);
+    fleet.check("delivery").await;
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.item(&rem_sender).await.unwrap()["state"], "unsent");
+}
+
+/// Point 4: when a repeat becomes due while a failed earlier reminder is still waiting for a
+/// future retry, the tick must not count it as another push or double the repeat backoff.
+#[tokio::test]
+async fn future_queued_retry_does_not_count_as_repeat_push_or_double_backoff() {
+    // 1st attempt (initial push) ok; 2nd (minute-1 repeat) fails; 3rd (minute-11 retry) ok.
+    let mut fleet = Fleet::new(&[None, Some("down"), None]).await;
+    let mut s = settings();
+    s.tuning.stall_repeat_min_seconds = 60;
+    s.tuning.retry_min_seconds = 600;
+    fleet.live = Arc::new(Live::fixed(s));
+
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let pr_key = "doc.state.pr.hgl-ai.2410";
+    fleet
+        .set_state_doc(
+            pr_key,
+            pr_doc(
+                "hgl-ai",
+                2410,
+                head,
+                Some(json!({ "on": "landing", "since": "20261218T203000Z" })),
+            ),
+        )
+        .await;
+    let mut up = fleet.start().await;
+
+    let landing = stall_example("ready-stalled-landing");
+    let key = stall::key(&landing["body"]);
+    let t0 = fleet.clock.now();
+    fleet
+        .push_initial_stall(
+            &mut up,
+            &landing,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
+        .await;
+
+    // Minute 1: first repeat fires and fails; retry is scheduled for minute 11.
+    fleet.after(60);
+    fleet.stall_tick("tick-repeat-1", "watch", 1, 300).await;
+    let first_repeat = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        first_repeat.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    assert_eq!(handled(&mut up, "tick-repeat-1").await, Handled::Done);
+    let rem_1 = stall::reminder_id("tick-repeat-1", &key);
+    fleet.settled(&rem_1, "unsent", "down").await;
+
+    let (ledger_after_1, _) = stall::load(&fleet.notifier()).await.unwrap();
+    assert_eq!(ledger_after_1.active[&key].pushed, 2);
+    assert_eq!(
+        ledger_after_1.active[&key].next_push,
+        t0 + Duration::minutes(3)
+    );
+
+    // Minute 3: next repeat is due, but `rem_1` still waits until minute 11.
+    // No attempt happens, no second item is created, and `pushed`/`next_push` stay unchanged.
+    fleet.after(120);
+    fleet.stall_tick("tick-repeat-2", "watch", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-repeat-2").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    let rem_2 = stall::reminder_id("tick-repeat-2", &key);
+    assert!(fleet.item(&rem_2).await.is_none());
+
+    let (ledger_after_2, _) = stall::load(&fleet.notifier()).await.unwrap();
+    assert_eq!(ledger_after_2.active[&key].pushed, 2);
+    assert_eq!(
+        ledger_after_2.active[&key].last_pushed,
+        t0 + Duration::minutes(1)
+    );
+    assert_eq!(
+        ledger_after_2.active[&key].next_push,
+        t0 + Duration::minutes(3)
+    );
+
+    // Minute 11: the queued retry becomes due and delivers.
+    fleet.after(480);
+    let delivered = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        delivered.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    fleet.settled(&rem_1, "sent", "").await;
+}
+
+/// Point 5: when a disk reminder fails and free space changes (still critical) before retry
+/// with no intervening watch tick or stall event, the sender delivers the live reading.
+#[tokio::test]
+async fn sender_refreshes_disk_reminder_detail_before_retry_without_intervening_tick() {
+    let mut fleet = Fleet::new(&[None, Some("down"), None]).await;
+    fleet
+        .set_state_doc(
+            "doc.state.host.host-disk-retry",
+            host_doc("host-disk-retry", 3, 10),
+        )
+        .await;
+    let mut up = fleet.start().await;
+
+    let body = json!({
+        "kind": "disk",
+        "host": "host-disk-retry",
+        "level": "critical",
+        "free_gb": 3,
+        "min_free_gb": 10
+    });
+    fleet
+        .publish_stall("disk-retry-init", About::default(), body.clone())
+        .await;
+    let initial = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        initial.title,
+        "stall: host-disk-retry disk critical (3 GB free, min 10 GB)"
+    );
+    assert_eq!(handled(&mut up, "disk-retry-init").await, Handled::Done);
+    fleet.settled("disk-retry-init", "sent", "").await;
+
+    // t = 1h: reminder fails with 3 GB free; retry is due in 30s.
+    fleet.after(3600);
+    fleet.stall_tick("tick-disk-retry-1", "watch", 1, 300).await;
+    let failed = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        failed.title,
+        "stall still open: host-disk-retry disk critical (3 GB free, min 10 GB)"
+    );
+    assert_eq!(handled(&mut up, "tick-disk-retry-1").await, Handled::Done);
+    let rem_id = stall::reminder_id("tick-disk-retry-1", &stall::key(&body));
+    fleet.settled(&rem_id, "unsent", "down").await;
+
+    // Free space rises to 8 GB (still critical) with NO intervening tick or stall event.
+    fleet
+        .set_state_doc(
+            "doc.state.host.host-disk-retry",
+            host_doc("host-disk-retry", 8, 10),
+        )
+        .await;
+    fleet.after(30);
+    let retried = fleet.attempts.recv().await.unwrap();
+    let want = "stall still open: host-disk-retry disk critical (8 GB free, min 10 GB)";
+    assert_eq!(retried.title, want);
+    let stored = fleet.settled(&rem_id, "sent", "").await;
+    assert_eq!(stored["title"], want);
+}
+
+type PagedCalls = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+/// Fault hooks whose full `doc_keys` fails on a configured prefix (simulating exceeding the
+/// hub key listing budget) while `doc_keys_from` serves that prefix in 1-key pages.
+struct PagedHooks {
+    prefix: String,
+    calls: PagedCalls,
+}
+
+impl test_hub::Hooks for PagedHooks {
+    fn before_doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<()> {
+        if prefix == self.prefix {
+            return Err(hgl_ai_kit::HubError::Invalid(
+                "key listing exceeded budget".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn doc_keys_page_size(&self, prefix: &str, from: Option<&str>) -> Option<usize> {
+        if prefix == self.prefix {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((prefix.to_owned(), from.map(str::to_owned)));
+            return Some(1);
+        }
+        None
+    }
+}
+
+/// Point 6: unlinked PR task lookup pages via `doc_keys_from` when full `doc_keys` exceeds
+/// the hub listing budget, so healthy tasks keep reminding instead of staying uncertain.
+#[tokio::test]
+async fn unlinked_pr_lookup_pages_task_keys_when_full_listing_exceeds_budget() {
+    let mut fleet = Fleet::new(&[]).await;
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let paged_calls = Arc::new(Mutex::new(Vec::new()));
+    let paged_hub: Arc<dyn Hub> = Arc::new(test_hub::FaultHub::wrap(
+        Arc::new(fleet.notifier()),
+        PagedHooks {
+            prefix: "doc.state.task.hgl-ai.".into(),
+            calls: paged_calls.clone(),
+        },
+    ));
+
+    // Unlinked PR #2410 (no `pr.task` field) with 3 healthy tasks in the repo; task #42 on
+    // page 2 holds the open gate wait.
+    fleet
+        .set_state_doc("doc.state.pr.hgl-ai.2410", pr_review_doc(2410, head, None))
+        .await;
+    fleet
+        .set_state_doc("doc.state.task.hgl-ai.10", task_doc(10, false))
+        .await;
+    fleet
+        .set_state_doc("doc.state.task.hgl-ai.42", gate_task_doc(42, 2410, head))
+        .await;
+    fleet
+        .set_state_doc("doc.state.task.hgl-ai.99", task_doc(99, false))
+        .await;
+
+    let mut up = fleet.start_with(paged_hub).await;
+    let landing = stall_example("ready-stalled-landing");
+    fleet
+        .push_initial_stall(
+            &mut up,
+            &landing,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
+        .await;
+
+    fleet.after(3600);
+    fleet.stall_tick("tick-paged-1", "watch", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-paged-1").await, Handled::Done);
+    let rem_id = stall::reminder_id("tick-paged-1", &stall::key(&landing["body"]));
+    assert!(
+        fleet.item(&rem_id).await.is_some(),
+        "paged task lookup should confirm active gate wait and create reminder"
+    );
+    let repush = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        repush.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    fleet.settled(&rem_id, "sent", "").await;
+    assert!(
+        paged_calls.lock().unwrap().len() >= 3,
+        "expected paged doc_keys_from across all 3 tasks: {:?}",
+        paged_calls.lock().unwrap()
+    );
+
+    // Clearing task #42's gate wait resolves the stall across pages cleanly.
+    let mut cleared = task_doc(42, false);
+    cleared["pr"] = json!({ "number": 2410, "head": head });
+    cleared["open_waits"] = json!([]);
+    fleet
+        .set_state_doc("doc.state.task.hgl-ai.42", cleared)
+        .await;
+    fleet
+        .expect_resolved_on_tick(&mut up, "tick-paged-2", 2)
+        .await;
+}
+
+/// Point 7: `FaultHub` forwards `answer_once` (preserving the first reply on a memory hub)
+/// and `doc_keys_from` (without falling back to an unpaged `doc_keys` listing).
+#[tokio::test]
+async fn fault_hub_forwards_answer_once_and_doc_keys_from() {
+    use futures::StreamExt;
+    struct NoopHooks;
+    impl test_hub::Hooks for NoopHooks {}
+
+    let (bus, clock) = MemoryHub::scripted();
+    let client = Arc::new(bus.connect("notifier"));
+    let wrapped = test_hub::FaultHub::wrap(client.clone(), NoopHooks);
+
+    // `answer_once` forwards to the wrapped memory hub and keeps the first reply.
+    let mut requests = wrapped.requests("notifier").await.unwrap();
+    let (mut env, body) = Draft::new("req.notifier.health", json!({}))
+        .id("once-1")
+        .stamp("operator", &clock);
+    let subject = "_INBOX.operator.once-1".to_owned();
+    env.until = Some(clock.now() + Duration::minutes(1));
+    env.reply = Some(subject.clone());
+    let injected = hgl_ai_kit::Message {
+        env,
+        body,
+        place: hgl_ai_kit::Place::new("REQ", 0),
+    };
+    bus.inject(&injected.env.kind, injected.encode());
+    let delivery = requests.next().await.unwrap().unwrap();
+    let req = delivery.message.as_ref().unwrap();
+    let first = Reply::value(json!("first")).body(&req.env.id);
+    let second = Reply::value(json!("second")).body(&req.env.id);
+    wrapped.answer_once(req, first.clone()).await.unwrap();
+    wrapped.answer_once(req, second).await.unwrap();
+    assert_eq!(bus.take_reply(&subject).unwrap().body, first);
+    delivery.ack().await.unwrap();
+
+    // `doc_keys_from` forwards directly to a paged inner hub without calling `doc_keys`.
+    let state = bus.connect("state");
+    state
+        .doc_create("doc.state.task.hgl-ai.1", task_doc(1, false))
+        .await
+        .unwrap();
+    state
+        .doc_create("doc.state.task.hgl-ai.2", task_doc(2, false))
+        .await
+        .unwrap();
+    let paged_calls = Arc::new(Mutex::new(Vec::new()));
+    let paged_inner: Arc<dyn Hub> = Arc::new(test_hub::FaultHub::wrap(
+        client,
+        PagedHooks {
+            prefix: "doc.state.task.hgl-ai.".into(),
+            calls: paged_calls.clone(),
+        },
+    ));
+    let wrapped_paged = test_hub::FaultHub::wrap(paged_inner, NoopHooks);
+    let part = wrapped_paged
+        .doc_keys_from("doc.state.task.hgl-ai.", None)
+        .await
+        .unwrap();
+    assert_eq!(part.names, vec!["doc.state.task.hgl-ai.1"]);
+    assert_eq!(part.next.as_deref(), Some("doc.state.task.hgl-ai.2"));
+    assert_eq!(
+        *paged_calls.lock().unwrap(),
+        vec![("doc.state.task.hgl-ai.".to_owned(), None)]
+    );
 }

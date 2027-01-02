@@ -8,8 +8,8 @@ use std::{
 
 use async_trait::async_trait;
 use hgl_ai_kit::{
-    Answer, Clock, Deliveries, Doc, Draft, EventStep, Held, HeldKeys, Hub, Message, NoteInbox,
-    Place, Revision, Revisions, Seat, SendReceipt, StreamState, Time, hub,
+    Answer, Clock, Deliveries, Doc, Draft, EventStep, Held, HeldKeys, Hub, KeyPart, Message,
+    NoteInbox, Place, Revision, Revisions, Seat, SendReceipt, StreamState, Time, hub,
 };
 use serde_json::Value;
 
@@ -27,7 +27,13 @@ pub trait Hooks: Send + Sync {
         Ok(())
     }
     fn on_doc_hold_keys(&self, _prefix: &str) {}
+    fn before_doc_keys(&self, _prefix: &str) -> hub::Result<()> {
+        Ok(())
+    }
     fn on_doc_keys(&self, _prefix: &str) {}
+    fn doc_keys_page_size(&self, _prefix: &str, _from: Option<&str>) -> Option<usize> {
+        None
+    }
 }
 
 pub struct FaultHub<H> {
@@ -95,6 +101,10 @@ impl<H: Hooks> Hub for FaultHub<H> {
 
     async fn answer(&self, request: &Message, body: Value) -> hub::Result<()> {
         self.inner.answer(request, body).await
+    }
+
+    async fn answer_once(&self, request: &Message, body: Value) -> hub::Result<()> {
+        self.inner.answer_once(request, body).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> hub::Result<Deliveries> {
@@ -197,7 +207,21 @@ impl<H: Hooks> Hub for FaultHub<H> {
     }
 
     async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
+        self.hooks.before_doc_keys(prefix)?;
         self.hooks.on_doc_keys(prefix);
         self.inner.doc_keys(prefix).await
+    }
+
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> hub::Result<KeyPart> {
+        self.hooks.on_doc_keys(prefix);
+        if let Some(limit) = self.hooks.doc_keys_page_size(prefix, from) {
+            let mut all = self.inner.doc_keys(prefix).await?;
+            all.sort();
+            all.retain(|k| from.is_none_or(|f| k.as_str() >= f));
+            let next = all.get(limit).cloned();
+            let names = all.into_iter().take(limit).collect();
+            return Ok(KeyPart { names, next });
+        }
+        self.inner.doc_keys_from(prefix, from).await
     }
 }
