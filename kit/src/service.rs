@@ -167,7 +167,8 @@ pub trait Unit: Send + Sync + 'static {
     /// One request of the unit's own, `req.<unit>.<name>`. It may come twice, and again
     /// after its `until` where it was first given in time, unless it only reads
     /// ([`Service::read_only`]): key the work by its id, and answer what was done.
-    /// [`Message::accepted_at`] gives the REQ record's original hub time.
+    /// [`Message::accepted_at`] gives the REQ record's original hub time, and
+    /// [`Message::original_accepted_at`] that of the request before it was passed here.
     /// Order requests by `msg.place.seq`, even when times tie or go backwards.
     async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
         Reply::refused(format!("{} is not a request of this unit", msg.env.kind))
@@ -962,6 +963,10 @@ struct Route {
     /// record under the id. An earlier kit did not write it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     from: Option<Place>,
+    /// When the hub took that original, which its place does not write. An earlier kit did
+    /// not write it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepted_at: Option<crate::Time>,
     /// No host has it: refused, as the one that it is for is away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused: Option<Unserved>,
@@ -1597,6 +1602,7 @@ impl<U: Unit> Runner<U> {
             host,
             moves,
             from: Some(m.place.clone()),
+            accepted_at: m.accepted_at(),
             refused: None,
         })
     }
@@ -1681,10 +1687,10 @@ impl<U: Unit> Runner<U> {
     }
 
     /// Whether this host acts on its copy of a request passed to it: it says so before it
-    /// does, at the revision that it read. `false`: the request was moved meanwhile, or the
-    /// copy is of an earlier record under its id, which was refused before a later one was
-    /// passed here.
-    async fn take(&self, m: &Message, here: &str) -> Result<bool> {
+    /// does, at the revision that it read, and gets the choice as it stands then. `None`: the
+    /// request was moved meanwhile, or the copy is of an earlier record under its id, which
+    /// was refused before a later one was passed here.
+    async fn take(&self, m: &Message, here: &str) -> Result<Option<Route>> {
         let key = self.route_name(m);
         loop {
             let found = self.read_at::<Route>(&key).await?;
@@ -1694,16 +1700,17 @@ impl<U: Unit> Runner<U> {
                 taken: true,
                 moves: found.as_ref().map_or(0, |(route, _)| route.moves),
                 from: found.as_ref().and_then(|(route, _)| route.from.clone()),
+                accepted_at: found.as_ref().and_then(|(route, _)| route.accepted_at),
                 refused: None,
             };
             let written = match found {
                 Some((route, _)) if route.host != here || route.refused.is_some() => {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 Some((route, _)) if route.from.as_ref().is_some_and(|from| m.place <= *from) => {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                Some((route, _)) if route.taken => return Ok(true),
+                Some((route, _)) if route.taken => return Ok(Some(route)),
                 Some((_, revision)) => self.put_at(&key, &own, revision).await?.is_some(),
                 None => match self.ctx.hub.doc_create(&key, to_value(&own)).await {
                     Ok(_) => true,
@@ -1712,13 +1719,13 @@ impl<U: Unit> Runner<U> {
                 },
             };
             if written {
-                return Ok(true);
+                return Ok(Some(own));
             }
         }
     }
 
     async fn request(&mut self, d: Delivery, expired: bool) -> Result<()> {
-        let m = match d.message.clone() {
+        let mut m = match d.message.clone() {
             Ok(m) => m,
             Err(bad) => {
                 tracing::warn!(unit = %self.ctx.unit, subject = %bad.subject, why = %bad.reason,
@@ -1732,7 +1739,8 @@ impl<U: Unit> Runner<U> {
         };
         let id = m.env.id.clone();
         let own = format!("req.{}.", self.ctx.unit);
-        let name = m.env.kind.strip_prefix(&own).unwrap_or_default();
+        let kind = m.env.kind.clone();
+        let name = kind.strip_prefix(&own).unwrap_or_default();
         let kit = matches!(name, "override" | "health");
         let read_only = self.read_only.iter().any(|r| r == name);
         let here = self.ctx.hub.host();
@@ -1776,12 +1784,16 @@ impl<U: Unit> Runner<U> {
             && !read_only
             && m.env.passed
             && let Some(here) = here
-            && !self.take(&m, here).await?
         {
-            tracing::info!(unit = %self.ctx.unit, %id, "a copy that is no longer this host's to act on");
-            d.ack().await?;
-            self.note(|s| s.settled.push(m.place));
-            return Ok(());
+            let Some(route) = self.take(&m, here).await? else {
+                tracing::info!(unit = %self.ctx.unit, %id, "a copy that is no longer this host's to act on");
+                d.ack().await?;
+                self.note(|s| s.settled.push(m.place));
+                return Ok(());
+            };
+            if let Some(at) = route.accepted_at {
+                m = m.with_original_accepted_at(at);
+            }
         }
         // Its `until` is a whole second, as the envelope carries it and its sender waits
         // to it: late once the clock is there, where the sender's wait ends.
