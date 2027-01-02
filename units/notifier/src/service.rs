@@ -242,6 +242,18 @@ async fn restore(
                                 drop_reminder = true;
                             }
                         }
+                        stall::StateCheck::Uncertain => {
+                            let still = match &urgent {
+                                Some(rows) => {
+                                    stall::is_ref_still_urgent(hub, s, rows, &BTreeMap::new())
+                                        .await?
+                                }
+                                None => true,
+                            };
+                            if !still {
+                                drop_reminder = true;
+                            }
+                        }
                         stall::StateCheck::Unknown => {
                             let still = match &urgent {
                                 Some(rows) => {
@@ -442,7 +454,7 @@ impl Notify {
                                     stall::is_ref_still_urgent(hub, s, rows, &live_fields).await?;
                                 (!still, still.then_some(detail).flatten(), None)
                             }
-                            stall::StateCheck::Unknown => {
+                            stall::StateCheck::Uncertain | stall::StateCheck::Unknown => {
                                 let empty = BTreeMap::new();
                                 let still =
                                     stall::is_ref_still_urgent(hub, s, rows, &empty).await?;
@@ -566,6 +578,17 @@ impl Notify {
                     let name = format!("{PREFIX}{}", entry.last_item);
                     if !self.queue.is_held(&name, now) && at >= entry.next_push {
                         due.push((k.clone(), entry.clone(), detail));
+                    }
+                }
+                Ok(stall::StateCheck::Uncertain) => {
+                    // Evidence for this stall could not be read reliably: preserve its
+                    // active alarm and defer re-pushing while other targets proceed.
+                    match stall::is_still_urgent(hub, entry, &rows, &BTreeMap::new()).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            resolved.insert(k.clone());
+                        }
+                        Err(e) => return Handled::Stuck(e.to_string()),
                     }
                 }
                 Ok(stall::StateCheck::Unknown) => {

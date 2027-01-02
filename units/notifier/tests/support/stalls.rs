@@ -96,6 +96,42 @@ fn task_doc(issue: u64, landed: bool) -> Value {
     v
 }
 
+fn unsent_pr_ready_reminder(
+    id: &str,
+    key: &str,
+    pr: u64,
+    head: &str,
+    seq: u64,
+    created_at: &str,
+    next_at: &str,
+) -> Value {
+    let doc = json!({
+        "id": id,
+        "title": format!("stall still open: hgl-ai#{pr} waiting on landing since 20261218T203000Z"),
+        "priority": "urgent",
+        "link": format!("https://forge.example/o/hgl-ai/issues/{pr}"),
+        "stall": {
+            "key": key,
+            "event_id": "coord-ready-stalled-5d1c0a97",
+            "event_seq": seq,
+            "state_backed": true,
+            "target": {
+                "type": "pr_ready",
+                "doc_key": format!("doc.state.pr.hgl-ai.{pr}"),
+                "head": head,
+                "on": "landing",
+                "since": "20261218T203000Z"
+            }
+        },
+        "state": "unsent",
+        "failures": [{ "kind": "ntfy", "reason": "down" }],
+        "created_at": created_at,
+        "next_at": next_at,
+    });
+    assert!(schema::accepts("doc.notifier.item.v1", &doc));
+    doc
+}
+
 impl Fleet {
     pub fn inject_stall(&self, event: &Value) -> hgl_ai_kit::Place {
         let bytes = serde_json::to_vec(event).unwrap();
@@ -128,6 +164,66 @@ impl Fleet {
             Some(doc) => state.doc_update(name, value, doc.revision).await.unwrap(),
             None => state.doc_create(name, value).await.unwrap(),
         };
+    }
+
+    /// Inject a stall event, assert its initial push title, wait for handling and settle
+    /// delivery, returning the initial stream place for provenance checks.
+    async fn push_initial_stall(
+        &mut self,
+        up: &mut Up,
+        event: &Value,
+        want_title: &str,
+    ) -> hgl_ai_kit::Place {
+        let place = self.inject_stall(event);
+        let first = self.attempts.recv().await.unwrap();
+        assert_eq!(first.title, want_title);
+        let id = event["env"]["id"].as_str().unwrap();
+        assert_eq!(handled(up, id).await, Handled::Done);
+        self.settled(id, "sent", "").await;
+        place
+    }
+
+    /// Verify a single tracked stall stays active across an early `watch` tick (+5m) and
+    /// re-notifies with `want_title` on the due `watch` tick (+1h total).
+    async fn expect_early_then_due_reminder(
+        &mut self,
+        up: &mut Up,
+        early_tick: (&str, u64),
+        due_tick: (&str, u64),
+        event: &Value,
+        want_title: &str,
+    ) {
+        self.after(300);
+        self.stall_tick(early_tick.0, "watch", early_tick.1, 300)
+            .await;
+        assert_eq!(handled(up, early_tick.0).await, Handled::Done);
+        assert!(self.attempts.try_recv().is_err());
+        assert_eq!(
+            self.check("stalls").await,
+            (
+                Level::Ok,
+                "1 active stall tracked for re-notification".into()
+            )
+        );
+        self.after(3300);
+        self.stall_tick(due_tick.0, "watch", due_tick.1, 300).await;
+        let repush = self.attempts.recv().await.unwrap();
+        assert_eq!(repush.title, want_title);
+        assert_eq!(handled(up, due_tick.0).await, Handled::Done);
+        let rem_id = stall::reminder_id(due_tick.0, &stall::key(&event["body"]));
+        self.settled(&rem_id, "sent", "").await;
+    }
+
+    /// Advance 5m, run a `watch` tick, and verify no push fires and no active stall remains.
+    async fn expect_resolved_on_tick(&mut self, up: &mut Up, tick_id: &str, seq: u64) {
+        self.after(300);
+        self.stall_tick(tick_id, "watch", seq, 300).await;
+        assert_eq!(handled(up, tick_id).await, Handled::Done);
+        assert!(self.attempts.try_recv().is_err());
+        assert_eq!(
+            self.check("stalls").await,
+            (Level::Ok, "no active stall".into())
+        );
     }
 }
 
@@ -472,18 +568,12 @@ async fn state_backed_stall_renotifies_and_clears_without_extra_push_on_resoluti
     let mut landing = stall_example("ready-stalled-landing");
 
     // t = 0: initial push.
-    let initial_place = fleet.inject_stall(&landing);
-    let first = fleet.attempts.recv().await.unwrap();
-    assert_eq!(
-        first.title,
-        "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z"
-    );
-    assert_eq!(
-        handled(&mut up, "coord-ready-stalled-5d1c0a97").await,
-        Handled::Done
-    );
-    fleet
-        .settled("coord-ready-stalled-5d1c0a97", "sent", "")
+    let initial_place = fleet
+        .push_initial_stall(
+            &mut up,
+            &landing,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
         .await;
 
     // t = 5m: watch tick within 1h repeat wait -> quiet; unrelated tick -> ignored.
@@ -583,70 +673,44 @@ async fn pr_gate_wait_keeps_landing_ready_stalled_active_and_clears_on_resolutio
     let mut up = fleet.start().await;
     let mut landing = stall_example("ready-stalled-landing");
 
-    fleet.inject_stall(&landing);
-    let first = fleet.attempts.recv().await.unwrap();
-    assert_eq!(
-        first.title,
-        "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z"
-    );
-    assert_eq!(
-        handled(&mut up, "coord-ready-stalled-5d1c0a97").await,
-        Handled::Done
-    );
     fleet
-        .settled("coord-ready-stalled-5d1c0a97", "sent", "")
-        .await;
-
-    // Early watch tick must keep the running-gate alarm active rather than clearing it.
-    fleet.after(300);
-    fleet.stall_tick("tick-gate-1", "watch", 1, 300).await;
-    assert_eq!(handled(&mut up, "tick-gate-1").await, Handled::Done);
-    assert!(fleet.attempts.try_recv().is_err());
-    assert_eq!(
-        fleet.check("stalls").await,
-        (
-            Level::Ok,
-            "1 active stall tracked for re-notification".into()
+        .push_initial_stall(
+            &mut up,
+            &landing,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z",
         )
-    );
-
-    // Due watch tick at t = 1h confirms the running gate is still open and re-notifies.
-    fleet.after(3300);
-    fleet.stall_tick("tick-gate-2", "watch", 2, 300).await;
-    let repush = fleet.attempts.recv().await.unwrap();
-    assert_eq!(
-        repush.title,
-        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
-    );
-    assert_eq!(handled(&mut up, "tick-gate-2").await, Handled::Done);
-    let rem_id = stall::reminder_id("tick-gate-2", &stall::key(&landing["body"]));
-    fleet.settled(&rem_id, "sent", "").await;
+        .await;
+    fleet
+        .expect_early_then_due_reminder(
+            &mut up,
+            ("tick-gate-1", 1),
+            ("tick-gate-2", 2),
+            &landing,
+            "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
+        .await;
 
     // Turning the PR draft resolves the alarm cleanly with no extra push.
     let mut draft_pr = pr_doc("hgl-ai", 2410, head, Some(gate_wait.clone()));
     draft_pr["draft"] = json!(true);
     assert!(schema::accepts("doc.state.pr.v1", &draft_pr));
     fleet.set_state_doc(pr_key, draft_pr).await;
-    fleet.after(300);
-    fleet.stall_tick("tick-gate-3", "watch", 3, 300).await;
-    assert_eq!(handled(&mut up, "tick-gate-3").await, Handled::Done);
-    assert!(fleet.attempts.try_recv().is_err());
-    assert_eq!(
-        fleet.check("stalls").await,
-        (Level::Ok, "no active stall".into())
-    );
+    fleet
+        .expect_resolved_on_tick(&mut up, "tick-gate-3", 3)
+        .await;
 
     // Re-entering a non-draft gate wait alerts again and clears once `waits` leaves gate/landing.
     fleet
         .set_state_doc(pr_key, pr_doc("hgl-ai", 2410, head, Some(gate_wait)))
         .await;
     landing["env"]["id"] = json!("coord-ready-stalled-gate-again");
-    fleet.inject_stall(&landing);
-    fleet.attempts.recv().await.unwrap();
-    assert_eq!(
-        handled(&mut up, "coord-ready-stalled-gate-again").await,
-        Handled::Done
-    );
+    fleet
+        .push_initial_stall(
+            &mut up,
+            &landing,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
+        .await;
     fleet
         .set_state_doc(
             pr_key,
@@ -658,14 +722,9 @@ async fn pr_gate_wait_keeps_landing_ready_stalled_active_and_clears_on_resolutio
             ),
         )
         .await;
-    fleet.after(300);
-    fleet.stall_tick("tick-gate-4", "watch", 4, 300).await;
-    assert_eq!(handled(&mut up, "tick-gate-4").await, Handled::Done);
-    assert!(fleet.attempts.try_recv().is_err());
-    assert_eq!(
-        fleet.check("stalls").await,
-        (Level::Ok, "no active stall".into())
-    );
+    fleet
+        .expect_resolved_on_tick(&mut up, "tick-gate-4", 4)
+        .await;
 }
 
 /// Task-backed `gate` and `review` waits (`doc.state.task` `open_waits` and legacy `waits`)
@@ -715,41 +774,22 @@ async fn task_backed_ready_stalled_gate_and_review_waits_renotify_and_clear() {
     let mut up = fleet.start().await;
 
     let mut landing = stall_example("ready-stalled-landing");
-    fleet.inject_stall(&landing);
-    let first = fleet.attempts.recv().await.unwrap();
-    assert_eq!(
-        first.title,
-        "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z"
-    );
-    assert_eq!(
-        handled(&mut up, "coord-ready-stalled-5d1c0a97").await,
-        Handled::Done
-    );
     fleet
-        .settled("coord-ready-stalled-5d1c0a97", "sent", "")
-        .await;
-
-    // Early tick keeps it active; due tick at t = 1h re-notifies.
-    fleet.after(300);
-    fleet.stall_tick("tick-task-1", "watch", 1, 300).await;
-    assert_eq!(handled(&mut up, "tick-task-1").await, Handled::Done);
-    assert_eq!(
-        fleet.check("stalls").await,
-        (
-            Level::Ok,
-            "1 active stall tracked for re-notification".into()
+        .push_initial_stall(
+            &mut up,
+            &landing,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z",
         )
-    );
-    fleet.after(3300);
-    fleet.stall_tick("tick-task-2", "watch", 2, 300).await;
-    let repush = fleet.attempts.recv().await.unwrap();
-    assert_eq!(
-        repush.title,
-        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
-    );
-    assert_eq!(handled(&mut up, "tick-task-2").await, Handled::Done);
-    let rem_id = stall::reminder_id("tick-task-2", &stall::key(&landing["body"]));
-    fleet.settled(&rem_id, "sent", "").await;
+        .await;
+    fleet
+        .expect_early_then_due_reminder(
+            &mut up,
+            ("tick-task-1", 1),
+            ("tick-task-2", 2),
+            &landing,
+            "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
+        .await;
 
     // Removing the gate wait from `task.open_waits` clears the landing alarm cleanly.
     fleet
@@ -762,14 +802,9 @@ async fn task_backed_ready_stalled_gate_and_review_waits_renotify_and_clear() {
             ),
         )
         .await;
-    fleet.after(300);
-    fleet.stall_tick("tick-task-3", "watch", 3, 300).await;
-    assert_eq!(handled(&mut up, "tick-task-3").await, Handled::Done);
-    assert!(fleet.attempts.try_recv().is_err());
-    assert_eq!(
-        fleet.check("stalls").await,
-        (Level::Ok, "no active stall".into())
-    );
+    fleet
+        .expect_resolved_on_tick(&mut up, "tick-task-3", 3)
+        .await;
 
     // Part B: task-backed `review` wait with newer `since` than `pr.waits` (with `pr.task`
     // link set) stays active, re-notifies, and clears once `open_waits` empties even if
@@ -777,56 +812,33 @@ async fn task_backed_ready_stalled_gate_and_review_waits_renotify_and_clear() {
     let mut pr_linked = pr_old_review;
     pr_linked["task"] = json!({ "repo": "hgl-ai", "issue": 42 });
     assert!(schema::accepts("doc.state.pr.v1", &pr_linked));
-    fleet.set_state_doc(pr_key, pr_linked.clone()).await;
+    fleet.set_state_doc(pr_key, pr_linked).await;
 
     let review = stall_example("ready-stalled");
-    fleet.inject_stall(&review);
-    let first_review = fleet.attempts.recv().await.unwrap();
-    assert_eq!(
-        first_review.title,
-        "stall: hgl-ai#2410 waiting on review since 20261218T200000Z"
-    );
-    assert_eq!(
-        handled(&mut up, "coord-ready-stalled-5d1c0a9e").await,
-        Handled::Done
-    );
     fleet
-        .settled("coord-ready-stalled-5d1c0a9e", "sent", "")
-        .await;
-
-    fleet.after(300);
-    fleet.stall_tick("tick-task-4", "watch", 4, 300).await;
-    assert_eq!(handled(&mut up, "tick-task-4").await, Handled::Done);
-    assert_eq!(
-        fleet.check("stalls").await,
-        (
-            Level::Ok,
-            "1 active stall tracked for re-notification".into()
+        .push_initial_stall(
+            &mut up,
+            &review,
+            "stall: hgl-ai#2410 waiting on review since 20261218T200000Z",
         )
-    );
-    fleet.after(3300);
-    fleet.stall_tick("tick-task-5", "watch", 5, 300).await;
-    let repush_review = fleet.attempts.recv().await.unwrap();
-    assert_eq!(
-        repush_review.title,
-        "stall still open: hgl-ai#2410 waiting on review since 20261218T200000Z"
-    );
-    assert_eq!(handled(&mut up, "tick-task-5").await, Handled::Done);
-    let rem_review = stall::reminder_id("tick-task-5", &stall::key(&review["body"]));
-    fleet.settled(&rem_review, "sent", "").await;
+        .await;
+    fleet
+        .expect_early_then_due_reminder(
+            &mut up,
+            ("tick-task-4", 4),
+            ("tick-task-5", 5),
+            &review,
+            "stall still open: hgl-ai#2410 waiting on review since 20261218T200000Z",
+        )
+        .await;
 
     // Emptying `open_waits` clears the review alarm even while `pr.waits` still shows review.
     fleet
         .set_state_doc(task_key, make_task(Some(json!([])), None, false))
         .await;
-    fleet.after(300);
-    fleet.stall_tick("tick-task-6", "watch", 6, 300).await;
-    assert_eq!(handled(&mut up, "tick-task-6").await, Handled::Done);
-    assert!(fleet.attempts.try_recv().is_err());
-    assert_eq!(
-        fleet.check("stalls").await,
-        (Level::Ok, "no active stall".into())
-    );
+    fleet
+        .expect_resolved_on_tick(&mut up, "tick-task-6", 6)
+        .await;
 
     // Part C: legacy task without `open_waits` using `task.waits` (`on == "gate"`) while
     // `pr.waits` shows `review` stays active, re-notifies, and clears once the task lands.
@@ -842,40 +854,22 @@ async fn task_backed_ready_stalled_gate_and_review_waits_renotify_and_clear() {
         .await;
     landing["env"]["id"] = json!("coord-ready-stalled-legacy-task-gate");
     landing["body"]["since"] = json!("20261218T210000Z");
-    fleet.inject_stall(&landing);
-    let first_legacy = fleet.attempts.recv().await.unwrap();
-    assert_eq!(
-        first_legacy.title,
-        "stall: hgl-ai#2410 waiting on landing since 20261218T210000Z"
-    );
-    assert_eq!(
-        handled(&mut up, "coord-ready-stalled-legacy-task-gate").await,
-        Handled::Done
-    );
     fleet
-        .settled("coord-ready-stalled-legacy-task-gate", "sent", "")
-        .await;
-
-    fleet.after(300);
-    fleet.stall_tick("tick-task-7", "watch", 7, 300).await;
-    assert_eq!(handled(&mut up, "tick-task-7").await, Handled::Done);
-    assert_eq!(
-        fleet.check("stalls").await,
-        (
-            Level::Ok,
-            "1 active stall tracked for re-notification".into()
+        .push_initial_stall(
+            &mut up,
+            &landing,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T210000Z",
         )
-    );
-    fleet.after(3300);
-    fleet.stall_tick("tick-task-8", "watch", 8, 300).await;
-    let repush_legacy = fleet.attempts.recv().await.unwrap();
-    assert_eq!(
-        repush_legacy.title,
-        "stall still open: hgl-ai#2410 waiting on landing since 20261218T210000Z"
-    );
-    assert_eq!(handled(&mut up, "tick-task-8").await, Handled::Done);
-    let rem_legacy = stall::reminder_id("tick-task-8", &stall::key(&landing["body"]));
-    fleet.settled(&rem_legacy, "sent", "").await;
+        .await;
+    fleet
+        .expect_early_then_due_reminder(
+            &mut up,
+            ("tick-task-7", 7),
+            ("tick-task-8", 8),
+            &landing,
+            "stall still open: hgl-ai#2410 waiting on landing since 20261218T210000Z",
+        )
+        .await;
 
     // Once the task is landed, watcher ignores it and the task-backed landing alarm clears.
     fleet
@@ -888,13 +882,452 @@ async fn task_backed_ready_stalled_gate_and_review_waits_renotify_and_clear() {
             ),
         )
         .await;
+    fleet
+        .expect_resolved_on_tick(&mut up, "tick-task-9", 9)
+        .await;
+}
+
+/// Hub wrapper that returns persistent `HubError::Invalid` on scripted document keys,
+/// reproducing a corrupt JSON document in KV (`kit/src/hub/nats.rs:3305`).
+struct InvalidDocHub {
+    inner: MemoryClient,
+    invalid: Arc<Mutex<std::collections::BTreeSet<String>>>,
+}
+
+#[async_trait]
+impl Hub for InvalidDocHub {
+    fn identity(&self) -> &str {
+        self.inner.identity()
+    }
+
+    fn host(&self) -> Option<&str> {
+        self.inner.host()
+    }
+
+    fn clock(&self) -> Arc<dyn hgl_ai_kit::Clock> {
+        self.inner.clock()
+    }
+
+    async fn publish(&self, event: Draft) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.inner.publish(event).await
+    }
+
+    async fn send_note(
+        &self,
+        seat: &str,
+        note: Draft,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.inner.send_note(seat, note).await
+    }
+
+    async fn send_note_to(
+        &self,
+        seat: &hgl_ai_kit::Seat,
+        note: Draft,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.inner.send_note_to(seat, note).await
+    }
+
+    async fn request(
+        &self,
+        request: Draft,
+        until: hgl_ai_kit::Time,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Answer> {
+        self.inner.request(request, until).await
+    }
+
+    async fn requests(&self, unit: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
+        self.inner.requests(unit).await
+    }
+
+    async fn pass(
+        &self,
+        request: &hgl_ai_kit::Message,
+        host: &str,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.inner.pass(request, host).await
+    }
+
+    async fn answer(
+        &self,
+        request: &hgl_ai_kit::Message,
+        body: Value,
+    ) -> hgl_ai_kit::hub::Result<()> {
+        self.inner.answer(request, body).await
+    }
+
+    async fn consume(
+        &self,
+        durable: &str,
+        filters: &[String],
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
+        self.inner.consume(durable, filters).await
+    }
+
+    async fn note_inbox(
+        &self,
+        durable: &str,
+        seat: &hgl_ai_kit::Seat,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::NoteInbox> {
+        self.inner.note_inbox(durable, seat).await
+    }
+
+    async fn control_inbox(
+        &self,
+        durable: &str,
+        name: &str,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::NoteInbox> {
+        self.inner.control_inbox(durable, name).await
+    }
+
+    async fn fetch(&self, id: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Message>> {
+        self.inner.fetch(id).await
+    }
+
+    async fn read_at(
+        &self,
+        place: &hgl_ai_kit::Place,
+    ) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Message>> {
+        self.inner.read_at(place).await
+    }
+
+    async fn events_tail(&self) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Place> {
+        self.inner.events_tail().await
+    }
+
+    async fn stream_state(&self, of: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::StreamState> {
+        self.inner.stream_state(of).await
+    }
+
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &hgl_ai_kit::Place,
+        through: &hgl_ai_kit::Place,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::EventStep> {
+        self.inner.event_next(filters, after, through).await
+    }
+
+    async fn event_batch(
+        &self,
+        filters: &[String],
+        after: &hgl_ai_kit::Place,
+        through: &hgl_ai_kit::Place,
+        limit: std::num::NonZeroUsize,
+    ) -> hgl_ai_kit::hub::Result<Vec<hgl_ai_kit::EventStep>> {
+        self.inner.event_batch(filters, after, through, limit).await
+    }
+
+    async fn settled(
+        &self,
+        identity: &str,
+        durable: &str,
+        place: &hgl_ai_kit::Place,
+    ) -> hgl_ai_kit::hub::Result<bool> {
+        self.inner.settled(identity, durable, place).await
+    }
+
+    async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
+        if self.invalid.lock().unwrap().contains(name) {
+            return Err(hgl_ai_kit::HubError::Invalid(format!(
+                "{name} at 1 is not JSON: unexpected EOF"
+            )));
+        }
+        self.inner.doc_get(name).await
+    }
+
+    async fn doc_get_at(
+        &self,
+        name: &str,
+        revision: hgl_ai_kit::Revision,
+    ) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
+        self.inner.doc_get_at(name, revision).await
+    }
+
+    async fn doc_create(
+        &self,
+        name: &str,
+        value: Value,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
+        self.inner.doc_create(name, value).await
+    }
+
+    async fn doc_update(
+        &self,
+        name: &str,
+        value: Value,
+        revision: hgl_ai_kit::Revision,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
+        self.inner.doc_update(name, value, revision).await
+    }
+
+    async fn doc_delete(
+        &self,
+        name: &str,
+        revision: hgl_ai_kit::Revision,
+    ) -> hgl_ai_kit::hub::Result<()> {
+        self.inner.doc_delete(name, revision).await
+    }
+
+    async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
+        self.inner.doc_watch(name).await
+    }
+
+    async fn doc_watch_all(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
+        self.inner.doc_watch_all(prefix).await
+    }
+
+    async fn doc_hold(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Held> {
+        self.inner.doc_hold(prefix).await
+    }
+
+    async fn doc_hold_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::HeldKeys> {
+        self.inner.doc_hold_keys(prefix).await
+    }
+
+    async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
+        self.inner.doc_keys(prefix).await
+    }
+}
+
+/// A failed or schema-invalid `doc.state.task.*` read scopes uncertainty to affected PRs
+/// (preserving their active alarms and queued reminders and deferring pushes) without
+/// aborting the `watch` tick or blocking other active targets and queued reminders.
+#[tokio::test]
+async fn unreadable_task_defers_affected_pr_while_other_targets_and_queued_reminders_proceed() {
+    let mut fleet = Fleet::new(&[]).await;
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let invalid = Arc::new(Mutex::new(std::collections::BTreeSet::from([
+        "doc.state.task.hgl-ai.99".to_owned(),
+    ])));
+    let hub = |fleet: &Fleet| -> Arc<dyn Hub> {
+        Arc::new(InvalidDocHub {
+            inner: fleet.notifier(),
+            invalid: invalid.clone(),
+        })
+    };
+
+    // Unlinked PR #2410 with a matching task #42 plus an unreadable unrelated task #99 in
+    // the same repo, alongside linked PR #2411 pointing directly to healthy task #43.
+    let make_gate_task = |issue: u64, pr: u64| {
+        let mut t = task_doc(issue, false);
+        t["pr"] = json!({ "number": pr, "head": head });
+        t["open_waits"] = json!([{ "on": "gate", "since": "20261218T203000Z" }]);
+        assert!(schema::accepts("doc.state.task.v1", &t), "{t}");
+        t
+    };
+    fleet
+        .set_state_doc(
+            "doc.state.pr.hgl-ai.2410",
+            pr_doc(
+                "hgl-ai",
+                2410,
+                head,
+                Some(json!({ "on": "review", "since": "20261218T190000Z" })),
+            ),
+        )
+        .await;
+    fleet
+        .set_state_doc("doc.state.task.hgl-ai.42", make_gate_task(42, 2410))
+        .await;
+    fleet
+        .set_state_doc("doc.state.task.hgl-ai.99", task_doc(99, false))
+        .await;
+
+    let mut pr_linked = pr_doc(
+        "hgl-ai",
+        2411,
+        head,
+        Some(json!({ "on": "review", "since": "20261218T190000Z" })),
+    );
+    pr_linked["task"] = json!({ "repo": "hgl-ai", "issue": 43 });
+    assert!(schema::accepts("doc.state.pr.v1", &pr_linked));
+    fleet
+        .set_state_doc("doc.state.pr.hgl-ai.2411", pr_linked)
+        .await;
+    fleet
+        .set_state_doc("doc.state.task.hgl-ai.43", make_gate_task(43, 2411))
+        .await;
+
+    let mut up = fleet.start_with(hub(&fleet)).await;
+    let landing_unlinked = stall_example("ready-stalled-landing");
+    let mut landing_linked = landing_unlinked.clone();
+    landing_linked["env"]["id"] = json!("coord-ready-stalled-linked-2411");
+    landing_linked["env"]["about"]["pr"] = json!(2411);
+    landing_linked["body"]["pr"] = json!(2411);
+
+    let place_unlinked = fleet
+        .push_initial_stall(
+            &mut up,
+            &landing_unlinked,
+            "stall: hgl-ai#2410 waiting on landing since 20261218T203000Z",
+        )
+        .await;
+    fleet
+        .push_initial_stall(
+            &mut up,
+            &landing_linked,
+            "stall: hgl-ai#2411 waiting on landing since 20261218T203000Z",
+        )
+        .await;
+
+    // At t = 1h both are due: corrupt `hgl-ai.99` defers unlinked #2410 (preserving its
+    // alarm), while linked #2411 proceeds and pushes its due reminder on the same tick.
+    fleet.after(3600);
+    fleet.stall_tick("tick-uncertain-1", "watch", 1, 300).await;
+    let pushed = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        pushed.title,
+        "stall still open: hgl-ai#2411 waiting on landing since 20261218T203000Z"
+    );
+    assert_eq!(handled(&mut up, "tick-uncertain-1").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    let rem_2411 = stall::reminder_id("tick-uncertain-1", &stall::key(&landing_linked["body"]));
+    fleet.settled(&rem_2411, "sent", "").await;
+    assert_eq!(
+        fleet.check("stalls").await,
+        (
+            Level::Ok,
+            "2 active stalls tracked for re-notification".into()
+        )
+    );
+
+    // Seed two queued unsent reminders (one for uncertain #2410, one for a resolved PR #2412)
+    // and verify both `restore` and `reconcile_reminders` preserve #2410 while dropping #2412.
+    up.stop().await;
+    let now_stamp = utc_stamp(fleet.clock.now());
+    let future_retry = utc_stamp(fleet.clock.now() + Duration::seconds(3600));
+    let key_2410 = stall::key(&landing_unlinked["body"]);
+    let rem_2410 = stall::reminder_id("tick-queued-2410", &key_2410);
+    let rem_resolved = stall::reminder_id("tick-queued-2412", "ready_stalled:hgl-ai#2412");
+    let mut pr_2412 = pr_doc(
+        "hgl-ai",
+        2412,
+        head,
+        Some(json!({ "on": "gate", "since": "20261218T203000Z" })),
+    );
+    pr_2412["task"] = json!({ "repo": "hgl-ai", "issue": 44 });
+    assert!(schema::accepts("doc.state.pr.v1", &pr_2412));
+    fleet
+        .set_state_doc("doc.state.pr.hgl-ai.2412", pr_2412)
+        .await;
+    let raw = fleet.notifier();
+    raw.doc_create(
+        &format!("doc.notifier.item.{rem_2410}"),
+        unsent_pr_ready_reminder(
+            &rem_2410,
+            &key_2410,
+            2410,
+            head,
+            place_unlinked.seq,
+            &now_stamp,
+            &future_retry,
+        ),
+    )
+    .await
+    .unwrap();
+    raw.doc_create(
+        &format!("doc.notifier.item.{rem_resolved}"),
+        unsent_pr_ready_reminder(
+            &rem_resolved,
+            "ready_stalled:hgl-ai#2412",
+            2412,
+            head,
+            place_unlinked.seq,
+            &now_stamp,
+            &future_retry,
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Restart while `hgl-ai.99` is still corrupt: `restore` succeeds and preserves #2410.
+    let mut up = fleet.start_with(hub(&fleet)).await;
+    assert_eq!(fleet.item(&rem_2410).await.unwrap()["state"], "unsent");
+    assert_eq!(fleet.item(&rem_resolved).await.unwrap()["state"], "unsent");
+
+    // Resolve #2412 and tick while `hgl-ai.99` is still corrupt: `reconcile_reminders`
+    // drops #2412 while preserving #2410's queued reminder and active alarm.
+    let mut pr_2412_done = pr_doc("hgl-ai", 2412, head, None);
+    pr_2412_done["task"] = json!({ "repo": "hgl-ai", "issue": 44 });
+    assert!(schema::accepts("doc.state.pr.v1", &pr_2412_done));
+    fleet
+        .set_state_doc("doc.state.pr.hgl-ai.2412", pr_2412_done)
+        .await;
     fleet.after(300);
-    fleet.stall_tick("tick-task-9", "watch", 9, 300).await;
-    assert_eq!(handled(&mut up, "tick-task-9").await, Handled::Done);
+    fleet.stall_tick("tick-uncertain-2", "watch", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-uncertain-2").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.item(&rem_resolved).await.unwrap()["state"], "dropped");
+    assert_eq!(fleet.item(&rem_2410).await.unwrap()["state"], "unsent");
+
+    // Once `hgl-ai.99` becomes readable again, #2410's deferred reminder pushes on the next tick.
+    invalid.lock().unwrap().remove("doc.state.task.hgl-ai.99");
+    fleet.after(300);
+    fleet.stall_tick("tick-uncertain-3", "watch", 3, 300).await;
+    let recovered = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        recovered.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    assert_eq!(handled(&mut up, "tick-uncertain-3").await, Handled::Done);
+    let rem_2410_due =
+        stall::reminder_id("tick-uncertain-3", &stall::key(&landing_unlinked["body"]));
+    fleet.settled(&rem_2410_due, "sent", "").await;
+
+    // Link #2410 to healthy task #42 and break linked task #43 (first with `HubError::Invalid`,
+    // then schema-invalid `{}`): #2410 proceeds while #2411's push is deferred and its alarm preserved.
+    let mut pr_2410_linked = pr_doc(
+        "hgl-ai",
+        2410,
+        head,
+        Some(json!({ "on": "review", "since": "20261218T190000Z" })),
+    );
+    pr_2410_linked["task"] = json!({ "repo": "hgl-ai", "issue": 42 });
+    assert!(schema::accepts("doc.state.pr.v1", &pr_2410_linked));
+    fleet
+        .set_state_doc("doc.state.pr.hgl-ai.2410", pr_2410_linked)
+        .await;
+    invalid
+        .lock()
+        .unwrap()
+        .insert("doc.state.task.hgl-ai.43".to_owned());
+    fleet.after(7200);
+    // Advance past `rem_2410`'s future_retry too; drain its retry delivery first.
+    let _ = fleet.attempts.recv().await.unwrap();
+    fleet.settled(&rem_2410, "sent", "").await;
+
+    fleet.stall_tick("tick-uncertain-4", "watch", 4, 300).await;
+    // #2410 (linked to healthy #42, 2h since tick 3) pushes while #2411 (corrupt #43) defers.
+    let pushed_2410 = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        pushed_2410.title,
+        "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z"
+    );
+    assert_eq!(handled(&mut up, "tick-uncertain-4").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
     assert_eq!(
         fleet.check("stalls").await,
-        (Level::Ok, "no active stall".into())
+        (
+            Level::Ok,
+            "2 active stalls tracked for re-notification".into()
+        )
+    );
+
+    invalid.lock().unwrap().remove("doc.state.task.hgl-ai.43");
+    fleet
+        .set_state_doc("doc.state.task.hgl-ai.43", json!({}))
+        .await;
+    fleet.after(300);
+    fleet.stall_tick("tick-uncertain-5", "watch", 5, 300).await;
+    assert_eq!(handled(&mut up, "tick-uncertain-5").await, Handled::Done);
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(
+        fleet.check("stalls").await,
+        (
+            Level::Ok,
+            "2 active stalls tracked for re-notification".into()
+        )
     );
 }
 
@@ -2320,31 +2753,7 @@ async fn uncommitted_failed_reminder_is_dropped_after_crash_and_resolution() {
     let now_stamp = utc_stamp(fleet.clock.now());
     let future_retry = utc_stamp(fleet.clock.now() + Duration::seconds(600));
     let make_reminder = |rem_id: &str, next_at: &str| {
-        let doc = json!({
-            "id": rem_id,
-            "title": "stall still open: hgl-ai#2410 waiting on landing since 20261218T203000Z",
-            "priority": "urgent",
-            "link": "https://forge.example/o/hgl-ai/issues/2410",
-            "stall": {
-                "key": key,
-                "event_id": "coord-ready-stalled-5d1c0a97",
-                "event_seq": place.seq,
-                "state_backed": true,
-                "target": {
-                    "type": "pr_ready",
-                    "doc_key": pr_key,
-                    "head": head,
-                    "on": "landing",
-                    "since": "20261218T203000Z"
-                }
-            },
-            "state": "unsent",
-            "failures": [{ "kind": "ntfy", "reason": "down" }],
-            "created_at": now_stamp,
-            "next_at": next_at,
-        });
-        assert!(schema::accepts("doc.notifier.item.v1", &doc));
-        doc
+        unsent_pr_ready_reminder(rem_id, &key, 2410, head, place.seq, &now_stamp, next_at)
     };
 
     // Case 1: state resolves BEFORE restart while ledger still has the active stall ->

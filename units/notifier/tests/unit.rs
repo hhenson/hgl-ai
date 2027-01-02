@@ -133,7 +133,10 @@ impl Fleet {
     }
 
     async fn start(&self) -> Up {
-        let hub: Arc<dyn Hub> = Arc::new(self.notifier());
+        self.start_with(Arc::new(self.notifier())).await
+    }
+
+    async fn start_with(&self, hub: Arc<dyn Hub>) -> Up {
         let started = service::start(hub, self.live.clone(), self.channels());
         let (running, sender) = started.await.unwrap();
         let sender = tokio::spawn(sender.run());

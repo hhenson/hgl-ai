@@ -141,6 +141,9 @@ pub enum StateCheck {
     },
     /// Current state confirms the stall has resolved.
     Resolved,
+    /// Evidence for this stall could not be read reliably: preserve the active alarm
+    /// (never resolve on silence) and defer pushing reminders until state is readable.
+    Uncertain,
     /// No state document is available to decide; rely on fresh watcher events.
     Unknown,
 }
@@ -1083,35 +1086,69 @@ fn task_matches_pr(task: &Value, repo: &str, number: u64, head: &str, issue: Opt
         && issue.is_none_or(|i| task["issue"].as_u64() == Some(i))
 }
 
-async fn pr_task(hub: &dyn Hub, pr: &Value, head: &str) -> hub::Result<Option<Value>> {
+enum PrTask {
+    Known(Option<Value>),
+    Uncertain,
+}
+
+async fn pr_task(hub: &dyn Hub, pr: &Value, head: &str) -> PrTask {
     let (Some(repo), Some(number)) = (pr["repo"].as_str(), pr["number"].as_u64()) else {
-        return Ok(None);
+        return PrTask::Known(None);
     };
     let Ok(repo_key) = key_token(repo) else {
-        return Ok(None);
+        return PrTask::Known(None);
     };
     if let Some(issue) = pr["task"]["issue"].as_u64() {
         let key = format!("doc.state.task.{repo_key}.{issue}");
-        let Some(doc) = hub.doc_get(&key).await? else {
-            return Ok(None);
+        return match hub.doc_get(&key).await {
+            Ok(Some(doc)) if crate::schema::accepts("doc.state.task.v1", &doc.value) => {
+                PrTask::Known(
+                    task_matches_pr(&doc.value, repo, number, head, Some(issue))
+                        .then_some(doc.value),
+                )
+            }
+            Ok(Some(_)) => {
+                tracing::warn!(doc = key, "PR task state does not match doc.state.task.v1");
+                PrTask::Uncertain
+            }
+            Ok(None) => PrTask::Known(None),
+            Err(why) => {
+                tracing::warn!(doc = key, "could not read PR task state: {why}");
+                PrTask::Uncertain
+            }
         };
-        return Ok(
-            task_matches_pr(&doc.value, repo, number, head, Some(issue)).then_some(doc.value)
-        );
     }
     let prefix = format!("doc.state.task.{repo_key}.");
-    let mut keys = hub.doc_keys(&prefix).await?;
+    let mut keys = match hub.doc_keys(&prefix).await {
+        Ok(keys) => keys,
+        Err(why) => {
+            tracing::warn!(prefix, "could not list PR task state: {why}");
+            return PrTask::Uncertain;
+        }
+    };
     keys.sort();
     let mut matched = None;
     for key in keys {
-        let Some(doc) = hub.doc_get(&key).await? else {
-            continue;
-        };
-        if task_matches_pr(&doc.value, repo, number, head, None) {
-            matched = Some(doc.value);
+        match hub.doc_get(&key).await {
+            Ok(Some(doc)) if crate::schema::accepts("doc.state.task.v1", &doc.value) => {
+                if task_matches_pr(&doc.value, repo, number, head, None) {
+                    matched = Some(doc.value);
+                }
+            }
+            Ok(Some(_)) => {
+                // Without `pr.task.issue`, any invalid or unreadable task in the repo could
+                // carry this PR number and head (matching `watcher`'s uncertainty scope).
+                tracing::warn!(doc = key, "PR task state does not match doc.state.task.v1");
+                return PrTask::Uncertain;
+            }
+            Ok(None) => {}
+            Err(why) => {
+                tracing::warn!(doc = key, "could not read PR task state: {why}");
+                return PrTask::Uncertain;
+            }
         }
     }
-    Ok(matched)
+    PrTask::Known(matched)
 }
 
 /// Check current `doc.state.*` evidence for a stall target (used for both active ledger
@@ -1126,12 +1163,20 @@ pub async fn check_target(
     let Some(doc_key) = target.doc_key() else {
         return Ok(StateCheck::Unknown);
     };
-    let Some(doc) = hub.doc_get(doc_key).await? else {
-        return Ok(if state_backed {
-            StateCheck::Resolved
-        } else {
-            StateCheck::Unknown
-        });
+    let doc = match hub.doc_get(doc_key).await {
+        Ok(Some(doc)) => doc,
+        Ok(None) => {
+            return Ok(if state_backed {
+                StateCheck::Resolved
+            } else {
+                StateCheck::Unknown
+            });
+        }
+        Err(HubError::Invalid(why)) => {
+            tracing::warn!(doc = doc_key, "could not read stall state: {why}");
+            return Ok(StateCheck::Uncertain);
+        }
+        Err(e) => return Err(e),
     };
     let v = &doc.value;
     let active_plain = || StateCheck::Active {
@@ -1145,14 +1190,19 @@ pub async fn check_target(
             if v["head"].as_str() != Some(head.as_str()) || v["draft"].as_bool() == Some(true) {
                 StateCheck::Resolved
             } else {
-                let task = pr_task(hub, v, head).await?;
-                let task = task.as_ref().unwrap_or(&Value::Null);
-                let same_since =
-                    |w: &Value| since.is_empty() || w["since"].as_str() == Some(since.as_str());
-                if ready_wait(v, task, on).is_some_and(same_since) {
-                    active_plain()
-                } else {
-                    StateCheck::Resolved
+                match pr_task(hub, v, head).await {
+                    PrTask::Uncertain => StateCheck::Uncertain,
+                    PrTask::Known(task) => {
+                        let task = task.as_ref().unwrap_or(&Value::Null);
+                        let same_since = |w: &Value| {
+                            since.is_empty() || w["since"].as_str() == Some(since.as_str())
+                        };
+                        if ready_wait(v, task, on).is_some_and(same_since) {
+                            active_plain()
+                        } else {
+                            StateCheck::Resolved
+                        }
+                    }
                 }
             }
         }
