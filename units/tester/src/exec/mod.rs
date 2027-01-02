@@ -661,7 +661,11 @@ fn expand(s: &str, env: &[(String, String)], step: bool) -> Option<String> {
                 out.push_str(&v);
                 rest = &after[used..];
             }
-            (_, None) if step && name.starts_with("HGL_AI_RESOURCE_") => return None,
+            (_, None)
+                if step && (name.starts_with("HGL_AI_RESOURCE_") || name == "HGL_AI_REUSE_DIR") =>
+            {
+                return None;
+            }
             _ => {
                 out.push('$');
                 rest = after;
@@ -724,9 +728,15 @@ mod tests {
             None
         );
         assert_eq!(step_value("${HGL_AI_RESOURCE_X}", &env), None);
+        assert_eq!(step_value("${HGL_AI_REUSE_DIR}", &env), None);
+        assert_eq!(step_value("$HGL_AI_REUSE_DIR/sub", &env), None);
         assert_eq!(
             expand_vars("$HGL_AI_RESOURCE_X", &env),
             "$HGL_AI_RESOURCE_X"
+        );
+        assert_eq!(
+            expand_vars("${HGL_AI_REUSE_DIR}", &env),
+            "${HGL_AI_REUSE_DIR}"
         );
     }
 

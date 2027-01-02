@@ -13,7 +13,11 @@ pub(in crate::receiver::train) fn verify(
     land: &Landing,
     tree: &str,
     repository: Option<&RepositoryGate>,
-) -> Result<(Option<hub::Related>, std::collections::BTreeSet<String>)> {
+) -> Result<(
+    Option<hub::Related>,
+    std::collections::BTreeSet<String>,
+    Vec<hub::Bound>,
+)> {
     let (_, bounds) = land.evidence().context("missing scoped evidence")?;
     let canonical = tasks
         .compile
@@ -24,6 +28,7 @@ pub(in crate::receiver::train) fn verify(
     let mut schemas = Contracts::built().ok().context("missing proof contracts")?;
     let mut related = None;
     let mut compile_events = std::collections::BTreeSet::new();
+    let mut compile_docs = Vec::new();
     hub::within(&hub::runtime()?, wait(&cfg.hub_wait)?, async {
         let source = hub::Reader::open(cfg).await?;
         let inputs = land.inputs();
@@ -67,7 +72,7 @@ pub(in crate::receiver::train) fn verify(
             let Landing::Train(train) = land else {
                 anyhow::bail!("expected compile train")
             };
-            compile_events = proof
+            (compile_events, compile_docs) = proof
                 .verify(&source, cfg, train, &mut schemas, &tasks.history)
                 .await?;
             return Ok(());
@@ -145,7 +150,7 @@ pub(in crate::receiver::train) fn verify(
             })
             .await
     })?;
-    Ok((related, compile_events))
+    Ok((related, compile_events, compile_docs))
 }
 
 fn risk(doc: &Value, full: &str, pr: u64, issue: u64, head: &str) -> Result<()> {

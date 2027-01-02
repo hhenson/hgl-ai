@@ -24,16 +24,7 @@ fn live(defaults: &str) -> Result<(tempfile::TempDir, Live)> {
 
 fn plans(kept: Option<Fault>, group: Option<Fault>) -> Result<Plans, String> {
     let key = ("repository".to_owned(), "linux-x86_64".to_owned());
-    let checks = None;
-    Ok([(
-        key,
-        Faults {
-            kept,
-            checks,
-            group,
-        },
-    )]
-    .into())
+    Ok([(key, Faults { kept, group })].into())
 }
 
 fn unread() -> Result<Plans, String> {
@@ -105,7 +96,8 @@ fn each_published_request_gets_its_published_answer() -> Result<()> {
     let no_suites = |_: &str| plans(Some(Fault::NoSuites), None);
     plays!("compile", TRAIN, good);
     plays!("empty-scope", TRAIN, good);
-    plays!("full-ahead", TRAIN, no_suites);
+    let judged = format!("{TRAIN}judge_repository='demo'\n");
+    plays!("full-ahead", &judged, no_suites);
     plays!("held-ahead", "", no_suites);
     plays!("inherit", AHEAD, no_suites);
     plays!("off", AHEAD, |_| unread());
@@ -162,14 +154,7 @@ fn every_fault_of_a_mode_is_told_beside_the_others() -> Result<()> {
         let key = |unit: &str| (unit.to_owned(), "linux-x86_64".to_owned());
         let (kept, group) = (bad(), bad());
         Ok([
-            (
-                key("one"),
-                Faults {
-                    kept,
-                    group,
-                    ..Faults::default()
-                },
-            ),
+            (key("one"), Faults { kept, group }),
             (key("two"), Faults::default()),
         ]
         .into())
@@ -264,19 +249,13 @@ fn the_checks_of_compiling_ahead_are_compared_apart() -> Result<()> {
             "at_once":1,"length":2,"keep_seconds":60,"timeout_seconds":60,"checks":checks,
         }}}})
     };
-    let plans = |kept: Option<Fault>| {
-        move |_: &str| {
-            let mut plans = plans(kept.clone(), None)?;
-            for faults in plans.values_mut() {
-                faults.checks = Some(Fault::NoChecks("checks-units".into()));
-            }
-            Ok(plans)
-        }
-    };
-    let why = "compile_ahead with checks needs the steps checks-units in the landed recipe";
+    let plans = |kept: Option<Fault>| move |_: &str| plans(kept.clone(), None);
+    let why = "compile_ahead with checks requires [lander].judge_repository";
     let suites =
         "compile_ahead with full proof needs a test executable producer in the landed plan";
     let on = edit(entry(false), entry(true));
+    // Even with a clean landed plan (including all four `checks-*` steps), a non-judge
+    // repository cannot enable `checks = true`.
     let row = &answer(TRAIN, &on, plans(None))?["repositories"][0];
     assert_eq!(row["introduced"], json!([why]));
     let row = &answer(TRAIN, &on, plans(Some(Fault::NoSuites)))?["repositories"][0];
@@ -291,12 +270,17 @@ fn the_checks_of_compiling_ahead_are_compared_apart() -> Result<()> {
     let removed = edit(entry(false), json!({}));
     let row = &answer(host, &removed, plans(None))?["repositories"][0];
     assert_eq!(row["introduced"], json!([format!("Inherited {why}")]));
-    // What is not known at all is told once.
+    // The configured judge repository allows `checks = true`.
+    let judged = format!("{TRAIN}judge_repository='demo'\n");
+    let row = &answer(&judged, &on, plans(None))?["repositories"][0];
+    assert_eq!(row["introduced"], json!([]));
+    // Unread plans still report the known checks fault once, alongside the single unread entry.
     let unknown = |_: &str| {
         let key = ("demo".to_owned(), String::new());
         Ok([(key, Faults::default().unread("no platforms"))].into())
     };
     let row = &answer(TRAIN, &on, unknown)?["repositories"][0];
+    assert_eq!(row["introduced"], json!([why]));
     assert_eq!(row["unavailable"].as_array().unwrap().len(), 1, "{row}");
     Ok(())
 }

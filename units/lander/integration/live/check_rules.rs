@@ -2,7 +2,11 @@
 use super::repository::{ONLY, change, set_up, with_text};
 use super::*;
 
-const BUILD: &str = "repo='demo'\n[[step]]\nname='build'\nrun='cargo build'\n";
+const BUILD: &str = "repo='demo'\nunit='repository'\n[[step]]\nname='build'\nrun='cargo build'\n";
+
+fn unit_build(unit: &str) -> String {
+    format!("repo='demo'\nunit='{unit}'\n[[step]]\nname='build'\nrun='cargo build'\n")
+}
 
 async fn refs(ws: &GitWorkspace) -> Result<String> {
     ws.run_checked(&["for-each-ref"], None, None).await
@@ -42,9 +46,10 @@ async fn an_unreadable_file_hides_no_fault_of_another_target() -> Result<()> {
         let large = "#".repeat((1 << 20) + 1);
         lands_at(&ws, &format!("units/{unit}/pack.sh"), &large).await?;
     }
-    let pack = "repo='demo'\n[[step]]\nname='compile'\nrun='sh pack.sh'\nparser='cargo'\n";
+    let pack =
+        "repo='demo'\nunit='one'\n[[step]]\nname='compile'\nrun='sh pack.sh'\nparser='cargo'\n";
     lands_at(&ws, "units/one/recipe.toml", pack).await?;
-    lands_at(&ws, "units/two/recipe.toml", BUILD).await?;
+    lands_at(&ws, "units/two/recipe.toml", &unit_build("two")).await?;
     let rows = "[github.gate.demo.units]\none={verdicts=['linux-x86_64']}\n\
                 two={verdicts=['linux-x86_64']}\n";
     let (fleet, _hub) = set_up(rig, rows, Work::Pass).await?;
@@ -75,16 +80,20 @@ async fn bounded_groups_handle_more_than_one_batch_of_large_recipes() -> Result<
     let ws = rig.primary.clone();
     lands(&ws, BUILD).await?;
     let pad = "#".repeat(950 * 1024);
-    let suites =
-        format!("{pad}\nrepo='demo'\n[[step]]\nname='x'\nrun='sh x.sh'\ncompile='suites'\n");
-    let build = format!("{pad}\n{BUILD}");
     let oversized_unused = "#".repeat((1 << 20) + 1);
     let mut rows = String::from("[github.gate.demo.units]\n");
     for i in 0..9 {
         let unit = format!("u{i}");
         lands_at(&ws, &format!("units/{unit}/unit.toml"), "").await?;
-        let recipe = if i == 8 { &build } else { &suites };
-        lands_at(&ws, &format!("units/{unit}/recipe.toml"), recipe).await?;
+        let recipe = if i == 8 {
+            format!("{pad}\n{}", unit_build(&unit))
+        } else {
+            format!(
+                "{pad}\nrepo='demo'\nunit='{unit}'\n\
+                 [[step]]\nname='x'\nrun='sh x.sh'\ncompile='suites'\n"
+            )
+        };
+        lands_at(&ws, &format!("units/{unit}/recipe.toml"), &recipe).await?;
         lands_at(&ws, &format!("units/{unit}/pack.sh"), &oversized_unused).await?;
         rows += &format!("{unit}={{verdicts=['linux-x86_64']}}\n");
     }
@@ -104,13 +113,23 @@ async fn bounded_groups_handle_more_than_one_batch_of_large_recipes() -> Result<
     Ok(())
 }
 
-/// `[lander].judge_repository` exempts that repository from listing the built-in `checks-*`
-/// steps in its landed recipe, and reloads live from the host file.
+/// `compile_ahead.<repo>.checks` requires `[lander].judge_repository` even when the landed
+/// recipe defines all four `checks-*` steps, and reloads live from the host file.
 #[tokio::test]
 async fn judge_repository_exempts_built_in_checks_from_the_landed_recipe() -> Result<()> {
     let rig = change("", None, &["src/b"]).await?;
     let ws = rig.primary.clone();
-    lands(&ws, &format!("{BUILD}compile='suites'\n")).await?;
+    let suites = format!("{BUILD}compile='suites'\n");
+    let mut with_checks = suites.clone();
+    for name in [
+        "checks-change",
+        "checks-contracts",
+        "checks-units",
+        "checks-literals",
+    ] {
+        with_checks += &format!("[[step]]\nname='{name}'\nrun='sh {name}.sh'\ncompile='check'\n");
+    }
+    lands(&ws, &with_checks).await?;
     let (fleet, _hub) = set_up(rig, ONLY, Work::Pass).await?;
     let file = fleet.dir.path().join("host.toml");
     let base = std::fs::read_to_string(&file)?;
@@ -122,15 +141,64 @@ async fn judge_repository_exempts_built_in_checks_from_the_landed_recipe() -> Re
         }}}})
     };
     let row = check(&fleet, entry(false), entry(true)).await?;
-    let why = "compile_ahead with checks needs the steps checks-change, checks-contracts, \
-               checks-units, checks-literals in the landed recipe";
+    let why = "compile_ahead with checks requires [lander].judge_repository";
     assert_eq!(row["introduced"], json!([why]), "{row}");
 
+    lands(&ws, &suites).await?;
     std::fs::write(
         &file,
         format!("{base}train_repositories=['demo']\njudge_repository='demo'\n"),
     )?;
     let row = check(&fleet, entry(false), entry(true)).await?;
+    for list in ["existing", "introduced", "resolved", "unavailable"] {
+        assert_eq!(row[list], json!([]), "{row}");
+    }
+    running.stop().await?;
+    Ok(())
+}
+
+/// Recipe ownership (`repo`, `unit`) is checked, and reviewed fallback plans apply only to
+/// `[lander].judge_repository` (and areas).
+#[tokio::test]
+async fn recipe_ownership_and_reviewed_fallback_match_builder_and_forge() -> Result<()> {
+    let rig = change("", None, &["src/b"]).await?;
+    let ws = rig.primary.clone();
+    // Point 3: wrong repo in root recipe.
+    lands(
+        &ws,
+        "repo='other'\nunit='repository'\n[[step]]\nname='build'\nrun='cargo build'\n",
+    )
+    .await?;
+    let (fleet, _hub) = set_up(rig, ONLY, Work::Pass).await?;
+    let file = fleet.dir.path().join("host.toml");
+    let base = std::fs::read_to_string(&file)?;
+    std::fs::write(&file, format!("{base}train_repositories=['demo']\n"))?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let group = json!({"lander":{"group_proof":{"demo":"compile"}}});
+    let row = check(&fleet, json!({}), group.clone()).await?;
+    let why = "group_proof compile needs a valid compile plan in the landed recipe: \
+               the recipe names another repository";
+    assert_eq!(row["introduced"], json!([why]), "{row}");
+
+    // Point 4: missing unit `web` with a reviewed plan is refused outside judge_repository
+    // and accepted once `judge_repository = 'demo'` is set.
+    let web_plan = "repo='demo'\nunit='web'\n[[step]]\nname='build'\nrun='cargo build'\n";
+    lands_at(&ws, "units/builder/plans/demo/web/recipe.toml", web_plan).await?;
+    let landing = fleet.dir.path().join("landing.toml");
+    std::fs::write(
+        &landing,
+        "[landing]\noverriders=[]\n[github.gate.demo.units.web]\nverdicts=['linux-x86_64']\n",
+    )?;
+    let row = check(&fleet, json!({}), group.clone()).await?;
+    let missing = "group_proof compile needs a valid compile plan in the landed recipe: \
+                   recipe.toml is missing";
+    assert_eq!(row["introduced"], json!([missing]), "{row}");
+
+    std::fs::write(
+        &file,
+        format!("{base}train_repositories=['demo']\njudge_repository='demo'\n"),
+    )?;
+    let row = check(&fleet, json!({}), group).await?;
     for list in ["existing", "introduced", "resolved", "unavailable"] {
         assert_eq!(row[list], json!([]), "{row}");
     }
