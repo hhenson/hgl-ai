@@ -3659,6 +3659,10 @@ impl Executor for Ssh {
                 if !target.seen.insert((f.into(), format!("{size}:{version}"))) {
                     continue;
                 }
+                if let Some(why) = target.taken(Path::new(f), &dest.join(name)) {
+                    out.leave(name, why);
+                    continue;
+                }
                 if target.keeps(&dest.join(name)) {
                     continue;
                 }
@@ -3707,7 +3711,7 @@ impl Executor for Ssh {
                 match copied {
                     Ok(Some(n)) => {
                         target.again.copied();
-                        target.spent.add(n);
+                        target.spent.add(n, Path::new(f), &to);
                         out.files.push(to);
                     }
                     _ if cancel.is_cancelled() => return out,

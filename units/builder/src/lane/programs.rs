@@ -6,7 +6,7 @@ use crate::{
     exec::resource,
     recipe::Need,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, os::unix::fs::PermissionsExt as _};
 
 /// A row of `turn_programs` (`doc.rules.v2`), without what only the prompt needs.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -391,7 +391,15 @@ impl Lane {
         let (dir, _writer) = Store::new(&self.cfg.root).stage(id)?;
         let from = job.opts.log_dir.join("artifacts").join(&step.name);
         let files = dir.path().join("files");
-        for path in taken(row, step)? {
+        let paths = taken(row, step)?;
+        // The turn starts it by its path, and the tar keeps what the step gave it.
+        ensure!(
+            from.join(&row.file).metadata()?.permissions().mode() & 0o111 != 0,
+            "{} of step {} is not executable",
+            row.file,
+            row.step
+        );
+        for path in paths {
             ensure!(
                 path.split('/').all(|p| !matches!(p, "" | "." | "..")),
                 "unsafe artifact"

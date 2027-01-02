@@ -850,3 +850,72 @@ fn an_artifact_that_is_not_kept_is_named_with_its_size_and_the_limit() {
         assert!(got.left_out.iter().any(|left| left.contains("not UTF-8")));
     }
 }
+
+/// hgl-ai#8610: of two files with one path below their roots, neither pass takes the second.
+#[test]
+fn a_file_with_the_path_of_another_one_is_left_out_over_both_passes() {
+    use crate::exec::{ArtifactTarget, Cancel, Spent, Workspace};
+    use std::{collections::BTreeSet, fs, path::PathBuf};
+    let root = tempfile::tempdir().unwrap();
+    let job = root.path().canonicalize().unwrap().join("work");
+    let dir = |name: &str| job.join(name).display().to_string();
+    for part in ["src", "build"] {
+        fs::create_dir_all(job.join(part).join("bin")).unwrap();
+        fs::write(job.join(part).join("bin/tool"), part).unwrap();
+    }
+    let ws = Workspace {
+        src: dir("src"),
+        build: dir("build"),
+        tmp: dir("tmp"),
+        job: Some(job.display().to_string()),
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let ex = Local::new(
+        root.path().join("builder"),
+        Default::default(),
+        Git::default(),
+    );
+    let dest = root.path().join("collected");
+    let collect = |below: &[String], spent: &mut Spent, patterns: &[&str], kept: &[PathBuf]| {
+        let target = ArtifactTarget {
+            dir: &dest,
+            below,
+            kept,
+            spent,
+            seen: &mut BTreeSet::new(),
+            limit: u64::MAX,
+            again: &mut Never,
+        };
+        let patterns: Vec<_> = patterns.iter().map(|p| (*p).to_owned()).collect();
+        let env = [("BUILD".to_owned(), ws.build.clone())];
+        ex.collect(&ws, ".", &patterns, &env, target, &Cancel::default())
+    };
+    let below = [ws.src.clone(), ws.build.clone()];
+    let left = ["tool has the path of another artifact, bin/tool"];
+    let saved = dest.join("bin/tool");
+    let mut spent = Spent::default();
+    let got = collect(&below, &mut spent, &["bin/*", "$BUILD/bin/*"], &[]);
+    assert_eq!(got.files, std::slice::from_ref(&saved));
+    assert_eq!(got.left_out, left);
+    assert_eq!(fs::read(&saved).unwrap(), b"src");
+    // The retry wrote the one, and the first attempt the other.
+    let mut spent = Spent::default();
+    let got = collect(&below, &mut spent, &["$BUILD/bin/*"], &[]);
+    assert_eq!((got.files.len(), got.left_out.len()), (1, 0));
+    let kept = got.files;
+    let got = collect(&below, &mut spent, &["bin/*"], &kept);
+    assert_eq!(
+        (got.files.len(), got.left_out),
+        (0, left.map(String::from).into())
+    );
+    // The same file again is no other one.
+    let got = collect(&below, &mut spent, &["$BUILD/bin/*"], &[]);
+    assert_eq!((got.files.len(), got.left_out.len()), (1, 0));
+    // By their names alone the later one still replaces the first.
+    let mut spent = Spent::default();
+    let got = collect(&[], &mut spent, &["bin/*", "$BUILD/bin/*"], &[]);
+    assert_eq!((got.files.len(), got.left_out.len()), (2, 0));
+    assert_eq!(fs::read(dest.join("tool")).unwrap(), b"build");
+}

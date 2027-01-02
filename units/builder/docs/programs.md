@@ -13,7 +13,9 @@ A landing only says when to look. The commit comes from the fetched main and fro
 
 - A section that fails the reader checks (at most 8 rows, each name once, the name as the last part of `file`) changes nothing of that repository. The log says why.
 - A failed tip is tried again at the row's periodic look or after a change of the row, and at no start or landing.
-- A builder for another platform than Linux or macOS does nothing here. A step that main's recipe has for other platforms alone is skipped.
+  `failed.row` has the `unit`, `step`, `file` and `with` that failed, so a row that was changed while no builder ran is tried at the start. Only builders read it.
+- The rules are read again before a program without a row is removed: another builder can have made it for a row that was added meanwhile.
+- A builder for another platform than Linux or macOS does nothing here. A step that main's recipe has for other platforms alone is skipped, also where main came to that while the build waited.
 
 ## The build
 
@@ -43,6 +45,8 @@ In this build the step's artifacts keep their directories below `artifacts/<step
 The path is the one from the step's directory, else from the build directory (`target/release/democ`), else from the checkout.
 `file` and `with` name them by that path. A directory in `with` takes each artifact below it, and the recipe's patterns say which those are.
 A failure names what the step made.
+Two files of the step with one such path fail it, as nobody could tell which one a row means.
+So does a `file` without execute permission: the turn starts it by its path.
 
 The tar is `programs/<program>/<digest>` below the builder's root, outside `artifacts/` and its pruning. `<program>` is the SHA-256 of what follows `doc.builder.program.` in the document's name.
 It is there before the document names it. Each look removes what no document names, but for the directory that a running build has locked.
