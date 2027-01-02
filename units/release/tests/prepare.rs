@@ -1665,147 +1665,152 @@ async fn overlapping_prepare_deliveries_keep_immutable_terminal_decisions() {
 /// overtaken once `doc.release.run.REPO` has moved past the revision it could write.
 #[tokio::test]
 async fn competing_prepare_attempts_paused_before_run_creation_settle_after_revision_changes() {
-    // 1. A writes `open` and pauses before `doc_create`; B also writes `open` and pauses; A wins
-    //    `doc_create` and records `done`, while B fails `doc_create` and settles as overtaken.
-    let bench = Bench::new();
-    hgraph(&bench, 1);
-    let a = bench.preparer();
-    let b = bench.preparer();
-    let gate_a = bench.bus.gate("create:doc.release.run.hgraph");
-    let mut run_a = Box::pin(a.start_request("hgraph", "prep-a", None));
-    tokio::select! {
-        done = &mut run_a => panic!("a finished while gated: {done:?}"),
-        () = gate_a.reached() => {}
+    async fn assert_overtaken(unit: &hgl_ai_release::prepare::Preparer, result: Started, id: &str) {
+        let Started::No(why) = result else {
+            panic!("losing attempt {id} must settle as overtaken, got {result:?}");
+        };
+        assert!(why.contains("overtaken"), "{why}");
+        assert_eq!(
+            unit.started_decided("hgraph", id).await.unwrap(),
+            Some(Started::No(why))
+        );
     }
-    let gate_b = bench.bus.gate("create:doc.release.run.hgraph");
-    let mut run_b = Box::pin(b.start_request("hgraph", "prep-b", None));
-    tokio::select! {
-        done = &mut run_b => panic!("b finished while gated: {done:?}"),
-        () = gate_b.reached() => {}
-    }
-    // B did not prematurely refuse A while `doc.release.run.hgraph` is still absent.
-    let rec_a = bench
-        .unit()
-        .doc_get("doc.release.started.prep-a")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(rec_a.value["came"], "open");
-    // A wins `doc_create` and commits `done`.
-    gate_a.open();
-    assert_eq!(run_a.await.unwrap(), Started::Yes);
-    assert_eq!(bench.run("hgraph").await["id"], "prep-a");
-    assert_eq!(
-        a.started_decided("hgraph", "prep-a").await.unwrap(),
-        Some(Started::Yes)
-    );
-    // B's `doc_create` conflicts, and replay settles B as overtaken.
-    gate_b.open();
-    assert!(run_b.await.is_err());
-    let Started::No(why) = b
-        .started_decided("hgraph", "prep-b")
-        .await
-        .unwrap()
-        .unwrap()
-    else {
-        panic!("losing attempt must settle as overtaken");
-    };
-    assert!(why.contains("overtaken"), "{why}");
 
-    // 2. Reverse winner: A pauses before `doc_create`, B completes first, and A fails `doc_create`
-    //    and settles as overtaken on replay.
-    let bench = Bench::new();
-    hgraph(&bench, 1);
-    let a = bench.preparer();
-    let b = bench.preparer();
-    let gate_a = bench.bus.gate("create:doc.release.run.hgraph");
-    let mut run_a = Box::pin(a.start_request("hgraph", "prep-a", None));
-    tokio::select! {
-        done = &mut run_a => panic!("a finished while gated: {done:?}"),
-        () = gate_a.reached() => {}
+    async fn run_order(first_wins: bool) {
+        let bench = Bench::new();
+        hgraph(&bench, 1);
+        let a = bench.preparer();
+        let b = bench.preparer();
+        let gate_a = bench.bus.gate("create:doc.release.run.hgraph");
+        let mut run_a = Box::pin(a.start_request("hgraph", "prep-a", None));
+        tokio::select! {
+            done = &mut run_a => panic!("a finished while gated: {done:?}"),
+            () = gate_a.reached() => {}
+        }
+        let gate_b = bench.bus.gate("create:doc.release.run.hgraph");
+        let mut run_b = Box::pin(b.start_request("hgraph", "prep-b", None));
+        tokio::select! {
+            done = &mut run_b => panic!("b finished while gated: {done:?}"),
+            () = gate_b.reached() => {}
+        }
+        // Neither attempt prematurely refused the other while `doc.release.run.hgraph` is absent.
+        let rec_a = bench
+            .unit()
+            .doc_get("doc.release.started.prep-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rec_a.value["came"]["open"].is_object(), "{}", rec_a.value);
+        let winner_id = if first_wins {
+            gate_a.open();
+            assert_eq!(run_a.await.unwrap(), Started::Yes);
+            gate_b.open();
+            assert_overtaken(&b, run_b.await.unwrap(), "prep-b").await;
+            "prep-a"
+        } else {
+            gate_b.open();
+            assert_eq!(run_b.await.unwrap(), Started::Yes);
+            gate_a.open();
+            assert_overtaken(&a, run_a.await.unwrap(), "prep-a").await;
+            "prep-b"
+        };
+        assert_eq!(bench.run("hgraph").await["id"], winner_id);
+        assert_eq!(
+            a.started_decided("hgraph", winner_id).await.unwrap(),
+            Some(Started::Yes)
+        );
     }
-    assert_eq!(
-        b.start_request("hgraph", "prep-b", None).await.unwrap(),
-        Started::Yes
-    );
-    assert_eq!(bench.run("hgraph").await["id"], "prep-b");
-    gate_a.open();
-    assert!(run_a.await.is_err());
-    let Started::No(why) = a
-        .started_decided("hgraph", "prep-a")
-        .await
-        .unwrap()
-        .unwrap()
-    else {
-        panic!("losing attempt must settle as overtaken");
-    };
-    assert!(why.contains("overtaken"), "{why}");
+
+    run_order(true).await;
+    run_order(false).await;
 }
 
-/// If writing `doc.release.run.REPO` fails after `open` and the worker stops, a subsequent retry
-/// that hits a definitive refusal establishes that the interrupted write cannot commit and
-/// settles the refusal without waiting for another successful start.
+/// Once `doc.release.started.ID` durably commits `open` with the prepared run, both a delayed
+/// `create` in flight and a failed run write (`cut`) complete that committed run on redelivery
+/// even if `serves` is later removed — without bumping `doc.release.run.REPO` or interfering with
+/// other competing prepares.
 #[tokio::test]
-async fn an_interrupted_prepare_write_settles_a_definitive_refusal_on_redelivery() {
-    // 1. Existing ended run (`at == Some(rev)`): no-op revision bump fences any paused update and
-    //    settles the refusal immediately on redelivery.
+async fn an_open_prepare_durably_completes_across_delayed_or_failed_writes() {
+    // 1. Delayed `create` in flight: A pauses at `create:doc.release.run.hgraph`, clock advances
+    //    30s and `serves` is removed, B receives redelivery of the same id and completes the
+    //    committed run; releasing A converges on `Started::Yes` with `done` in replay.
+    let bench = Bench::new();
+    hgraph(&bench, 1);
+    let a = bench.preparer();
+    let b = bench.preparer();
+    let gate_a = bench.bus.gate("create:doc.release.run.hgraph");
+    let mut run_a = Box::pin(a.start_request("hgraph", "delayed-create", None));
+    tokio::select! {
+        done = &mut run_a => panic!("a finished while gated: {done:?}"),
+        () = gate_a.reached() => {}
+    }
+    bench.clock.advance(Duration::seconds(30));
+    std::fs::write(bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+    assert_eq!(
+        b.start_request("hgraph", "delayed-create", None)
+            .await
+            .unwrap(),
+        Started::Yes
+    );
+    gate_a.open();
+    assert_eq!(run_a.await.unwrap(), Started::Yes);
+    assert_eq!(bench.run("hgraph").await["id"], "delayed-create");
+    assert_eq!(
+        a.started_decided("hgraph", "delayed-create").await.unwrap(),
+        Some(Started::Yes)
+    );
+
+    // 2. Failed write (`cut` at RUN) on an absent run or an ended run followed by `serves`
+    //    removal: redelivery completes the committed run instead of looping on `Conflict`.
+    for (with_earlier, id) in [(false, "cut-create"), (true, "cut-upd")] {
+        let bench = Bench::new();
+        hgraph(&bench, 1);
+        if with_earlier {
+            bench.prepare("hgraph", "earlier").await;
+            bench.change("hgraph", |run| withdrawn(&bench, run)).await;
+        }
+        let unit = bench.preparer();
+        bench.bus.cut(RUN, 0);
+        assert!(unit.start_request("hgraph", id, None).await.is_err());
+        std::fs::write(bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+        assert_eq!(
+            unit.start_request("hgraph", id, None).await.unwrap(),
+            Started::Yes
+        );
+        assert_eq!(bench.run("hgraph").await["id"], id);
+        assert_eq!(
+            unit.started_decided("hgraph", id).await.unwrap(),
+            Some(Started::Yes)
+        );
+    }
+
+    // 3. A failed forge read on another request never bumps an ended run's revision, so a valid
+    //    competing prepare paused at `put:doc.release.run.hgraph` still succeeds.
     let bench = Bench::new();
     hgraph(&bench, 1);
     bench.prepare("hgraph", "earlier").await;
     bench.change("hgraph", |run| withdrawn(&bench, run)).await;
-    let unit = bench.preparer();
-    bench.bus.cut(RUN, 0);
-    assert!(unit.start_request("hgraph", "cut-upd", None).await.is_err());
-    let rec = bench
-        .unit()
-        .doc_get("doc.release.started.cut-upd")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(rec.value["came"], "open");
-    // Remove `hgraph` from `serves`: redelivery must settle a refusal instead of looping forever.
-    std::fs::write(bench.file(), "[release.prepare]\nserves = []\n").unwrap();
-    let Started::No(why) = unit.start_request("hgraph", "cut-upd", None).await.unwrap() else {
-        panic!("definitive refusal must settle after cut");
-    };
-    assert!(why.contains("does not release hgraph"), "{why}");
-    assert_eq!(
-        unit.started_decided("hgraph", "cut-upd").await.unwrap(),
-        Some(Started::No(why))
-    );
-
-    // 2. Absent run (`at == None`): defers while the short open lease is live, then settles the
-    //    definitive refusal on the next kit redelivery once the lease expires.
-    let bench = Bench::new();
-    hgraph(&bench, 1);
-    let unit = bench.preparer();
-    bench.bus.cut(RUN, 0);
-    assert!(
-        unit.start_request("hgraph", "cut-create", None)
-            .await
-            .is_err()
-    );
-    std::fs::write(bench.file(), "[release.prepare]\nserves = []\n").unwrap();
-    // Still inside the short open lease: defers with Conflict so a live overlapping writer wins.
-    assert!(
-        unit.start_request("hgraph", "cut-create", None)
-            .await
-            .is_err()
-    );
-    // After one kit redelivery interval (30s > 15s open lease): settles the definitive refusal.
-    bench.clock.advance(Duration::seconds(30));
-    let Started::No(why) = unit
-        .start_request("hgraph", "cut-create", None)
+    let valid = bench.preparer();
+    let down_world = world::World::default();
+    down_world.down(Some("no route"));
+    let failing = preparer_with(&bench, std::sync::Arc::new(bench.unit()), &down_world);
+    let gate = bench.bus.gate("put:doc.release.run.hgraph");
+    let mut run_valid = Box::pin(valid.start_request("hgraph", "prep-valid", None));
+    tokio::select! {
+        done = &mut run_valid => panic!("valid finished while gated: {done:?}"),
+        () = gate.reached() => {}
+    }
+    let Started::No(why) = failing
+        .start_request("hgraph", "prep-fail", None)
         .await
         .unwrap()
     else {
-        panic!("definitive refusal must settle after open lease expires");
+        panic!("down forge must refuse");
     };
-    assert!(why.contains("does not release hgraph"), "{why}");
-    assert_eq!(
-        unit.started_decided("hgraph", "cut-create").await.unwrap(),
-        Some(Started::No(why))
-    );
+    assert!(why.contains("no route"), "{why}");
+    gate.open();
+    assert_eq!(run_valid.await.unwrap(), Started::Yes);
+    assert_eq!(bench.run("hgraph").await["id"], "prep-valid");
 }
 
 /// Replacing a run settles `unread-*` run ids by direct lookup using the raw stored run id, and
@@ -1829,7 +1834,7 @@ async fn settlement_handles_unread_prefix_run_ids_and_orphaned_open_attempts() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(rec.value["came"], "open");
+    assert!(rec.value["came"]["open"].is_object(), "{}", rec.value);
     // 2. A second request with an `unread-` id creates `doc.release.run.hgraph`, while its own
     //    `done` write is cut so `unread-1` stays `open`. Because `doc.release.run.hgraph` moved
     //    past `at = None`, `orphan-1` settles as overtaken on lookup.
@@ -1855,7 +1860,7 @@ async fn settlement_handles_unread_prefix_run_ids_and_orphaned_open_attempts() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(rec.value["came"], "open");
+    assert!(rec.value["came"]["open"].is_object(), "{}", rec.value);
     // 3. Withdraw and replace `unread-1`: settlement recognizes `unread-1` as the stored run id
     //    and records `done`.
     bench.change("hgraph", |run| withdrawn(&bench, run)).await;
