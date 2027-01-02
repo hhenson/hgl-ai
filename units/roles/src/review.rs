@@ -251,6 +251,9 @@ fn listed(names: &[String]) -> String {
 
 /// The adaptors bound stdin independently of a runtime's own limit.
 const MAX_PROMPT: u64 = 16 << 20;
+/// A longer diff names the files that it deletes and leaves their text out, so that the
+/// removal of old code is not too large to review (hgl-ai#8861: 293 KB with it, 67 without).
+const WITH_DELETED: u64 = 64 << 10;
 /// Kimi print mode's prompt-argument limit (`units/seat-kimi/src/kimi/command.rs`).
 const KIMI_DEFAULT_PROMPT: u64 = 100 << 10;
 /// Measured headroom below Agy's ~192 KB user-input truncation (observed at 192,088 bytes
@@ -834,7 +837,7 @@ pub(crate) async fn check_review_size(
     let main = main.map_err(Unchecked::of)?;
     let merged = Scope::merged_tree(trees, &main, head)?;
     let to = merged.as_ref().map_or(head, |(tree, _)| tree);
-    let patch = diff(trees, &main, to, merged.is_none())?;
+    let (patch, _) = diff(trees, &main, to, merged.is_none())?;
     let bytes = patch.as_file().metadata()?.len();
     if bytes > MAX_PROMPT {
         return limits.check(None, &format_args!("at least {bytes} bytes"));
@@ -859,7 +862,30 @@ fn diff_too_large(
     )
 }
 
-fn diff(trees: &Trees, from: &str, to: &str, merge_base: bool) -> Result<tempfile::NamedTempFile> {
+/// The diff, and whether it only names the files that it deletes.
+fn diff(
+    trees: &Trees,
+    from: &str,
+    to: &str,
+    merge_base: bool,
+) -> Result<(tempfile::NamedTempFile, bool)> {
+    let whole = diff_as(trees, from, to, merge_base, &[])?;
+    let size = whole.as_file().metadata()?.len();
+    if size <= WITH_DELETED {
+        return Ok((whole, false));
+    }
+    let short = diff_as(trees, from, to, merge_base, &["--irreversible-delete"])?;
+    let cut = short.as_file().metadata()?.len() < size;
+    Ok((if cut { short } else { whole }, cut))
+}
+
+fn diff_as(
+    trees: &Trees,
+    from: &str,
+    to: &str,
+    merge_base: bool,
+    more: &[&str],
+) -> Result<tempfile::NamedTempFile> {
     let file = tempfile::NamedTempFile::new()?;
     let mut output = std::ffi::OsString::from("--output=");
     output.push(file.path());
@@ -875,7 +901,8 @@ fn diff(trees: &Trees, from: &str, to: &str, merge_base: bool) -> Result<tempfil
         // A new version of a contract repeats the one before it. Shown as a copy, it is its changes.
         "--find-copies-harder",
     ];
-    let mut argv: Vec<_> = args.into_iter().map(std::ffi::OsStr::new).collect();
+    let args = args.into_iter().chain(more.iter().copied());
+    let mut argv: Vec<_> = args.map(std::ffi::OsStr::new).collect();
     if merge_base {
         argv.push("--merge-base".as_ref());
     }
@@ -1138,7 +1165,7 @@ impl Scope {
             Some((_, to)) => to,
             None => merged.as_ref().map_or(head, |(tree, _)| tree),
         };
-        let file = diff(trees, from, to, delta.is_none() && merged.is_none())?;
+        let (file, cut) = diff(trees, from, to, delta.is_none() && merged.is_none())?;
         let of = match trees_of {
             Some(_) => "between the two merges".to_owned(),
             None => format!("from {from} to {head}"),
@@ -1154,6 +1181,9 @@ impl Scope {
                     listed(conflicts)
                 ));
             }
+        }
+        if cut {
+            out.push_str("The change is long, so a file that it deletes is only named here (`deleted file mode`), without its text. Look in the checkout for what still needs such a file. If your judgement rests on the text that is gone, say so in the review.\n");
         }
         let size = file.as_file().metadata()?.len();
         if size == 0 && self.delta.is_some() {
