@@ -178,22 +178,26 @@ mod tests {
     #[test]
     fn a_lost_unit_after_the_permit_is_distinct_from_a_normal_return() {
         let dir = tempfile::tempdir().unwrap();
-        let start = || Launcher::with_cgroups(dir.path().into(), None);
+        let task = dir.path().join("task");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&task).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let start = || Launcher::with_cgroups(dir.path().join("records"), None);
         let first = start();
-        let unit = || first.start("checks", &[Path::new("/task")], &[]).unwrap();
+        let unit = || first.start("checks", &[&task], &[]).unwrap();
         let mut completed = unit();
         completed.open_unit(u32::MAX, 1, &mut io::sink()).unwrap();
         completed
             .finish_unit(&Default::default(), Some(1), || true)
             .unwrap();
-        first.settle(Some("/task")).unwrap();
+        first.settle(Some(task.to_str().unwrap())).unwrap();
         let mut lost = unit();
         lost.open_unit(u32::MAX, 1, &mut io::sink()).unwrap();
         // Simulate process death, with no sweep or release.
         drop(lost.recorded.take());
         let next = start();
         assert_eq!(next.take_over().unwrap().dead, 1);
-        assert!(next.settle(Some("/task")).is_err());
-        next.settle(Some("/other")).unwrap();
+        assert!(next.settle(Some(task.to_str().unwrap())).is_err());
+        next.settle(Some(other.to_str().unwrap())).unwrap();
     }
 }

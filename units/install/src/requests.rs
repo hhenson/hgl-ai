@@ -2,7 +2,6 @@
 //! to the processes that take deliveries.
 use anyhow::{Result, ensure};
 use async_nats::jetstream::{
-    Context,
     consumer::{AckPolicy, Info},
     context::ConsumerInfoErrorKind,
     stream::Stream,
@@ -156,88 +155,10 @@ pub fn diagnose(
     Ok(checks)
 }
 
-// Called with the installer lock and only after the old principals have lost
-// access. External effects cannot be inferred from an empty work queue. The
-// operator must attest them separately, including on retry.
-//
-// A worker that never ran has no reader yet. One that ran left state, and has lost its
-// shared reader if that is missing.
-async fn retirement(js: &Context, req: &Stream) -> Result<Vec<Info>> {
-    let rows = readers(req).await?;
-    let mut obsolete = vec![];
-    for unit in WORKERS {
-        let shared = request_consumer(unit);
-        ensure!(
-            rows.iter().any(|c| c.name == shared)
-                || (unread(&rows, unit) && !crate::components::written(js, unit).await?),
-            "missing shared reader"
-        );
-        for c in &rows {
-            if c.name == shared {
-                ensure!(
-                    owned(c, unit, "", &format!("req.{unit}.>")) && drained(c),
-                    "shared reader not drained or foreign"
-                );
-            } else if c.name == format!("{shared}~") {
-                ensure!(
-                    owned(c, unit, "~", &format!("_req.{unit}.>")) && drained(c),
-                    "legacy reader not drained or foreign"
-                );
-                obsolete.push(c.clone());
-            } else {
-                // Reject any unknown filter that could own this traffic.
-                ensure!(
-                    !c.name.starts_with(&format!("{shared}~")) && !overlaps(c, unit),
-                    "ambiguous request reader"
-                );
-            }
-        }
-        for prefix in ["req", "_req"] {
-            ensure!(
-                req.info_with_subjects(format!("{prefix}.{unit}.>"))
-                    .await?
-                    .try_next()
-                    .await?
-                    .is_none(),
-                "outstanding work in REQ"
-            );
-        }
-    }
-    Ok(obsolete)
-}
-
-/// Whether both workers are drained and nothing waits for them, before their settings
-/// leave the singletons. It changes nothing.
-pub async fn settled(js: &Context) -> Result<()> {
-    let req = js.get_stream(REQUESTS).await?;
-    retirement(js, &req).await.map(drop)
-}
-
-pub async fn retire(js: &Context, req: &Stream) -> Result<()> {
-    for old in retirement(js, req).await? {
-        ensure!(
-            retirement(js, req)
-                .await?
-                .iter()
-                .any(|c| c.name == old.name && c.created == old.created),
-            "reader changed during switch"
-        );
-        ensure!(
-            req.delete_consumer(&old.name).await?.success,
-            "consumer retirement failed"
-        );
-    }
-    ensure!(
-        retirement(js, req).await?.is_empty(),
-        "legacy reader restarted"
-    );
-    Ok(())
-}
-
 // Read-only, before the removal intent or any authorization changes. A
 // stopped host can still have delivered work that only it can finish.
 pub async fn check_removal(req: &Stream, host: &str) -> Result<()> {
-    removal_readers(req, host, false).await?;
+    removal_readers(req, host).await?;
     Ok(())
 }
 
@@ -256,11 +177,7 @@ fn covers_host(filter: &str, host: &str) -> bool {
     parts.next().is_some()
 }
 
-async fn removal_readers(
-    req: &Stream,
-    host: &str,
-    settled: bool,
-) -> Result<Vec<(Info, &'static str)>> {
+async fn removal_readers(req: &Stream, host: &str) -> Result<Vec<(Info, &'static str)>> {
     ensure!(is_host(host), "invalid host");
     let mut addressed = vec![];
     'reader: for c in readers(req).await? {
@@ -276,8 +193,8 @@ async fn removal_readers(
                     "active or foreign removed-host reader"
                 );
                 ensure!(
-                    settled || (c.num_ack_pending == 0 && c.num_redelivered == 0),
-                    "unsettled deliveries on {}, drain before revocation or reconcile effects before recover-removal",
+                    c.num_ack_pending == 0 && c.num_redelivered == 0,
+                    "unsettled deliveries on {}, drain before revocation",
                     c.name
                 );
                 addressed.push((c, unit));
@@ -306,10 +223,9 @@ async fn removal_readers(
     Ok(addressed)
 }
 
-// Only an explicit recovery of a verified, already revoked issuance can
-// attest that outstanding deliveries have been reconciled externally.
-pub async fn forget(req: &Stream, host: &str, settled: bool) -> Result<u64> {
-    let addressed = removal_readers(req, host, settled).await?;
+// Purge a removed host's addressed requests after access was revoked.
+pub async fn forget(req: &Stream, host: &str) -> Result<u64> {
+    let addressed = removal_readers(req, host).await?;
     // Both direct asks and pass-ons, never the unaddressed original.
     let filter = format!("_req.*.{host}.>");
     let response = req.purge().filter(&filter).await?;

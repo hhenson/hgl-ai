@@ -16,8 +16,6 @@ mod first;
 #[cfg(target_os = "linux")]
 #[path = "tests/mounted.rs"]
 mod mounted;
-#[path = "tests/pins.rs"]
-mod pins;
 #[path = "tests/reload.rs"]
 mod reload;
 #[cfg(target_os = "linux")]
@@ -1044,7 +1042,7 @@ async fn connection_refusal_survives_context() -> Result<()> {
 }
 
 #[tokio::test]
-async fn removal_checks_deliveries_before_revocation_and_recovers_after_restart() -> Result<()> {
+async fn removal_checks_deliveries_before_revocation() -> Result<()> {
     use async_nats::jetstream::consumer::pull;
     use futures::TryStreamExt;
     let (dir, mut p, paths, server) = setup()?;
@@ -1103,37 +1101,16 @@ async fn removal_checks_deliveries_before_revocation_and_recovers_after_restart(
         .await
         .map_err(|_| anyhow::anyhow!("ack"))?;
     crate::requests::check_removal(&req, "two").await?;
-    // Model a pull racing the last check, then a crash after activation.
-    let next = Plan::build(&p, &paths, manager.server(), &layout)?;
-    next.install(
-        &paths,
-        manager.server(),
-        Some(&hub::checked_name(&active.conf)?),
-    )?;
-    drop(pull().await?);
     js.publish("_req.bridge.one.ask.health", "keep".into())
         .await?
         .await?;
-    assert!(run(&p, &manager, Mode::RecoverRemoval).await.is_err());
-    manager.launch(&next.conf);
-    let (_, js) = next.keys.admin(&manager.url()).await?;
+    run(&p, &manager, Mode::Apply).await?;
+    let done = Plan::build(&p, &paths, manager.server(), &layout)?;
+    let (_, js) = done.keys.admin(&manager.url()).await?;
     let req = js.get_stream("REQ").await?;
-    let info = req.consumer_info("req_bridge~two").await?;
-    assert_eq!((info.num_ack_pending, info.num_waiting), (1, 0));
-    assert!(run(&p, &manager, Mode::Apply).await.is_err());
-    assert!(intent.exists() && key.exists());
-    assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 2);
-    // The installer that began the removal knew no sweep.
-    let unit = paths.unit(sweep::ROLE);
-    fs::remove_file(&unit)?;
-    p.sweep = Some(sweep::Settings::of(Some("marker_hours = 48"))?);
-    run(&p, &manager, Mode::RecoverRemoval).await?;
-    assert!(!unit.exists() && !paths.root.join(sweep::FILE).exists());
     assert!(!intent.exists() && !key.exists());
     assert!(req.consumer_info("req_bridge~two").await.is_err());
     assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 1);
-    run(&p, &manager, Mode::Apply).await?;
-    assert!(unit.exists() && paths.root.join(sweep::FILE).exists());
     assert_eq!(manager.starts.get(), 2);
     Ok(())
 }
@@ -1406,11 +1383,6 @@ async fn running_services_stay_only_if_nothing_needs_a_stop() -> Result<()> {
     assert_eq!(why.unwrap_err().to_string(), "enable link collision");
     fs::remove_file(&link)?;
     enabled(&paths, "rules")?;
-    for mode in [Mode::Switch, Mode::RecoverRemoval] {
-        let result = run_with(&p, &manager, mode, before("receiver")?).await;
-        let why = result.unwrap_err().to_string();
-        assert!(why.starts_with("stop and disable") && why.ends_with("rules"));
-    }
     // Without a directory that every hub has. It is named, and nothing is written.
     let tools = paths.root.with_file_name("tools");
     fs::remove_dir(&tools)?;

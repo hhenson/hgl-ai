@@ -60,7 +60,7 @@ builder	builder.waits.*.reply_sweep_floor	1000	rules	yes	rules: doc.rules.v2	doc
 builder	builder.waits.*.reread	30s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.reread
 builder	builder.waits.*.result_retry	15s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.result_retry
 builder	builder.waits.*.rules_retry	30s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.rules_retry
-builder	builder.waits.*.standby_return	2s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.standby_return
+builder	builder.waits.*.standby_return	ignored	rules	no	retired: compatibility only	doc.rules.v2#builder.waits.*.standby_return
 builder	builder.waits.*.step_output	5s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.step_output
 builder	builder.waits.*.transfer_idle	300s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.transfer_idle
 builder	builder.waits.*.warm_wait	300s	rules	yes	rules: doc.rules.v2	doc.rules.v2#builder.waits.*.warm_wait

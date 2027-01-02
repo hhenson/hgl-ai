@@ -1353,6 +1353,9 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
     let store = root.join("tree root: shared");
     let records = Records::new(root.join("service/records"));
     let leave = |nonce: char, roots: Vec<String>| {
+        for root in &roots {
+            fs::create_dir_all(root).unwrap();
+        }
         let record = Record {
             nonce: nonce.to_string().repeat(32),
             what: "step".into(),
@@ -1422,7 +1425,7 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
     assert!(take(&record).is_err() && !asked("make"));
     list(json!([]));
     refused(take(&copy));
-    refused(lane.refresh_recipe("hgl-ai", "demo"));
+    // A record confined to `.tasks/hgl-ai#12` does not block `.main/hgl-ai` (hgl-ai#8919).
     list(json!([at]));
     refused(remove(lane, key));
     refused(crate::service::Admin::remove_place(lane, key, "override", Some(0)).map(|_| ()));
@@ -1476,6 +1479,7 @@ async fn a_former_command_below_a_linked_root_keeps_no_new_checkout() {
     cfg.root = root.join("link/service");
     let records = Records::new(cfg.root.join("records"));
     let leave = |nonce: &str, place: std::path::PathBuf| {
+        fs::create_dir_all(&place).unwrap();
         let record = Record {
             nonce: nonce.repeat(32),
             what: "step".into(),
