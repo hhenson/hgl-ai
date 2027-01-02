@@ -1482,3 +1482,85 @@ async fn a_retry_of_a_build_that_did_not_run_rolls() {
     assert_eq!(ordered(&farm.tick().await).3, again);
     running.stop().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn each_round_writes_unit_conclusions_across_waiting_rolling_and_rolled() {
+    let farm = Farm::new(false).await;
+    farm.land("builder", 1).await;
+    farm.host(HOST, &[("builder", 1)]).await;
+    farm.host("doc.deploy.host.other", &[("builder", 1)]).await;
+    let running = farm.start().await;
+
+    let read = |unit: &str| {
+        let hub = farm.as_("deploy");
+        let key = format!("doc.deploy.unit.{unit}");
+        async move {
+            let doc = hub.doc_get(&key).await.unwrap().unwrap();
+            Schemas::built()
+                .unwrap()
+                .check("doc.deploy.unit.v1", &doc.value)
+                .unwrap();
+            serde_json::from_value::<UnitConclusion>(doc.value).unwrap()
+        }
+    };
+
+    // Initially both hosts are on version 1 -> rolled.
+    farm.tick().await;
+    let doc = read("builder").await;
+    assert_eq!(doc.state, RollState::Rolled);
+    assert_eq!(doc.wanted.as_deref(), Some(version(1).as_str()));
+    assert_eq!(doc.hosts["demo"].state, RollState::Rolled);
+    assert_eq!(doc.hosts["other"].state, RollState::Rolled);
+
+    // Land version 2 without release tests -> waiting for release tests.
+    farm.manifest("builder", 2, "");
+    farm.land_untested("builder", 2).await;
+    farm.tick().await;
+    let doc = read("builder").await;
+    assert_eq!(doc.state, RollState::Waiting);
+    assert_eq!(doc.wanted.as_deref(), Some(version(2).as_str()));
+    assert!(
+        doc.reason
+            .as_deref()
+            .is_some_and(|r| r.contains("waiting for release tests"))
+    );
+
+    // Release tests pass -> demo starts rolling, other waits for demo.
+    farm.passes("builder", 2).await;
+    let plan = farm.tick().await;
+    let first_order = plan.flight.as_ref().unwrap().id().to_owned();
+    let doc = read("builder").await;
+    assert_eq!(doc.state, RollState::Rolling);
+    assert_eq!(doc.order.as_deref(), Some(first_order.as_str()));
+    assert_eq!(doc.hosts["demo"].state, RollState::Rolling);
+    assert_eq!(
+        doc.hosts["demo"].order.as_deref(),
+        Some(first_order.as_str())
+    );
+    assert_eq!(doc.hosts["other"].state, RollState::Waiting);
+    assert_eq!(
+        doc.hosts["other"].reason.as_deref(),
+        Some("waiting for demo")
+    );
+
+    // demo finishes -> demo is rolled, other starts rolling.
+    farm.completed(&plan).await;
+    let plan = farm.tick().await;
+    let second_order = plan.flight.as_ref().unwrap().id().to_owned();
+    let doc = read("builder").await;
+    assert_eq!(doc.state, RollState::Rolling);
+    assert_eq!(doc.order.as_deref(), Some(second_order.as_str()));
+    assert_eq!(doc.hosts["demo"].state, RollState::Rolled);
+    assert_eq!(doc.hosts["other"].state, RollState::Rolling);
+
+    // other finishes -> both hosts and unit are rolled.
+    farm.completed(&plan).await;
+    farm.tick().await;
+    let doc = read("builder").await;
+    assert_eq!(doc.state, RollState::Rolled);
+    assert!(doc.reason.is_none() && doc.way.is_none() && doc.order.is_none());
+    assert_eq!(doc.hosts["demo"].state, RollState::Rolled);
+    assert_eq!(doc.hosts["other"].state, RollState::Rolled);
+
+    running.stop().await.unwrap();
+}
