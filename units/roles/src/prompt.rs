@@ -1482,7 +1482,7 @@ fn distil_draft(j: &Job, place: &crate::distil::Place, has: bool, limits: &Limit
 
 /// The triage seat's pass over the open issues of one repository (hgl-ai#4555, hgl-ai#8826).
 /// `commit` is that of the files in the current directory. Returns the rendered prompt and the
-/// set of issues whose full text fitted in the prompt.
+/// `RenderedMaterial` metadata tracking which issues and closed bundles fitted in full.
 pub fn triage(
     j: &Job,
     limits: &Limits,
@@ -1490,7 +1490,7 @@ pub fn triage(
     prepared: &crate::triage::Prepared,
     limit: PromptLimit,
     base_size: crate::review::PromptSize,
-) -> (String, std::collections::BTreeSet<u64>) {
+) -> (String, crate::triage::RenderedMaterial) {
     let b = &j.binding;
     let repo = j.repo();
     let mut s = format!(
@@ -1523,7 +1523,7 @@ pub fn triage(
     let fixed = base_size.add(crate::review::PromptSize::of(&s));
     let rendered = crate::triage::render_material(prepared, limit, fixed);
     s.push_str(&rendered.text);
-    (s, rendered.shown_in_full)
+    (s, rendered)
 }
 
 /// The designer's read of a change (hgl-ai#2692), with a text of its own for one that

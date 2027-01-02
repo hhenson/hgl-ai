@@ -1,8 +1,9 @@
 //! Pure parsers for triage's mechanical rules:
-//! - bundle member lists (`- #N`, `### #N`, `Add #N ... member`),
+//! - bundle member lists (`- #N`, `### #N`, leading `Add #N ... member`),
 //! - structured `Waits for:` dependency lines,
-//! - pull-request / bundle omission notes after a bundle lands.
+//! - pull-request / post-PR bundle omission notes after a bundle lands.
 use super::memory::WaitsKind;
+use hgl_ai_kit::clock::{Time, parse_stamp, utc_stamp};
 use regex::Regex;
 use std::{collections::BTreeSet, sync::OnceLock};
 
@@ -32,13 +33,15 @@ pub enum OmissionCheck {
 /// Recognizes the formats used by triage across the farm:
 /// - bullet items starting with `- #N`, `* #N`, `- <repo>#N`
 /// - section headings starting with `## #N`, `### #N`, `#### #N`
-/// - explicit add-member lines (`Add #N as ... member`, `Added member ... #N`)
+/// - explicit leading add-member clauses (`Add #N as ... member`, `Added member #N`)
+///   capturing only the leading reference(s), never incidental `#N` citations later in the
+///   paragraph
 ///
 /// Never returns `bundle_number` itself, and ignores `PR #N` references.
 pub fn bundle_members(repo: &str, bundle_number: u64, texts: &[IssueText]) -> BTreeSet<u64> {
     static BULLET: OnceLock<Regex> = OnceLock::new();
     static HEADING: OnceLock<Regex> = OnceLock::new();
-    static REF: OnceLock<Regex> = OnceLock::new();
+    static ADD_MEMBER: OnceLock<Regex> = OnceLock::new();
     let bullet = BULLET.get_or_init(|| {
         Regex::new(
             r"^\s*[-*•]\s+(?:\*\*)?(?:([A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}))?#([1-9][0-9]*)(?:\*\*)?(?:\s|$|[—–\-·:,)])",
@@ -51,8 +54,11 @@ pub fn bundle_members(repo: &str, bundle_number: u64, texts: &[IssueText]) -> BT
         )
         .unwrap()
     });
-    let any_ref = REF.get_or_init(|| {
-        Regex::new(r"(?i)(?:PR\s+)?(?:([A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}))?#([1-9][0-9]*)").unwrap()
+    let add_member = ADD_MEMBER.get_or_init(|| {
+        Regex::new(
+            r"(?i)^\s*add(?:ed)?\s+(?:member\s*:?\s*)?(?:([A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}))?#([1-9][0-9]*)(?:\s|$|[—–\-·:,.)])",
+        )
+        .unwrap()
     });
 
     let mut members = BTreeSet::new();
@@ -75,18 +81,12 @@ pub fn bundle_members(repo: &str, bundle_number: u64, texts: &[IssueText]) -> BT
                 continue;
             }
             let lower = line.trim_start().to_ascii_lowercase();
-            if (lower.starts_with("add ") || lower.starts_with("added "))
-                && lower.contains("member")
+            if lower.contains("member")
                 && !lower.contains("no additional member")
                 && !lower.contains("no new member")
+                && let Some(caps) = add_member.captures(line)
             {
-                for caps in any_ref.captures_iter(line) {
-                    let whole = caps.get(0).map_or("", |m| m.as_str());
-                    if whole.to_ascii_lowercase().starts_with("pr ") {
-                        continue;
-                    }
-                    push(caps.get(1).map(|m| m.as_str()), &caps[2]);
-                }
+                push(caps.get(1).map(|m| m.as_str()), &caps[2]);
             }
         }
     }
@@ -180,12 +180,18 @@ pub fn waits_for(
     }
 }
 
-/// Inspect a landed bundle's PR texts and bundle comments to see whether any member was left out.
+/// Inspect a landed bundle's PR texts and post-PR non-triage bundle comments to see whether
+/// any member was left out.
+///
+/// Pre-PR bundle comments (older than `pr_created_at`) and triage assembly comments carrying
+/// `<!-- hgl-ai-key:issues:... -->` are ignored so ordinary bundle-building notes like
+/// "still open on main" do not trigger false omissions.
 pub fn pr_omissions(
     repo: &str,
     bundle_members: &BTreeSet<u64>,
     pr_texts: &[IssueText],
     bundle_comments: &[IssueText],
+    pr_created_at: Option<&str>,
 ) -> OmissionCheck {
     static ANY_REF: OnceLock<Regex> = OnceLock::new();
     let any_ref = ANY_REF.get_or_init(|| {
@@ -235,9 +241,19 @@ pub fn pr_omissions(
     let mut specific = BTreeSet::new();
     let mut unclear: Option<String> = None;
 
-    let relevant = pr_texts
-        .iter()
-        .chain(bundle_comments.iter().filter(|c| c.comment.is_some()));
+    let post_pr_bundle = bundle_comments.iter().filter(|c| {
+        if c.comment.is_none() || c.text.contains("<!-- hgl-ai-key:issues:") {
+            return false;
+        }
+        if let (Some(pr_at), Some(c_at)) = (pr_created_at, c.at.as_deref())
+            && c_at < pr_at
+        {
+            return false;
+        }
+        true
+    });
+
+    let relevant = pr_texts.iter().chain(post_pr_bundle);
 
     for piece in relevant {
         if piece.text.contains("<!-- forge-receipt-")
@@ -291,49 +307,14 @@ pub fn pr_omissions(
     }
 }
 
-/// Convert an RFC 3339 UTC timestamp (e.g. `2027-01-02T05:19:02Z` or with fractional seconds)
-/// into a compact stamp (`20270102T051902Z`), or return an already-compact stamp unchanged.
+/// Convert an RFC 3339 UTC timestamp or compact stamp into a calendar-validated compact UTC
+/// stamp (`YYYYMMDDTHHMMSSZ`) using `hgl_ai_kit::clock`.
 pub fn compact_stamp(raw: &str) -> Option<String> {
-    let b = raw.as_bytes();
-    if b.len() == 16
-        && b[..8].iter().all(u8::is_ascii_digit)
-        && b[8] == b'T'
-        && b[9..15].iter().all(u8::is_ascii_digit)
-        && b[15] == b'Z'
-    {
-        return Some(raw.to_owned());
+    if let Some(t) = parse_stamp(raw) {
+        return Some(utc_stamp(t));
     }
-    // YYYY-MM-DDTHH:MM:SS[.frac]Z
-    let trimmed = raw.strip_suffix('Z')?;
-    let main = trimmed.split('.').next()?;
-    let mb = main.as_bytes();
-    if mb.len() != 19
-        || mb[4] != b'-'
-        || mb[7] != b'-'
-        || mb[10] != b'T'
-        || mb[13] != b':'
-        || mb[16] != b':'
-    {
-        return None;
-    }
-    let digits = [
-        &main[0..4],
-        &main[5..7],
-        &main[8..10],
-        &main[11..13],
-        &main[14..16],
-        &main[17..19],
-    ];
-    if !digits
-        .iter()
-        .all(|part| part.bytes().all(|c| c.is_ascii_digit()))
-    {
-        return None;
-    }
-    Some(format!(
-        "{}{}{}T{}{}{}Z",
-        digits[0], digits[1], digits[2], digits[3], digits[4], digits[5]
-    ))
+    let t: Time = raw.parse().ok()?;
+    Some(utc_stamp(t))
 }
 
 #[cfg(test)]
@@ -359,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_real_bundle_member_formats_and_ignores_non_members() {
+    fn parses_real_bundle_member_formats_and_ignores_incidental_refs() {
         let texts = vec![
             body(
                 "Waits for: hgl-ai#8521, hgl-ai#8610\n\n\
@@ -374,12 +355,17 @@ mod tests {
                 1,
                 "One more correction from #8675 point 12 only. Keep #8675 itself with Kit.",
             ),
-            comment(2, "Add #8529 as a P3 documentation member."),
+            // Live hgl-ai#8655 comment 273559: #8548 is an incidental citation, NOT a member.
+            comment(
+                2,
+                "Add #8529 as a P3 documentation member. Use 1,000 as in units/state/src/reading.rs:237-240 after #8548 (dfa37e145409).",
+            ),
             comment(3, "Added member, P3:\n\n- #8835 — contracts/README.md\n"),
             comment(4, "No additional member or dependency. See PR #8663."),
         ];
         let got = bundle_members("hgl-ai", 8655, &texts);
         assert_eq!(got, BTreeSet::from([6121, 8367, 8529, 8624, 8835]));
+        assert!(!got.contains(&8548));
     }
 
     #[test]
@@ -445,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_pr_omissions_while_ignoring_receipts_and_negations() {
+    fn detects_pr_omissions_while_ignoring_receipts_negations_and_pre_pr_bundle_comments() {
         let members = BTreeSet::from([8601, 8488]);
         let clean_pr = vec![
             body("Closes #8606"),
@@ -456,8 +442,29 @@ mod tests {
             comment(2, "All done. No members left out."),
             comment(3, "Landed on `main`.\n<!-- forge-landed-123 -->"),
         ];
+        // Pre-PR bundle comment and triage-keyed bundle comment must NOT trigger false omissions.
+        let bundle_comments = vec![
+            IssueText {
+                comment: Some(10),
+                by: Some("v3-forge".into()),
+                at: Some("20270102T010000Z".into()),
+                text: "#8601 is still open on main.".into(),
+            },
+            IssueText {
+                comment: Some(11),
+                by: Some("v3-forge".into()),
+                at: Some("20270102T040000Z".into()),
+                text: "Added member; #8488 still open on main.\n<!-- hgl-ai-key:issues:20270102T040000Z:abcd -->".into(),
+            },
+        ];
         assert_eq!(
-            pr_omissions("hgl-ai", &members, &clean_pr, &[]),
+            pr_omissions(
+                "hgl-ai",
+                &members,
+                &clean_pr,
+                &bundle_comments,
+                Some("20270102T030000Z"),
+            ),
             OmissionCheck::None
         );
 
@@ -465,14 +472,32 @@ mod tests {
             "Closes #8606\n\nLeft out #8488 because it needs a separate contract.",
         )];
         assert_eq!(
-            pr_omissions("hgl-ai", &members, &specific_pr, &[]),
+            pr_omissions("hgl-ai", &members, &specific_pr, &[], None),
             OmissionCheck::Specific(BTreeSet::from([8488]))
         );
 
         let unclear_pr = vec![body("Closes #8606\n\nOne member was left out for later.")];
         assert!(matches!(
-            pr_omissions("hgl-ai", &members, &unclear_pr, &[]),
+            pr_omissions("hgl-ai", &members, &unclear_pr, &[], None),
             OmissionCheck::Unclear(_)
         ));
+    }
+
+    #[test]
+    fn compact_stamp_validates_calendar_dates() {
+        assert_eq!(
+            compact_stamp("2027-01-02T05:19:02Z").as_deref(),
+            Some("20270102T051902Z")
+        );
+        assert_eq!(
+            compact_stamp("2027-01-02T05:19:02.123456Z").as_deref(),
+            Some("20270102T051902Z")
+        );
+        assert_eq!(
+            compact_stamp("20270102T051902Z").as_deref(),
+            Some("20270102T051902Z")
+        );
+        assert_eq!(compact_stamp("2027-02-30T00:00:00Z"), None);
+        assert_eq!(compact_stamp("20279999T999999Z"), None);
     }
 }

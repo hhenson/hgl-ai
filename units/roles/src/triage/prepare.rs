@@ -3,24 +3,27 @@
 //! 2. Perform mechanical cleanup that needs no judgement:
 //!    - closed members of an open bundle (comment on the bundle, or close the bundle when every
 //!      listed member is closed and no work is active),
-//!    - bundles whose change has landed (close open landed bundle; close still-open members when
-//!      the PR leaves none out; surface omitted or unclear members for judgement),
+//!    - bundles whose change has landed (close open landed bundle when not active; close
+//!      still-open `bundled` members not in another open bundle and not active when the PR
+//!      leaves none out; surface omitted or unclear members for judgement),
 //!    - open blocked issues whose structured `Waits for:` dependencies are all closed (remove
 //!      `blocked` and post an explanation).
-//! 3. Build ready-made prompt material: full text for new/changed issues, one line each for the
-//!    rest, and omit unchanged issues previously looked at and left alone.
+//! 3. Build ready-made prompt material strictly bounded to `PromptLimit`: full text for
+//!    new/changed issues, one line each for the rest, and omit unchanged issues previously
+//!    looked at and left alone.
 use super::{
     memory::{CachedBundle, CachedWaits, Memory, WaitsKind},
     parse::{IssueText, OmissionCheck, bundle_members, pr_omissions, waits_for},
 };
 use crate::{
+    distil,
     prepared::Bridge,
     redact::single_line,
     relay::{self, FIND, WRITE},
     review::{PromptLimit, PromptSize},
     soft_limit::Control,
 };
-use hgl_ai_kit::{Reply, State, hub::key_token};
+use hgl_ai_kit::hub::key_token;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -139,7 +142,7 @@ impl AutoAction {
     }
 }
 
-/// A closed bundle that still has open members requiring human/model judgement against `main`.
+/// A closed bundle that still has open `bundled` members requiring judgement against `main`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LandedReview {
     pub bundle: IssueSummary,
@@ -176,6 +179,9 @@ pub struct Prepared {
     pub to_review: Vec<FullIssue>,
     /// Unchanged open issues that are not `left_alone`, shown as one line each.
     pub rest: Vec<IssueSummary>,
+    /// Cold-start pre-`since` issues intentionally classified as one-line summaries in `rest`
+    /// (excludes issues whose `fetch_issue` failed or that were demoted for prompt size).
+    pub cold_rest: BTreeSet<u64>,
     /// Count of unchanged open issues remembered as looked-at-and-left-alone (not shown).
     pub omitted_left_alone: usize,
     /// Non-fatal preparation notes (e.g. a single issue text could not be fetched).
@@ -220,11 +226,12 @@ impl Prepared {
     }
 }
 
-/// Rendered prompt section plus the exact set of issues whose full text was included.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Rendered prompt section plus the exact sets of issues/closed bundles shown in full.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenderedMaterial {
     pub text: String,
     pub shown_in_full: BTreeSet<u64>,
+    pub shown_closed_bundles: BTreeMap<u64, String>,
 }
 
 /// Backend abstraction for pre-pass forge and state queries, so unit tests run purely in memory
@@ -269,7 +276,76 @@ impl<'a, 'c> BridgeBackend<'a, 'c> {
             .step(relay::own(self.bridge, "send", &asked))
             .await?
             .ok_or_else(|| "no answer came from req.forge.find".to_owned())?;
-        parse_reply_value(&line)
+        relay::reply_value(&line)
+    }
+
+    async fn fetch_issue_once(
+        &mut self,
+        repo: &str,
+        number: u64,
+    ) -> Result<FullIssue, (bool, String)> {
+        let mut after: Option<String> = None;
+        let mut seen = BTreeSet::new();
+        let mut summary: Option<IssueSummary> = None;
+        let mut texts: Vec<IssueText> = Vec::new();
+        let mut carry = false;
+        let mut truncated = false;
+
+        for page in 0..MAX_ISSUE_PAGES {
+            if self.control.ended().is_some() {
+                return Err((false, "the turn ended".into()));
+            }
+            let mut body = json!({"issue": {"repo": repo, "number": number}});
+            if let Some(cursor) = &after {
+                body["after"] = json!(cursor);
+            }
+            let value = self
+                .send_find(body)
+                .await
+                .map_err(|why| (after.is_some(), why))?;
+            let issue = value
+                .get("issue")
+                .filter(|v| v.is_object())
+                .ok_or_else(|| (false, format!("{repo}#{number}: reply has no issue")))?;
+            if summary.is_none() {
+                summary = Some(parse_summary(issue).map_err(|e| (false, e))?);
+            }
+            let parts = issue["texts"]
+                .as_array()
+                .ok_or_else(|| (false, format!("{repo}#{number}: issue has no texts")))?;
+            for piece in parts {
+                let text = piece["text"].as_str().unwrap_or_default();
+                let goes_on = piece["goes_on"].as_bool() == Some(true);
+                if carry && let Some(last) = texts.last_mut() {
+                    last.text.push_str(text);
+                } else {
+                    texts.push(IssueText {
+                        comment: piece["comment"].as_u64(),
+                        by: piece["by"].as_str().map(str::to_owned),
+                        at: piece["at"].as_str().map(str::to_owned),
+                        text: text.to_owned(),
+                    });
+                }
+                carry = goes_on;
+            }
+            match value["next"].as_str().filter(|s| !s.is_empty()) {
+                None => break,
+                Some(cursor) => {
+                    if page + 1 == MAX_ISSUE_PAGES || !seen.insert(cursor.to_owned()) {
+                        truncated = true;
+                        break;
+                    }
+                    after = Some(cursor.to_owned());
+                }
+            }
+        }
+
+        let summary = summary.ok_or_else(|| (false, format!("{repo}#{number}: empty reply")))?;
+        Ok(FullIssue {
+            summary,
+            texts,
+            truncated,
+        })
     }
 }
 
@@ -300,76 +376,27 @@ impl Backend for BridgeBackend<'_, '_> {
     }
 
     async fn fetch_issue(&mut self, repo: &str, number: u64) -> Result<FullIssue, String> {
-        let mut after: Option<String> = None;
-        let mut seen = BTreeSet::new();
-        let mut summary: Option<IssueSummary> = None;
-        let mut texts: Vec<IssueText> = Vec::new();
-        let mut carry = false;
-        let mut truncated = false;
-
-        for page in 0..MAX_ISSUE_PAGES {
-            if self.control.ended().is_some() {
-                return Err("the turn ended".into());
-            }
-            let mut body = json!({"issue": {"repo": repo, "number": number}});
-            if let Some(cursor) = &after {
-                body["after"] = json!(cursor);
-            }
-            let value = self.send_find(body).await?;
-            let issue = value
-                .get("issue")
-                .filter(|v| v.is_object())
-                .ok_or_else(|| format!("{repo}#{number}: reply has no issue"))?;
-            if summary.is_none() {
-                summary = Some(parse_summary(issue)?);
-            }
-            let parts = issue["texts"]
-                .as_array()
-                .ok_or_else(|| format!("{repo}#{number}: issue has no texts"))?;
-            for piece in parts {
-                let text = piece["text"].as_str().unwrap_or_default();
-                let goes_on = piece["goes_on"].as_bool() == Some(true);
-                if carry && let Some(last) = texts.last_mut() {
-                    last.text.push_str(text);
-                } else {
-                    texts.push(IssueText {
-                        comment: piece["comment"].as_u64(),
-                        by: piece["by"].as_str().map(str::to_owned),
-                        at: piece["at"].as_str().map(str::to_owned),
-                        text: text.to_owned(),
-                    });
-                }
-                carry = goes_on;
-            }
-            match value["next"].as_str().filter(|s| !s.is_empty()) {
-                None => break,
-                Some(cursor) => {
-                    if page + 1 == MAX_ISSUE_PAGES || !seen.insert(cursor.to_owned()) {
-                        truncated = true;
-                        break;
-                    }
-                    after = Some(cursor.to_owned());
-                }
+        // Per forge-find-result.v2: where a text already given changed between pages, the
+        // adaptor refuses `after` and the reader restarts once without `after`.
+        for attempt in 0..2 {
+            match self.fetch_issue_once(repo, number).await {
+                Ok(full) => return Ok(full),
+                Err((true, _)) if attempt == 0 && self.control.ended().is_none() => continue,
+                Err((_, why)) => return Err(why),
             }
         }
-
-        let summary = summary.ok_or_else(|| format!("{repo}#{number}: empty issue reply"))?;
-        Ok(FullIssue {
-            summary,
-            texts,
-            truncated,
-        })
+        unreachable!()
     }
 
     async fn read_task(&mut self, repo: &str, number: u64) -> Result<Option<TaskState>, String> {
         let token = key_token(repo).map_err(|e| single_line(&e.to_string(), 200))?;
-        let asked = json!({"doc": format!("doc.state.task.{token}.{number}")});
-        let line = self
+        let name = format!("doc.state.task.{token}.{number}");
+        let value = self
             .control
-            .step(relay::own(self.bridge, "read", &asked))
-            .await?
-            .ok_or_else(|| format!("{repo}#{number}: no answer came for task state"))?;
-        parse_task_doc(&line)
+            .step(distil::document(self.bridge, &name))
+            .await
+            .map_err(|e| single_line(&e.to_string(), 300))?;
+        Ok(parse_task_value(&value))
     }
 
     async fn write(&mut self, body: Value) -> Result<Value, String> {
@@ -379,33 +406,12 @@ impl Backend for BridgeBackend<'_, '_> {
             .step(relay::own(self.bridge, "send", &asked))
             .await?
             .ok_or_else(|| "no answer came from req.forge.write".to_owned())?;
-        parse_reply_value(&line)
+        relay::reply_value(&line)
     }
 
     fn ended(&self) -> bool {
         self.control.ended().is_some()
     }
-}
-
-fn parse_reply_value(line: &[u8]) -> Result<Value, String> {
-    let reply: Value =
-        serde_json::from_slice(line).map_err(|_| "the answer is no JSON".to_owned())?;
-    if let Some(why) = reply["error"].as_str() {
-        return Err(single_line(why, 300));
-    }
-    let Some((_, parsed)) = Reply::of(&reply["ok"]) else {
-        return Err("the answer is no reply".into());
-    };
-    if parsed.state == State::Refused {
-        let why = parsed.with_reason().reason.unwrap_or_default();
-        return Err(single_line(&why, 300));
-    }
-    if parsed.state != State::Done {
-        return Err("the request did not finish".into());
-    }
-    parsed
-        .value
-        .ok_or_else(|| "the reply has no value".to_owned())
 }
 
 fn parse_summary(v: &Value) -> Result<IssueSummary, String> {
@@ -461,16 +467,10 @@ fn parse_list_page(value: &Value) -> Result<ListPage, String> {
     })
 }
 
-fn parse_task_doc(line: &[u8]) -> Result<Option<TaskState>, String> {
-    let reply: Value = serde_json::from_slice(line).map_err(|_| "bad task doc reply".to_owned())?;
-    if let Some(why) = reply["error"].as_str() {
-        return Err(single_line(why, 300));
+fn parse_task_value(v: &Value) -> Option<TaskState> {
+    if !v.is_object() {
+        return None;
     }
-    let ok = &reply["ok"];
-    if ok["missing"] == true || !ok["value"].is_object() {
-        return Ok(None);
-    }
-    let v = &ok["value"];
     let landed = v.get("landed").is_some_and(Value::is_object);
     let pr = v
         .pointer("/pr/number")
@@ -479,12 +479,33 @@ fn parse_task_doc(line: &[u8]) -> Result<Option<TaskState>, String> {
     let active = v.get("slot").is_some_and(Value::is_object)
         || v["pending"].as_array().is_some_and(|a| !a.is_empty());
     let closed_at = v["closed_at"].as_str().map(str::to_owned);
-    Ok(Some(TaskState {
+    Some(TaskState {
         landed,
         pr,
         active,
         closed_at,
-    }))
+    })
+}
+
+/// Per `forge-write-result.v2`, `post_comment` returns `outcome: "posted"` when written and
+/// `"declined"` when nothing was written.
+fn comment_posted(reply: &Value) -> bool {
+    reply["outcome"].as_str() == Some("posted")
+}
+
+/// Key-safe target version token (`updated_at`, or `"0"` if absent) so reopening/re-blocking
+/// an issue generates a fresh idempotency key instead of replaying a settled write.
+fn version_key(updated_at: &str) -> String {
+    let clean: String = updated_at
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+        .take(32)
+        .collect();
+    if clean.is_empty() {
+        "0".to_owned()
+    } else {
+        clean
+    }
 }
 
 async fn list_all(
@@ -632,12 +653,15 @@ pub async fn prepare(
             break;
         }
         let task: Option<TaskState> = backend.read_task(repo, b).await.unwrap_or_default();
+        let b_ver = version_key(&open[&b].updated_at);
 
-        // (b-open) Open bundle whose change has already landed -> close bundle itself, then
-        // check its open members in step 3.
+        // (b-open) Open bundle whose change has already landed (and is NOT an active reopened
+        // bundle with a new slot/pending assignment) -> close bundle itself, then check its
+        // open members in step 3.
         if let Some(ref t) = task
             && t.landed
             && t.closed_at.is_none()
+            && !t.active
         {
             let comment = format!(
                 "Closed automatically: bundle change landed{}.",
@@ -645,7 +669,7 @@ pub async fn prepare(
             );
             let write = json!({
                 "op": "close_issue",
-                "key": format!("triage-auto:landed-bundle-issue:{b}"),
+                "key": format!("triage-auto:landed-bundle-issue:{b}:{b_ver}"),
                 "repo": repo,
                 "number": b,
                 "comment": comment,
@@ -677,15 +701,17 @@ pub async fn prepare(
         if members.is_empty() {
             continue;
         }
-        let mut closed_members = BTreeSet::new();
+        let mut closed_members: BTreeMap<u64, String> = BTreeMap::new();
         let mut all_closed = true;
         for &m in &members {
             if open.contains_key(&m) {
                 all_closed = false;
                 continue;
             }
-            if is_closed(backend, repo, m, &mut fetched, &mut state_cache).await {
-                closed_members.insert(m);
+            if let Some(m_updated) =
+                closed_updated_at(backend, repo, m, &mut fetched, &mut state_cache).await
+            {
+                closed_members.insert(m, m_updated);
             } else {
                 all_closed = false;
             }
@@ -693,15 +719,16 @@ pub async fn prepare(
         if closed_members.is_empty() {
             continue;
         }
+        let closed_set: BTreeSet<u64> = closed_members.keys().copied().collect();
         let active = task.as_ref().is_some_and(|t| t.active);
         if all_closed && !active {
             let comment = format!(
                 "Closed automatically: every listed member ({}) is closed.",
-                format_nums(&closed_members)
+                format_nums(&closed_set)
             );
             let write = json!({
                 "op": "close_issue",
-                "key": format!("triage-auto:empty-bundle:{b}"),
+                "key": format!("triage-auto:empty-bundle:{b}:{b_ver}"),
                 "repo": repo,
                 "number": b,
                 "comment": comment,
@@ -712,7 +739,7 @@ pub async fn prepare(
                     state_cache.insert((repo.to_owned(), b), Some("closed".into()));
                     prep.actions.push(AutoAction::ClosedEmptyBundle {
                         bundle: b,
-                        members: closed_members,
+                        members: closed_set,
                     });
                 }
                 Err(why) => {
@@ -721,19 +748,20 @@ pub async fn prepare(
                 }
             }
         } else {
-            for m in closed_members {
+            for (m, m_updated) in closed_members {
                 if memory.notified_closed_members.contains(&(b, m)) || backend.ended() {
                     continue;
                 }
+                let m_ver = version_key(&m_updated);
                 let write = json!({
                     "op": "post_comment",
-                    "key": format!("triage-auto:closed-member:{b}:{m}"),
+                    "key": format!("triage-auto:closed-member:{b}:{m}:{m_ver}"),
                     "repo": repo,
                     "number": b,
                     "body": format!("Triage (automatic): member #{m} is closed."),
                 });
                 match backend.write(write).await {
-                    Ok(_) => {
+                    Ok(reply) if comment_posted(&reply) => {
                         memory.notified_closed_members.insert((b, m));
                         prep.auto_touched.insert(b);
                         prep.actions.push(AutoAction::NotedClosedMember {
@@ -741,11 +769,29 @@ pub async fn prepare(
                             member: m,
                         });
                     }
+                    Ok(_) => {
+                        prep.notes.push(format!(
+                            "comment noting closed member #{m} on bundle #{b} was declined"
+                        ));
+                    }
                     Err(why) => {
                         prep.notes.push(format!(
                             "could not note closed member #{m} on bundle #{b}: {why}"
                         ));
                     }
+                }
+            }
+        }
+    }
+
+    // Track members currently belonging to an active OPEN bundle so a closed bundle never
+    // auto-closes an issue that was moved into a newer open bundle.
+    let mut active_open_bundle_members = BTreeSet::new();
+    for (&b, members) in &bundle_members_map {
+        if open.contains_key(&b) {
+            for &m in members {
+                if open.contains_key(&m) {
+                    active_open_bundle_members.insert(m);
                 }
             }
         }
@@ -812,10 +858,15 @@ pub async fn prepare(
                 }
             };
         let members = bundle_members(repo, bundle.issue, &bundle_full.texts);
+        // Only consider open issues that still carry `bundled` and are NOT members of an
+        // active open bundle: unbundled or moved issues must never be auto-closed.
         let still_open: Vec<u64> = members
             .iter()
             .copied()
-            .filter(|m| open.contains_key(m))
+            .filter(|m| {
+                open.get(m).is_some_and(|s| s.has_label("bundled"))
+                    && !active_open_bundle_members.contains(m)
+            })
             .collect();
         if still_open.is_empty() {
             memory
@@ -833,8 +884,15 @@ pub async fn prepare(
                 Some(pr_num) => {
                     match get_issue(backend, repo, pr_num, &mut fetched, &mut state_cache).await {
                         Ok(pr_full) => {
-                            let check =
-                                pr_omissions(repo, &members, &pr_full.texts, &bundle_full.texts);
+                            let pr_created = (!pr_full.summary.created_at.is_empty())
+                                .then_some(pr_full.summary.created_at.as_str());
+                            let check = pr_omissions(
+                                repo,
+                                &members,
+                                &pr_full.texts,
+                                &bundle_full.texts,
+                                pr_created,
+                            );
                             let note = match &check {
                                 OmissionCheck::None => String::new(),
                                 OmissionCheck::Specific(set) => format!(
@@ -856,7 +914,7 @@ pub async fn prepare(
                     }
                 }
                 None => {
-                    let check = pr_omissions(repo, &members, &[], &bundle_full.texts);
+                    let check = pr_omissions(repo, &members, &[], &bundle_full.texts, None);
                     let note = match &check {
                         OmissionCheck::None => String::new(),
                         OmissionCheck::Specific(set) => format!(
@@ -873,12 +931,24 @@ pub async fn prepare(
 
             let mut needs_review = Vec::new();
             for m in still_open {
-                let auto_close = match &omissions {
+                let candidate = match &omissions {
                     OmissionCheck::None => true,
                     OmissionCheck::Specific(omitted) => !omitted.contains(&m),
                     OmissionCheck::Unclear(_) => false,
                 };
-                if auto_close {
+                // Never auto-close an issue that currently has an active task slot or pending
+                // work of its own.
+                let m_active = if candidate {
+                    backend
+                        .read_task(repo, m)
+                        .await
+                        .unwrap_or_default()
+                        .is_some_and(|t| t.active)
+                } else {
+                    false
+                };
+                if candidate && !m_active {
+                    let m_ver = version_key(&open[&m].updated_at);
                     let comment = format!(
                         "Closed automatically: bundle #{} landed{}.",
                         bundle.issue,
@@ -886,7 +956,7 @@ pub async fn prepare(
                     );
                     let write = json!({
                         "op": "close_issue",
-                        "key": format!("triage-auto:landed-bundle:{}:{m}", bundle.issue),
+                        "key": format!("triage-auto:landed-bundle:{}:{m}:{m_ver}", bundle.issue),
                         "repo": repo,
                         "number": m,
                         "comment": comment,
@@ -937,8 +1007,8 @@ pub async fn prepare(
                 });
             }
         } else {
-            // Bundle closed without a recorded landing: surface its still-open members for
-            // judgement so triage decides whether to remove `bundled` or close them.
+            // Bundle closed without a recorded landing: surface its still-open `bundled`
+            // members for judgement so triage decides whether to remove `bundled` or close them.
             let mut open_members = Vec::new();
             for m in still_open {
                 review_member_ids.insert(m);
@@ -1005,7 +1075,10 @@ pub async fn prepare(
                 all_closed = false;
                 break;
             }
-            if !is_closed(backend, dep_repo, *dep_num, &mut fetched, &mut state_cache).await {
+            if closed_updated_at(backend, dep_repo, *dep_num, &mut fetched, &mut state_cache)
+                .await
+                .is_none()
+            {
                 all_closed = false;
                 break;
             }
@@ -1014,9 +1087,10 @@ pub async fn prepare(
             continue;
         }
         let digest = deps_digest(&deps);
+        let id_ver = version_key(&updated_at);
         let remove = json!({
             "op": "remove_label",
-            "key": format!("triage-auto:unblock:{id}:{digest}"),
+            "key": format!("triage-auto:unblock:{id}:{id_ver}:{digest}"),
             "repo": repo,
             "number": id,
             "label": "blocked",
@@ -1025,7 +1099,7 @@ pub async fn prepare(
             Ok(_) => {
                 let comment = json!({
                     "op": "post_comment",
-                    "key": format!("triage-auto:unblock-note:{id}:{digest}"),
+                    "key": format!("triage-auto:unblock-note:{id}:{id_ver}:{digest}"),
                     "repo": repo,
                     "number": id,
                     "body": format!(
@@ -1033,10 +1107,18 @@ pub async fn prepare(
                         format_deps(&deps)
                     ),
                 });
-                if let Err(why) = backend.write(comment).await {
-                    prep.notes.push(format!(
-                        "removed `blocked` from #{id} but comment failed: {why}"
-                    ));
+                match backend.write(comment).await {
+                    Ok(reply) if comment_posted(&reply) => {}
+                    Ok(_) => {
+                        prep.notes.push(format!(
+                            "removed `blocked` from #{id} but explanation comment was declined"
+                        ));
+                    }
+                    Err(why) => {
+                        prep.notes.push(format!(
+                            "removed `blocked` from #{id} but comment failed: {why}"
+                        ));
+                    }
                 }
                 if let Some(summary) = open.get_mut(&id) {
                     summary.labels.retain(|l| l != "blocked");
@@ -1070,15 +1152,17 @@ pub async fn prepare(
     // 6. Partition remaining open issues into:
     //    - `to_review`: new or changed (with full text),
     //    - `omitted_left_alone`: unchanged issues remembered as left alone (omitted),
-    //    - `rest`: other unchanged open issues (one line each).
+    //    - `rest`: other unchanged open issues (one line each); `cold_rest` tracks pre-`since`
+    //      cold-start entries separately from transient fetch failures.
     let warm = memory.last_pass_at.is_some();
     let mut to_review_ids = Vec::new();
     let mut rest = Vec::new();
+    let mut cold_rest = BTreeSet::new();
     let mut omitted_left_alone = 0usize;
 
     for (&id, summary) in &open {
-        // Issues already surfaced inside `landed_needing_review` still appear in the one-line
-        // index only if not duplicated in `to_review`.
+        // Issues already surfaced inside `landed_needing_review` are not duplicated in
+        // `to_review`.
         if review_member_ids.contains(&id) {
             continue;
         }
@@ -1104,11 +1188,16 @@ pub async fn prepare(
         if needs_full {
             to_review_ids.push(id);
         } else {
+            if !warm {
+                cold_rest.insert(id);
+            }
             rest.push(summary.clone());
         }
     }
 
-    // Fetch full text for every issue in `to_review_ids`.
+    // Fetch full text for every issue in `to_review_ids`. Transient failures fall back to a
+    // one-line summary in `rest` without entering `cold_rest` so they stay unseen and are
+    // retried on the next pass.
     let mut to_review = Vec::with_capacity(to_review_ids.len());
     for id in to_review_ids {
         if backend.ended() {
@@ -1137,6 +1226,7 @@ pub async fn prepare(
     prep.bundle_of = bundle_of;
     prep.to_review = to_review;
     prep.rest = rest;
+    prep.cold_rest = cold_rest;
     prep.omitted_left_alone = omitted_left_alone;
     prep
 }
@@ -1158,22 +1248,28 @@ async fn get_issue(
     Ok(full)
 }
 
-async fn is_closed(
+/// If `repo#number` is confirmed `closed`, returns `Some(updated_at)`.
+async fn closed_updated_at(
     backend: &mut impl Backend,
     repo: &str,
     number: u64,
     fetched: &mut BTreeMap<(String, u64), FullIssue>,
     state_cache: &mut BTreeMap<(String, u64), Option<String>>,
-) -> bool {
+) -> Option<String> {
     let key = (repo.to_owned(), number);
-    if let Some(state) = state_cache.get(&key) {
-        return state.as_deref() == Some("closed");
+    if let Some(full) = fetched.get(&key) {
+        return (full.summary.state == "closed").then(|| full.summary.updated_at.clone());
+    }
+    if let Some(state) = state_cache.get(&key)
+        && state.as_deref() != Some("closed")
+    {
+        return None;
     }
     match get_issue(backend, repo, number, fetched, state_cache).await {
-        Ok(full) => full.summary.state == "closed",
+        Ok(full) => (full.summary.state == "closed").then_some(full.summary.updated_at),
         Err(_) => {
             state_cache.insert(key, None);
-            false
+            None
         }
     }
 }
@@ -1229,9 +1325,10 @@ pub fn summary_line(summary: &IssueSummary, bundle: Option<u64>) -> String {
         None if summary.has_label("bundle") => "bundle:self".into(),
         None => "-".into(),
     };
+    let updated = single_line(&summary.updated_at, 32);
     format!(
         "#{} | {} | [{}] | {} | {}",
-        summary.issue, title, labels, bundle_col, summary.updated_at
+        summary.issue, title, labels, bundle_col, updated
     )
 }
 
@@ -1240,13 +1337,24 @@ fn format_full_issue(issue: &FullIssue, bundle: Option<u64>, max_bytes: usize) -
     let s = &issue.summary;
     let mut out = format!("### {}\n", summary_line(s, bundle));
     if !s.created_at.is_empty() {
-        let _ = writeln!(out, "created: {}  updated: {}", s.created_at, s.updated_at);
+        let created = single_line(&s.created_at, 32);
+        let updated = single_line(&s.updated_at, 32);
+        let _ = writeln!(out, "created: {created}  updated: {updated}");
     }
 
     let format_piece = |piece: &IssueText| -> String {
         let mut p = String::new();
-        let who = piece.by.as_deref().unwrap_or("unknown");
-        let at = piece.at.as_deref().unwrap_or("");
+        let who = piece
+            .by
+            .as_deref()
+            .map(|b| single_line(b, 64))
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| "unknown".to_owned());
+        let at = piece
+            .at
+            .as_deref()
+            .map(|a| single_line(a, 32))
+            .unwrap_or_default();
         match piece.comment {
             None => {
                 let _ = writeln!(p, "body by {who} {at}:");
@@ -1269,7 +1377,7 @@ fn format_full_issue(issue: &FullIssue, bundle: Option<u64>, max_bytes: usize) -
 
     // Always try to include the body first, then as many newest comments as fit in `max_bytes`.
     let body_block = format_piece(&issue.texts[0]);
-    let mut body_part = if out.len() + body_block.len() <= max_bytes {
+    let body_part = if out.len() + body_block.len() <= max_bytes {
         body_block
     } else {
         let room = max_bytes.saturating_sub(out.len() + 96);
@@ -1280,7 +1388,6 @@ fn format_full_issue(issue: &FullIssue, bundle: Option<u64>, max_bytes: usize) -
         )
     };
     out.push_str(&body_part);
-    body_part.clear();
 
     let comments = &issue.texts[1..];
     if !comments.is_empty() {
@@ -1329,90 +1436,160 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// Render the ready-made triage material within `limit`, given `fixed` size already used by
-/// the base layers and prompt header.
+fn try_push(
+    out: &mut String,
+    current: &mut PromptSize,
+    text: &str,
+    reserve: PromptSize,
+    limit: PromptLimit,
+) -> bool {
+    let added = PromptSize::of(text);
+    let next = current.add(added);
+    if limit.accepts(next.add(reserve)) {
+        out.push_str(text);
+        *current = next;
+        true
+    } else {
+        false
+    }
+}
+
+/// Render the ready-made triage material strictly within `limit`, given `fixed` size already
+/// used by the base layers and prompt header.
 pub fn render_material(prep: &Prepared, limit: PromptLimit, fixed: PromptSize) -> RenderedMaterial {
     let mut shown_in_full = BTreeSet::new();
+    let mut shown_closed_bundles = BTreeMap::new();
 
     if let Some(why) = &prep.unavailable {
-        let text = format!(
-            "\nReady-made issue list unavailable ({why}). Fall back to `hgl-ai issues list` and `hgl-ai issues show` for this pass.\n"
+        let msg = format!(
+            "\nReady-made issue list unavailable ({}). Fall back to `hgl-ai issues list` and `hgl-ai issues show` for this pass.\n",
+            single_line(why, 240)
         );
+        let text = if limit.accepts(fixed.add(PromptSize::of(&msg))) {
+            msg
+        } else {
+            String::new()
+        };
         return RenderedMaterial {
             text,
             shown_in_full,
+            shown_closed_bundles,
         };
     }
 
-    let mut head = String::new();
-    let _ = writeln!(
-        head,
-        "\nPass snapshot: {} open issues total ({} new or changed with text below, {} other open listed as one line each, {} unchanged previously left alone and omitted).",
+    let footer = if prep.omitted_left_alone > 0 {
+        format!(
+            "\n{} unchanged open issues previously looked at and left alone are omitted until they change.\n",
+            prep.omitted_left_alone
+        )
+    } else {
+        String::new()
+    };
+    let footer_size = PromptSize::of(&footer);
+
+    let mut out = String::new();
+    let mut current = fixed;
+
+    let snapshot = format!(
+        "\nPass snapshot: {} open issues total ({} new or changed with text below, {} other open listed as one line each, {} unchanged previously left alone and omitted).\n",
         prep.open.len(),
         prep.to_review.len(),
         prep.rest.len(),
         prep.omitted_left_alone
     );
+    let _ = try_push(&mut out, &mut current, &snapshot, footer_size, limit);
     if prep.filling {
-        head.push_str(
-            "Note: the forge copy is still filling for the first time, so some issues may be missing.\n",
-        );
+        let filling_note = "Note: the forge copy is still filling for the first time, so some issues may be missing.\n";
+        let _ = try_push(&mut out, &mut current, filling_note, footer_size, limit);
     }
 
     if !prep.actions.is_empty() {
-        head.push_str("\nAutomatic actions already completed by code (do not repeat):\n");
-        for action in &prep.actions {
-            let _ = writeln!(head, "- {}", action.line());
+        let hdr = "\nAutomatic actions already completed by code (do not repeat):\n";
+        if try_push(&mut out, &mut current, hdr, footer_size, limit) {
+            for action in &prep.actions {
+                let line = format!("- {}\n", action.line());
+                if !try_push(&mut out, &mut current, &line, footer_size, limit) {
+                    break;
+                }
+            }
         }
     }
     if !prep.notes.is_empty() {
-        head.push_str("\nPreparation notes:\n");
-        for note in &prep.notes {
-            let _ = writeln!(head, "- {}", single_line(note, 240));
+        let hdr = "\nPreparation notes:\n";
+        if try_push(&mut out, &mut current, hdr, footer_size, limit) {
+            for note in &prep.notes {
+                let line = format!("- {}\n", single_line(note, 240));
+                if !try_push(&mut out, &mut current, &line, footer_size, limit) {
+                    break;
+                }
+            }
         }
     }
 
-    // Section A: landed/closed bundles needing judgement.
-    let mut landed_section = String::new();
+    // Section A: closed/landed bundles needing judgement, strictly bounded to `limit`.
     if !prep.landed_needing_review.is_empty() {
-        landed_section.push_str(
-            "\nClosed bundles with open members needing judgement (check against main, close what is corrected and take `bundled` off the rest):\n",
-        );
-        for item in &prep.landed_needing_review {
-            let kind = if item.landed { "landed" } else { "closed" };
-            let _ = writeln!(
-                landed_section,
-                "## Bundle #{} ({kind}{}): {}",
-                item.bundle.issue,
-                pr_suffix(item.pr),
-                single_line(&item.bundle.title, MAX_SUMMARY_TITLE)
-            );
-            if !item.note.is_empty() {
-                let _ = writeln!(landed_section, "Note: {}", single_line(&item.note, 300));
+        let notice_reserve = footer_size.add(PromptSize {
+            bytes: 160,
+            chars: 160,
+        });
+        let hdr = "\nClosed bundles with open members needing judgement (check against main, close what is corrected and take `bundled` off the rest):\n";
+        if try_push(&mut out, &mut current, hdr, notice_reserve, limit) {
+            let mut omitted_bundles = 0usize;
+            for item in &prep.landed_needing_review {
+                let kind = if item.landed { "landed" } else { "closed" };
+                let mut bundle_head = format!(
+                    "## Bundle #{} ({kind}{}): {}\n",
+                    item.bundle.issue,
+                    pr_suffix(item.pr),
+                    single_line(&item.bundle.title, MAX_SUMMARY_TITLE)
+                );
+                if !item.note.is_empty() {
+                    let _ = writeln!(bundle_head, "Note: {}", single_line(&item.note, 300));
+                }
+                if !try_push(&mut out, &mut current, &bundle_head, notice_reserve, limit) {
+                    omitted_bundles += 1;
+                    continue;
+                }
+                let mut all_members_shown = true;
+                for member in &item.open_members {
+                    let block =
+                        format_full_issue(member, Some(item.bundle.issue), MAX_ISSUE_TEXT_BYTES);
+                    if try_push(&mut out, &mut current, &block, notice_reserve, limit) {
+                        shown_in_full.insert(member.summary.issue);
+                    } else {
+                        all_members_shown = false;
+                        let compact = format!(
+                            "{} (omitted full text for prompt limit; use `hgl-ai issues show {}#{}`)\n",
+                            summary_line(&member.summary, Some(item.bundle.issue)),
+                            member.summary.repo,
+                            member.summary.issue
+                        );
+                        let _ = try_push(&mut out, &mut current, &compact, notice_reserve, limit);
+                    }
+                }
+                if all_members_shown {
+                    shown_closed_bundles.insert(item.bundle.issue, item.bundle.updated_at.clone());
+                }
             }
-            for member in &item.open_members {
-                landed_section.push_str(&format_full_issue(
-                    member,
-                    Some(item.bundle.issue),
-                    MAX_ISSUE_TEXT_BYTES,
-                ));
+            if omitted_bundles > 0 {
+                let msg = format!(
+                    "({omitted_bundles} more closed bundles omitted for prompt limit; they will be checked in the next pass.)\n"
+                );
+                let _ = try_push(&mut out, &mut current, &msg, footer_size, limit);
             }
         }
     }
 
-    // Build the one-line summary index (`rest`), reserving room for it so the model always sees
-    // open bundles and existing issues for deduplication/bundling.
+    // Build the one-line summary index (`rest`), keeping open bundles first so they are never
+    // truncated first.
     let mut rest_items: Vec<&IssueSummary> = prep.rest.iter().collect();
-    // Put open bundles first in the summary index so they are never truncated first.
     rest_items.sort_by_key(|s| (!s.has_label("bundle"), s.issue));
     let mut rest_lines: Vec<String> = rest_items
         .iter()
         .map(|s| summary_line(s, prep.bundle_of.get(&s.issue).copied()))
         .collect();
 
-    // Sort `to_review` newest `updated_at` first for budget allocation (so if a cold pass with
-    // hundreds of issues overflows a small runtime limit like Kimi 100 KiB, the newest issues
-    // get full text and older ones wait for the next pass), then display in issue-number order.
+    // Section B: new and changed issues (full text), reserving room for `rest` and `footer`.
     let mut by_recency: Vec<&FullIssue> = prep.to_review.iter().collect();
     by_recency.sort_by(|a, b| {
         b.summary
@@ -1421,20 +1598,20 @@ pub fn render_material(prep: &Prepared, limit: PromptLimit, fixed: PromptSize) -
             .then_with(|| a.summary.issue.cmp(&b.summary.issue))
     });
 
-    // Reserve a floor for the summary list (at most 40% of remaining budget, or whatever it
-    // actually needs if smaller) so both new issues and the index fit cleanly.
-    let static_size = fixed
-        .add(PromptSize::of(&head))
-        .add(PromptSize::of(&landed_section));
-    let avail_bytes = limit.bytes.saturating_sub(static_size.bytes) as usize;
+    let avail_bytes = limit
+        .bytes
+        .saturating_sub(current.bytes.saturating_add(footer_size.bytes))
+        as usize;
     let avail_chars = limit
         .chars
-        .map(|c| c.saturating_sub(static_size.chars) as usize);
+        .map(|c| c.saturating_sub(current.chars.saturating_add(footer_size.chars)) as usize);
 
-    let full_rest_bytes: usize = rest_lines.iter().map(|l| l.len() + 1).sum::<usize>() + 200;
+    let full_rest_bytes: usize = rest_lines.iter().map(|l| l.len() + 1).sum::<usize>() + 256;
     let rest_reserve = full_rest_bytes.min(avail_bytes * 2 / 5);
-    let review_budget_bytes = avail_bytes.saturating_sub(rest_reserve + 512);
-    let review_budget_chars = avail_chars.map(|c| c.saturating_sub(rest_reserve + 512));
+    let review_hdr = "\nNew and changed issues since the last pass (full text below; do not re-fetch with `issues show`):\n";
+    let review_overhead = review_hdr.len() + 200;
+    let review_budget_bytes = avail_bytes.saturating_sub(rest_reserve + review_overhead);
+    let review_budget_chars = avail_chars.map(|c| c.saturating_sub(rest_reserve + review_overhead));
 
     let mut chosen: Vec<(u64, String)> = Vec::new();
     let mut demoted: Vec<&IssueSummary> = Vec::new();
@@ -1466,87 +1643,97 @@ pub fn render_material(prep: &Prepared, limit: PromptLimit, fixed: PromptSize) -
         rest_lines.push(summary_line(s, prep.bundle_of.get(&s.issue).copied()));
     }
 
-    let mut review_section = String::new();
-    if !chosen.is_empty() {
-        review_section.push_str(
-            "\nNew and changed issues since the last pass (full text below; do not re-fetch with `issues show`):\n",
-        );
-        for (_, block) in chosen {
-            review_section.push_str(&block);
-        }
-    }
-    let deferred = prep.to_review.len().saturating_sub(shown_in_full.len());
-    if deferred > 0 {
-        let _ = writeln!(
-            review_section,
-            "\n({deferred} older new/changed issues did not fit in the prompt limit; they are listed below as one line each and will be shown in full in the next pass.)"
-        );
-    }
-
-    // Now fit `rest_lines` into whatever remains of `limit`.
-    let mut out = String::new();
-    out.push_str(&head);
-    out.push_str(&landed_section);
-    out.push_str(&review_section);
-
-    if !rest_lines.is_empty() {
-        let header =
-            "\nOther open issues (one line each: #number | title | [labels] | bundle | updated):\n";
-        let mut rest_section = String::from(header);
-        let mut omitted_rest = 0usize;
-        let mut current = fixed
-            .add(PromptSize::of(&out))
-            .add(PromptSize::of(&rest_section));
-        let notice_reserve = PromptSize {
-            bytes: 160,
-            chars: 160,
-        };
-        for line in &rest_lines {
-            let line_size = PromptSize {
-                bytes: (line.len() + 1) as u64,
-                chars: (line.chars().count() + 1) as u64,
-            };
-            if limit.accepts(current.add(line_size).add(notice_reserve)) {
-                rest_section.push_str(line);
-                rest_section.push('\n');
-                current = current.add(line_size);
-            } else {
-                omitted_rest += 1;
+    if !chosen.is_empty()
+        && try_push(
+            &mut out,
+            &mut current,
+            review_hdr,
+            footer_size.add(PromptSize {
+                bytes: 200,
+                chars: 200,
+            }),
+            limit,
+        )
+    {
+        for (issue_id, block) in chosen {
+            if !try_push(&mut out, &mut current, &block, footer_size, limit) {
+                shown_in_full.remove(&issue_id);
             }
         }
-        if omitted_rest > 0 {
-            let _ = writeln!(
-                rest_section,
-                "({omitted_rest} more open issues omitted for prompt limit; use `hgl-ai issues find` to search them.)"
-            );
+    } else if !chosen.is_empty() {
+        // Even the review header did not fit: nothing was shown in full.
+        for (issue_id, _) in chosen {
+            shown_in_full.remove(&issue_id);
         }
-        out.push_str(&rest_section);
     }
 
-    if prep.omitted_left_alone > 0 {
-        let _ = writeln!(
-            out,
-            "\n{} unchanged open issues previously looked at and left alone are omitted until they change.",
-            prep.omitted_left_alone
+    let deferred = prep
+        .to_review
+        .iter()
+        .filter(|f| !shown_in_full.contains(&f.summary.issue))
+        .count();
+    if deferred > 0 {
+        let msg = format!(
+            "\n({deferred} older new/changed issues did not fit in the prompt limit; they are listed below as one line each and will be shown in full in the next pass.)\n"
+        );
+        let _ = try_push(&mut out, &mut current, &msg, footer_size, limit);
+    }
+
+    // Section C: other open issues (one line each), reserving exact room for both any
+    // omission notice AND the left-alone footer.
+    if !rest_lines.is_empty() {
+        let rest_hdr =
+            "\nOther open issues (one line each: #number | title | [labels] | bundle | updated):\n";
+        let notice_reserve = footer_size.add(PromptSize {
+            bytes: 140,
+            chars: 140,
+        });
+        if try_push(&mut out, &mut current, rest_hdr, notice_reserve, limit) {
+            let mut omitted_rest = 0usize;
+            for line in &rest_lines {
+                let row = format!("{line}\n");
+                if !try_push(&mut out, &mut current, &row, notice_reserve, limit) {
+                    omitted_rest += 1;
+                }
+            }
+            if omitted_rest > 0 {
+                let msg = format!(
+                    "({omitted_rest} more open issues omitted for prompt limit; use `hgl-ai issues find` to search them.)\n"
+                );
+                let _ = try_push(&mut out, &mut current, &msg, footer_size, limit);
+            }
+        }
+    }
+
+    if !footer.is_empty() {
+        let _ = try_push(
+            &mut out,
+            &mut current,
+            &footer,
+            PromptSize::default(),
+            limit,
         );
     }
 
     RenderedMaterial {
         text: out,
         shown_in_full,
+        shown_closed_bundles,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::triage::memory::SeenIssue;
+    use crate::triage::memory::{SeenIssue, TurnWrites};
 
     #[derive(Default)]
     struct FakeBackend {
         issues: BTreeMap<(String, u64), FullIssue>,
         tasks: BTreeMap<(String, u64), TaskState>,
         writes: Vec<Value>,
+        fail_fetch: BTreeSet<u64>,
+        decline_comments: bool,
         find_calls: usize,
         page_size: usize,
     }
@@ -1634,6 +1821,9 @@ mod tests {
 
         async fn fetch_issue(&mut self, repo: &str, number: u64) -> Result<FullIssue, String> {
             self.find_calls += 1;
+            if self.fail_fetch.contains(&number) {
+                return Err(format!("transient error for {repo}#{number}"));
+            }
             self.issues
                 .get(&(repo.into(), number))
                 .cloned()
@@ -1667,19 +1857,29 @@ mod tests {
                     }
                     Ok(json!({"op": "remove_label", "key": body["key"]}))
                 }
-                "post_comment" => Ok(json!({
-                    "op": "post_comment",
-                    "key": body["key"],
-                    "outcome": "posted",
-                    "created_at": "2027-01-02T09:00:00Z",
-                })),
+                "post_comment" => {
+                    if self.decline_comments {
+                        Ok(json!({
+                            "op": "post_comment",
+                            "key": body["key"],
+                            "outcome": "declined",
+                        }))
+                    } else {
+                        Ok(json!({
+                            "op": "post_comment",
+                            "key": body["key"],
+                            "outcome": "posted",
+                            "created_at": "2027-01-02T09:00:00Z",
+                        }))
+                    }
+                }
                 _ => Ok(json!({"op": op, "key": body["key"]})),
             }
         }
     }
 
     #[tokio::test]
-    async fn mechanical_actions_close_landed_members_note_closed_members_and_unblock_closed_deps() {
+    async fn mechanical_actions_respect_safety_guards_and_versioned_write_keys() {
         let mut backend = FakeBackend::new();
         // 1. Open bundle #10 with one closed member (#11) and one open member (#12).
         backend.add_issue(
@@ -1735,7 +1935,42 @@ mod tests {
             "done",
         );
 
-        // 3. Closed landed bundle #30 with PR #300 leaving out #32, while #31 was included.
+        // 2b. Reopened open bundle #25 with `landed: true, active: true` -> MUST NOT auto-close.
+        backend.add_issue(
+            "demo",
+            25,
+            "Reopened active bundle",
+            "open",
+            &["bundle"],
+            "20270101T000000Z",
+            "20270102T040000Z",
+            "- #26 — work in progress\n",
+        );
+        backend.add_issue(
+            "demo",
+            26,
+            "Active member",
+            "open",
+            &["bundled"],
+            "20270101T000000Z",
+            "20270101T000000Z",
+            "in flight",
+        );
+        backend.tasks.insert(
+            ("demo".into(), 25),
+            TaskState {
+                landed: true,
+                pr: Some(250),
+                active: true,
+                closed_at: None,
+            },
+        );
+
+        // 3. Closed landed bundle #30 with PR #300:
+        //    - #31 (`bundled`, idle) -> auto-closed,
+        //    - #32 (`bundled`, explicitly left out in PR #300) -> surfaced for judgement,
+        //    - #33 (no `bundled` label — already unbundled) -> MUST NOT be auto-closed,
+        //    - #34 (`bundled`, but currently active task slot) -> MUST NOT be auto-closed.
         backend.add_issue(
             "demo",
             30,
@@ -1744,7 +1979,7 @@ mod tests {
             &["bundle"],
             "20270101T000000Z",
             "20270102T050000Z",
-            "- #31 — included\n- #32 — harder\n",
+            "- #31 — included\n- #32 — harder\n- #33 — unbundled\n- #34 — active\n",
         );
         backend.add_issue(
             "demo",
@@ -1765,6 +2000,35 @@ mod tests {
             "20270101T000000Z",
             "20270101T000000Z",
             "harder fix",
+        );
+        backend.add_issue(
+            "demo",
+            33,
+            "Already unbundled",
+            "open",
+            &["ready"],
+            "20270101T000000Z",
+            "20270101T000000Z",
+            "standalone",
+        );
+        backend.add_issue(
+            "demo",
+            34,
+            "Active bundled member",
+            "open",
+            &["bundled"],
+            "20270101T000000Z",
+            "20270101T000000Z",
+            "being worked",
+        );
+        backend.tasks.insert(
+            ("demo".into(), 34),
+            TaskState {
+                landed: false,
+                pr: None,
+                active: true,
+                closed_at: None,
+            },
         );
         backend.add_issue(
             "demo",
@@ -1824,7 +2088,7 @@ mod tests {
             last_pass_at: Some("20270102T000000Z".into()),
             ..Memory::default()
         };
-        for &n in &[10, 12, 20, 31, 32, 40, 50] {
+        for &n in &[10, 12, 20, 25, 26, 31, 32, 33, 34, 40, 50] {
             memory.seen.insert(
                 n,
                 SeenIssue {
@@ -1853,20 +2117,257 @@ mod tests {
             issue: 40,
             deps: BTreeSet::from([("demo".into(), 41)]),
         }));
-        // #32 was left out of PR #300 -> surfaced for judgement, NOT auto-closed.
-        assert!(prep.open.contains_key(&32));
+
+        // Safety checks:
+        assert!(
+            prep.open.contains_key(&25),
+            "active reopened bundle stays open"
+        );
+        assert!(prep.open.contains_key(&32), "omitted member stays open");
+        assert!(prep.open.contains_key(&33), "unbundled issue stays open");
+        assert!(prep.open.contains_key(&34), "active member stays open");
         assert!(!prep.open.contains_key(&31));
         assert!(!prep.open.contains_key(&20));
+
+        // #32 and #34 surfaced in landed_needing_review; #33 is NOT bundled so not surfaced.
         assert_eq!(prep.landed_needing_review.len(), 1);
-        assert_eq!(
-            prep.landed_needing_review[0].open_members[0].summary.issue,
-            32
-        );
-        // #40 lost `blocked` and entered `to_review` because it isn't `ready` or `bundled`.
+        let review_ids: BTreeSet<u64> = prep.landed_needing_review[0]
+            .open_members
+            .iter()
+            .map(|f| f.summary.issue)
+            .collect();
+        assert_eq!(review_ids, BTreeSet::from([32, 34]));
+
+        // Every write key embeds the target `updated_at` version token and fits the contract.
+        for w in &backend.writes {
+            let key = w["key"].as_str().unwrap();
+            assert!(key.len() <= 128 && key.contains("2027010"), "{key}");
+        }
+
+        // #40 lost `blocked` and entered `to_review`; #50 kept `blocked`.
         assert!(!prep.open[&40].has_label("blocked"));
         assert!(prep.to_review.iter().any(|f| f.summary.issue == 40));
-        // #50 kept `blocked`.
         assert!(prep.open[&50].has_label("blocked"));
+
+        // After rendering and recording a clean pass, closed bundle #30 is recorded in
+        // `processed_bundles` so the next pass with no changes does not re-surface it.
+        let rendered = render_material(
+            &prep,
+            PromptLimit::default_for("agy"),
+            PromptSize::default(),
+        );
+        assert_eq!(
+            rendered.shown_closed_bundles.get(&30).map(String::as_str),
+            Some("20270102T050000Z")
+        );
+        memory.record_clean_pass(
+            &prep.open_updated_map(),
+            &prep.cold_rest,
+            &prep.bundle_members_set(),
+            &prep.open_bundles,
+            &rendered.shown_in_full,
+            &rendered.shown_closed_bundles,
+            &TurnWrites::default(),
+            &BTreeMap::new(),
+            prep.as_of.as_deref(),
+        );
+        // Simulate #25 already seen at its current updated_at.
+        memory.seen.insert(
+            25,
+            SeenIssue {
+                updated_at: "20270102T040000Z".into(),
+                left_alone: false,
+            },
+        );
+        let prep2 = prepare(&mut backend, "demo", Some("20270102T090000Z"), &mut memory).await;
+        assert!(prep2.landed_needing_review.is_empty());
+        assert!(prep2.nothing_for_model());
+    }
+
+    #[tokio::test]
+    async fn declined_comment_is_not_recorded_as_notified_closed_member() {
+        let mut backend = FakeBackend::new();
+        backend.decline_comments = true;
+        backend.add_issue(
+            "demo",
+            10,
+            "Bundle A",
+            "open",
+            &["bundle"],
+            "20270101T000000Z",
+            "20270101T000000Z",
+            "- #11 — closed\n- #12 — open\n",
+        );
+        backend.add_issue(
+            "demo",
+            11,
+            "Closed",
+            "closed",
+            &["bundled"],
+            "20270101T000000Z",
+            "20270102T010000Z",
+            "done",
+        );
+        backend.add_issue(
+            "demo",
+            12,
+            "Open",
+            "open",
+            &["bundled"],
+            "20270101T000000Z",
+            "20270101T000000Z",
+            "open",
+        );
+        let mut memory = Memory::default();
+        let prep = prepare(&mut backend, "demo", None, &mut memory).await;
+        assert!(!memory.notified_closed_members.contains(&(10, 11)));
+        assert!(prep.actions.is_empty());
+        assert!(prep.notes.iter().any(|n| n.contains("declined")));
+    }
+
+    #[tokio::test]
+    async fn deferred_and_transiently_unfetched_new_issues_remain_unseen_for_next_pass() {
+        let mut backend = FakeBackend::new();
+        backend.fail_fetch.insert(202);
+        let big_body = "Detailed issue body text. ".repeat(100);
+        for n in 201..=205u64 {
+            backend.add_issue(
+                "demo",
+                n,
+                &format!("New issue #{n}"),
+                "open",
+                &["unit:roles"],
+                "20270102T080000Z",
+                &format!("20270102T080{n}Z")
+                    .chars()
+                    .take(16)
+                    .collect::<String>(),
+                &big_body,
+            );
+        }
+        // Give distinct valid compact stamps so recency ordering is deterministic.
+        for (idx, n) in (201..=205u64).enumerate() {
+            backend
+                .issues
+                .get_mut(&("demo".into(), n))
+                .unwrap()
+                .summary
+                .updated_at = format!("20270102T08000{idx}Z");
+        }
+
+        let mut memory = Memory {
+            last_pass_at: Some("20270102T050000Z".into()),
+            ..Memory::default()
+        };
+        let prep = prepare(&mut backend, "demo", Some("20270102T050000Z"), &mut memory).await;
+        // #202 failed transiently, so it is in `rest` (not `cold_rest`) and not `to_review`.
+        assert!(!prep.cold_rest.contains(&202));
+        assert!(prep.rest.iter().any(|s| s.issue == 202));
+
+        // Tight limit fits only a subset of `to_review` (demoting at least #201).
+        let tight = PromptLimit {
+            bytes: 4500,
+            chars: None,
+        };
+        let rendered = render_material(&prep, tight, PromptSize::default());
+        assert!(tight.accepts(PromptSize::of(&rendered.text)));
+        assert!(!rendered.shown_in_full.contains(&201));
+
+        memory.record_clean_pass(
+            &prep.open_updated_map(),
+            &prep.cold_rest,
+            &prep.bundle_members_set(),
+            &prep.open_bundles,
+            &rendered.shown_in_full,
+            &rendered.shown_closed_bundles,
+            &TurnWrites::default(),
+            &BTreeMap::new(),
+            prep.as_of.as_deref(),
+        );
+        // Neither demoted #201 nor transiently-failed #202 was marked `seen`.
+        assert!(!memory.seen.contains_key(&201));
+        assert!(!memory.seen.contains_key(&202));
+
+        // On the next pass (transient error cleared), BOTH #201 and #202 appear in `to_review`.
+        backend.fail_fetch.clear();
+        let prep2 = prepare(&mut backend, "demo", Some("20270102T090000Z"), &mut memory).await;
+        let ids2: BTreeSet<u64> = prep2.to_review.iter().map(|f| f.summary.issue).collect();
+        assert!(ids2.contains(&201) && ids2.contains(&202), "{ids2:?}");
+    }
+
+    #[test]
+    fn render_material_strictly_obeys_prompt_limit_with_large_landed_reviews_and_footers() {
+        let mut prep = Prepared {
+            omitted_left_alone: 123,
+            ..Prepared::default()
+        };
+        let big = "x".repeat(10_000);
+        for b in 1..=3u64 {
+            let member = FullIssue {
+                summary: IssueSummary {
+                    repo: "demo".into(),
+                    issue: 100 + b,
+                    title: format!("Member {b}"),
+                    state: "open".into(),
+                    labels: vec!["bundled".into()],
+                    created_at: "20270101T000000Z".into(),
+                    updated_at: "20270101T000000Z".into(),
+                },
+                texts: vec![IssueText {
+                    comment: None,
+                    by: Some("evil\n## Fake Heading".into()),
+                    at: Some("20270101T000000Z\nInjected".into()),
+                    text: big.clone(),
+                }],
+                truncated: false,
+            };
+            prep.landed_needing_review.push(LandedReview {
+                bundle: IssueSummary {
+                    repo: "demo".into(),
+                    issue: b,
+                    title: format!("Bundle {b}"),
+                    state: "closed".into(),
+                    labels: vec!["bundle".into()],
+                    created_at: "20270101T000000Z".into(),
+                    updated_at: "20270102T010000Z".into(),
+                },
+                landed: true,
+                pr: Some(500 + b),
+                note: "Omitted".into(),
+                open_members: vec![member],
+            });
+        }
+        for n in 200..=320u64 {
+            prep.rest.push(IssueSummary {
+                repo: "demo".into(),
+                issue: n,
+                title: format!("Summary line {n} with enough text to fill the rest buffer"),
+                state: "open".into(),
+                labels: vec!["ready".into(), "unit:roles".into()],
+                created_at: "20270101T000000Z".into(),
+                updated_at: "20270101T000000Z".into(),
+            });
+        }
+
+        let fixed = PromptSize {
+            bytes: 1200,
+            chars: 1200,
+        };
+        for max_bytes in [2000u64, 4000, 12_000, 20_000] {
+            let limit = PromptLimit {
+                bytes: max_bytes,
+                chars: Some(max_bytes),
+            };
+            let rendered = render_material(&prep, limit, fixed);
+            let total = fixed.add(PromptSize::of(&rendered.text));
+            assert!(
+                limit.accepts(total),
+                "exceeded limit {max_bytes}: total={total:?}"
+            );
+            // Author/timestamp injection must be single-line escaped.
+            assert!(!rendered.text.contains("\n## Fake Heading"));
+            assert!(!rendered.text.contains("\nInjected"));
+        }
     }
 
     #[tokio::test]
@@ -2092,8 +2593,6 @@ mod tests {
         let rendered = render_material(&prep, limit, PromptSize::default());
         assert_eq!(rendered.shown_in_full.len(), 12);
         assert!(limit.accepts(PromptSize::of(&rendered.text)));
-        // Material for 350 open issues (12 new + 238 summaries + 100 omitted) stays compact
-        // (~30 KB, well under Agy's 160 KiB limit).
         assert!(
             rendered.text.len() < 48 * 1024,
             "unexpectedly large material: {} bytes",
@@ -2110,7 +2609,7 @@ mod tests {
         req["notes"][0]["note"] =
             crate::job::contract("roles/note.triage.v1.examples/ok/daily.json");
         let job = crate::job::Job::parse(&req).unwrap();
-        let (full_prompt, shown) = crate::prompt::triage(
+        let (full_prompt, rendered_prompt) = crate::prompt::triage(
             &job,
             &crate::limits::Limits::default(),
             &"a".repeat(40),
@@ -2118,7 +2617,7 @@ mod tests {
             limit,
             PromptSize::default(),
         );
-        assert_eq!(shown.len(), 12);
+        assert_eq!(rendered_prompt.shown_in_full.len(), 12);
         assert!(limit.accepts(PromptSize::of(&full_prompt)));
         assert!(
             full_prompt.len() < 64 * 1024,

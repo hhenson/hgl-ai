@@ -576,9 +576,10 @@ that command as `way_out`.
 
 `hgl-ai test speed [UNIT] [--platform PLATFORM]` summarizes measured durations (`count`,
 `median_ms`, `p90_ms`, `max_ms`, `hosts`, and per-step `steps` timings) of passed runs that
-were neither reused nor replaced, grouped by `<repo>/<unit>/<platform>-<arch>`. Only passing
-steps with a recorded `wall_ms` count toward per-step timings; runs or steps without `wall_ms`
-are omitted rather than counted as zero.
+were neither reused nor replaced, grouped by `<repo>/<unit>/<platform>-<arch>`. Only executed
+passing steps with a recorded `wall_ms` count toward per-step timings; partial retries are
+omitted from whole-run timings, and runs or steps without `wall_ms` are omitted rather than
+counted as zero.
 
 `hgl-ai test flakes [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--step STEP] [--limit N]`
 shows how often each step passed only on a later attempt in the last seven days: repository,
@@ -761,8 +762,9 @@ run record lists each resource with its key when taken or its reason when missin
 
 ## Reusing test output on one host
 
-On Linux and macOS, opt in by setting a step environment value to
-`$HGL_AI_REUSE_DIR` or `${HGL_AI_REUSE_DIR}` in `tests.toml`.
+On Linux and macOS, opt in by setting an environment value in `tests.toml`
+(top-level `[env]` or a step's `env`) to `$HGL_AI_REUSE_DIR` or
+`${HGL_AI_REUSE_DIR}`. Where reuse is unavailable, the variable is omitted.
 
 ```toml
 [[step]]

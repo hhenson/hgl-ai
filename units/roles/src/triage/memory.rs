@@ -121,6 +121,16 @@ impl TurnWrites {
     }
 }
 
+/// Return the newest compact UTC timestamp among `a`, `b`, and `c`.
+fn newest_stamp(a: Option<&str>, b: Option<&str>, c: Option<&str>) -> Option<String> {
+    [a, b, c]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .max()
+        .map(str::to_owned)
+}
+
 impl Memory {
     pub fn path(env: &Env, repo: &str) -> Result<PathBuf> {
         let token = key_token(repo).map_err(anyhow::Error::msg)?;
@@ -208,14 +218,18 @@ impl Memory {
         }
     }
 
-    /// Update `seen` and `last_pass_at` after a clean pass finishes.
+    /// Update `seen`, `processed_bundles`, and `last_pass_at` after a clean pass finishes.
     ///
     /// - `open_updated`: map of every open issue (after pre-pass mechanical closures) to its
     ///   pre-pass `updated_at`.
+    /// - `cold_rest`: cold-start pre-`since` issues that were intentionally shown only as one
+    ///   line each (never issues demoted due to `PromptLimit` or transient fetch errors).
     /// - `bundle_members`: set of open issues that are members of an open bundle.
     /// - `open_bundles`: set of open bundle issue numbers.
     /// - `shown_in_full`: open issues whose full text was actually included in the prompt.
-    /// - `writes`: forge writes made by the model during the turn.
+    /// - `surfaced_closed_bundles`: closed bundles whose open members were shown in the prompt
+    ///   for judgement (recorded in `processed_bundles` once the pass finishes cleanly).
+    /// - `writes`: forge writes made by the model (and pre-pass automatic edits) during the turn.
     /// - `refreshed`: post-pass `updated_at` values fetched from the forge copy for issues
     ///   written or created during the turn.
     /// - `as_of`: forge `as_of` stamp of this pass.
@@ -223,9 +237,11 @@ impl Memory {
     pub fn record_clean_pass(
         &mut self,
         open_updated: &BTreeMap<u64, String>,
+        cold_rest: &BTreeSet<u64>,
         bundle_members: &BTreeSet<u64>,
         open_bundles: &BTreeSet<u64>,
         shown_in_full: &BTreeSet<u64>,
+        surfaced_closed_bundles: &BTreeMap<u64, String>,
         writes: &TurnWrites,
         refreshed: &BTreeMap<u64, String>,
         as_of: Option<&str>,
@@ -234,6 +250,9 @@ impl Memory {
             && !as_of.is_empty()
         {
             self.last_pass_at = Some(as_of.to_owned());
+        }
+        for (&bundle, updated_at) in surfaced_closed_bundles {
+            self.processed_bundles.insert(bundle, updated_at.clone());
         }
         let mut live: BTreeSet<u64> = open_updated
             .keys()
@@ -247,11 +266,12 @@ impl Memory {
                 continue;
             }
             let touched = writes.touched.contains(&issue);
-            let best_updated = refreshed
-                .get(&issue)
-                .or_else(|| writes.comment_at.get(&issue))
-                .cloned()
-                .unwrap_or_else(|| pre_updated.clone());
+            let best_updated = newest_stamp(
+                Some(pre_updated.as_str()),
+                refreshed.get(&issue).map(String::as_str),
+                writes.comment_at.get(&issue).map(String::as_str),
+            )
+            .unwrap_or_else(|| pre_updated.clone());
             if shown_in_full.contains(&issue) {
                 let left_alone =
                     !touched && !open_bundles.contains(&issue) && !bundle_members.contains(&issue);
@@ -274,10 +294,11 @@ impl Memory {
                         left_alone: false,
                     },
                 );
-            } else {
-                // Cold-start issue that was shown as a one-line summary (older than `since`).
-                // Record it as seen (not left_alone) so it stays in the one-line index until
-                // it changes.
+            } else if cold_rest.contains(&issue) {
+                // Cold-start pre-`since` issue intentionally summarized in one line: record
+                // as unchanged (not left_alone) so it stays in the one-line index until it
+                // changes. Issues demoted by PromptLimit or transient fetch failures are NOT
+                // in `cold_rest` and therefore remain unseen for the next pass.
                 self.seen.entry(issue).or_insert_with(|| SeenIssue {
                     updated_at: pre_updated.clone(),
                     left_alone: false,
@@ -290,14 +311,15 @@ impl Memory {
                 continue;
             }
             live.insert(created);
-            if let Some(updated) = refreshed
-                .get(&created)
-                .or_else(|| writes.comment_at.get(&created))
-            {
+            if let Some(updated) = newest_stamp(
+                None,
+                refreshed.get(&created).map(String::as_str),
+                writes.comment_at.get(&created).map(String::as_str),
+            ) {
                 self.seen.insert(
                     created,
                     SeenIssue {
-                        updated_at: updated.clone(),
+                        updated_at: updated,
                         left_alone: false,
                     },
                 );
@@ -360,20 +382,24 @@ mod tests {
     }
 
     #[test]
-    fn clean_pass_remembers_left_alone_issues_and_updates_touched_ones() {
+    fn clean_pass_remembers_left_alone_issues_leaves_deferred_unseen_and_picks_newest_stamp() {
         let mut mem = Memory::default();
         let open = BTreeMap::from([
             (1, "20270102T010000Z".into()),
             (2, "20270102T020000Z".into()),
             (3, "20270102T030000Z".into()),
             (4, "20270101T000000Z".into()),
+            (6, "20270102T040000Z".into()), // deferred (not in shown_in_full or cold_rest)
         ]);
+        let cold_rest = BTreeSet::from([4]);
         let shown = BTreeSet::from([1, 2, 3]);
+        let surfaced = BTreeMap::from([(30, "20270102T050000Z".into())]);
         let writes = TurnWrites {
             touched: BTreeSet::from([2]),
             closed: BTreeSet::from([3]),
             created: BTreeSet::from([5]),
-            comment_at: BTreeMap::new(),
+            // Newer than stale `refreshed` below (e.g. forge copy lagged behind write).
+            comment_at: BTreeMap::from([(2, "20270102T050900Z".into())]),
         };
         let refreshed = BTreeMap::from([
             (2, "20270102T050500Z".into()),
@@ -382,9 +408,11 @@ mod tests {
 
         mem.record_clean_pass(
             &open,
+            &cold_rest,
             &BTreeSet::new(),
             &BTreeSet::new(),
             &shown,
+            &surfaced,
             &writes,
             &refreshed,
             Some("20270102T050000Z"),
@@ -394,20 +422,27 @@ mod tests {
         // #1 was shown in full and untouched -> left_alone = true.
         assert!(mem.is_left_alone(1, "20270102T010000Z"));
         assert!(!mem.is_left_alone(1, "20270102T060000Z"));
-        // #2 was touched -> updated_at refreshed, left_alone = false.
+        // #2 takes the maximum across pre_updated, refreshed, and comment_at.
         assert_eq!(
             mem.seen.get(&2),
             Some(&SeenIssue {
-                updated_at: "20270102T050500Z".into(),
+                updated_at: "20270102T050900Z".into(),
                 left_alone: false,
             })
         );
         // #3 was closed -> pruned.
         assert!(!mem.seen.contains_key(&3));
-        // #4 was only in the one-line summary -> recorded as unchanged, not left_alone.
+        // #4 was cold_rest -> recorded as unchanged, not left_alone.
         assert!(mem.is_unchanged(4, "20270101T000000Z"));
         assert!(!mem.is_left_alone(4, "20270101T000000Z"));
-        // #5 was newly created by triage -> recorded with refreshed stamp.
+        // #5 was newly created -> recorded with refreshed stamp.
         assert!(mem.is_unchanged(5, "20270102T050600Z"));
+        // #6 was deferred/unfetched -> NOT marked seen so the next pass will show it in full.
+        assert!(!mem.seen.contains_key(&6));
+        // Surfaced closed bundle #30 recorded as processed.
+        assert_eq!(
+            mem.processed_bundles.get(&30).map(String::as_str),
+            Some("20270102T050000Z")
+        );
     }
 }

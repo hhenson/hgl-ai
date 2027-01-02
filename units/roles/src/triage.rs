@@ -10,7 +10,7 @@ mod parse;
 mod prepare;
 
 pub use memory::{Memory, TurnWrites};
-pub use prepare::{Prepared, render_material};
+pub use prepare::{Prepared, RenderedMaterial, render_material};
 
 use crate::{
     Env, Git,
@@ -146,7 +146,9 @@ pub fn record_model_write(j: &Job, body: &Value, reply_line: &[u8]) {
             }
         }
         "post_comment" => {
-            if let Some(n) = body["number"].as_u64().filter(|n| *n > 0) {
+            if ok["value"]["outcome"] == "posted"
+                && let Some(n) = body["number"].as_u64().filter(|n| *n > 0)
+            {
                 writes.touched.insert(n);
                 if let Some(at) = ok["value"]["created_at"]
                     .as_str()
@@ -284,9 +286,11 @@ pub async fn turn(
         };
         memory.record_clean_pass(
             &prepared.open_updated_map(),
+            &prepared.cold_rest,
             &prepared.bundle_members_set(),
             &prepared.open_bundles,
             &BTreeSet::new(),
+            &BTreeMap::new(),
             &auto_writes,
             &refreshed,
             prepared.as_of.as_deref(),
@@ -308,7 +312,7 @@ pub async fn turn(
     let limit = prompt_limit(env, &j.binding.runtime)
         .unwrap_or_else(|_| PromptLimit::default_for(&j.binding.runtime));
     let base_text = prompt::start(&base);
-    let (triage_prompt, shown_in_full) = prompt::triage(
+    let (triage_prompt, rendered) = prompt::triage(
         j,
         &Limits::read(env),
         &commit,
@@ -349,9 +353,11 @@ pub async fn turn(
                 };
                 memory.record_clean_pass(
                     &prepared.open_updated_map(),
+                    &prepared.cold_rest,
                     &prepared.bundle_members_set(),
                     &prepared.open_bundles,
-                    &shown_in_full,
+                    &rendered.shown_in_full,
+                    &rendered.shown_closed_bundles,
                     &writes,
                     &refreshed,
                     prepared.as_of.as_deref(),
@@ -632,7 +638,12 @@ mod tests {
             &json!({"op":"create_issue","repo":"demo","title":"Bundle","body":"- #10"}),
             done(json!({"op":"create_issue","key":"k4","number":99,"created":true})).as_bytes(),
         );
-        // Refused writes are not recorded.
+        // Declined comments and refused writes are not recorded.
+        record_model_write(
+            &j,
+            &json!({"op":"post_comment","repo":"demo","number":14,"body":"nope"}),
+            done(json!({"op":"post_comment","key":"k5","outcome":"declined"})).as_bytes(),
+        );
         record_model_write(
             &j,
             &json!({"op":"close_issue","repo":"demo","number":13,"comment":"bad"}),

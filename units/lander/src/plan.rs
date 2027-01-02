@@ -103,6 +103,23 @@ pub(crate) enum OwnDir {
     Reviewed,
 }
 
+/// Which directory holds `unit`'s build recipe on `main`. Only areas (`kit`,
+/// `contracts`) and missing units of the configured judge repository fall back
+/// to a reviewed plan under `units/builder/plans/<repo>/<unit>/`.
+pub(crate) fn own_dir(unit: &str, has_unit: bool, has_lib: bool, judge: bool) -> OwnDir {
+    if is_area(unit) {
+        OwnDir::Reviewed
+    } else if has_unit {
+        OwnDir::Unit
+    } else if has_lib {
+        OwnDir::Lib
+    } else if judge && unit != REPOSITORY {
+        OwnDir::Reviewed
+    } else {
+        OwnDir::Unit
+    }
+}
+
 /// The directory of a target's build recipe on `main`, which is the root for
 /// [REPOSITORY].
 pub(crate) fn recipe_dir_in(repo: &str, unit: &str, own: OwnDir) -> String {

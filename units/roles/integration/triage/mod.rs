@@ -7,9 +7,23 @@ use super::*;
 use std::{
     io::BufReader,
     net::TcpListener,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
 };
+
+struct Done {
+    ended: Arc<AtomicBool>,
+    _wake: Wake,
+}
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+}
 
 pub const PLAIN: [&str; 3] = ["--request", "request", "--json"];
 const COUNT: &str = "1 bundle, 4 members, 2 closed, 3 left alone.\n";
@@ -52,14 +66,21 @@ pub fn answer_prepass(bridge: &TcpListener) {
 }
 
 /// Serve `doc.rules`, `doc.state.task.*`, `req.forge.find`, and `req.forge.write` on a played
-/// bridge listener until a bare wake connection closes it.
-fn serve_triage(listener: &TcpListener, mut handle: impl FnMut(&Value) -> Value) {
+/// bridge listener until `ended` is set and a wake connection closes it (hgl-ai#6134).
+fn serve_triage(
+    listener: &TcpListener,
+    ended: &AtomicBool,
+    mut handle: impl FnMut(&Value) -> Value,
+) {
     loop {
         let (mut stream, _) = listener.accept().unwrap();
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line).unwrap();
         if line.is_empty() {
-            return;
+            if ended.load(Ordering::SeqCst) {
+                return;
+            }
+            continue;
         }
         let request: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(request["token"], TOKEN);
@@ -210,9 +231,14 @@ impl Fixture {
     ) -> Value {
         let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = bridge.local_addr().unwrap();
+        let ended = Arc::new(AtomicBool::new(false));
+        let flag = ended.clone();
         thread::scope(|s| {
-            s.spawn(|| serve_triage(&bridge, handle));
-            let _wake = Wake(address);
+            s.spawn(|| serve_triage(&bridge, &flag, handle));
+            let _done = Done {
+                ended,
+                _wake: Wake(address),
+            };
             turn(self.bridged(req, &bridge, &PLAIN))
         })
     }
