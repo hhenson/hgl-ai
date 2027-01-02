@@ -766,7 +766,7 @@ from that program too. Before all else roles opens its own file. macOS has that 
 alone: where another program took the place since the start, roles starts that one in its
 stead. For the run it copies the file into a directory of the turn in `TMPDIR`, which the run
 can read and not write, and names the copy in `HGL_AI_ROLES_CLIENT`. The front, `hgl-ai` of
-unit `cli`, starts that for the groups of this unit. The directory goes when the run ends. A role
+unit `cli`, starts that for the groups of this unit (hgl-ai#8638). The directory goes when the run ends. A role
 that is killed leaves it, as it does its other temporary files. The next turn has the new
 program.
 
