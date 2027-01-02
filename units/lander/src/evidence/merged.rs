@@ -95,7 +95,7 @@ async fn diff(ws: &GitWorkspace, base: &str, head: &str) -> Result<String> {
 
 // The source must have been observed by the receiver. It may have missed
 // intermediate pushes, but every visit it did observe must be on this path.
-fn bounds(asked: &Asked, path: &[&str]) -> Option<(u64, u64)> {
+pub(super) fn bounds(asked: &Asked, path: &[&str]) -> Option<(u64, u64)> {
     let (head, after) = asked.trail.last()?;
     if head != path[0] || *after != asked.after {
         return None;
@@ -116,7 +116,7 @@ fn bounds(asked: &Asked, path: &[&str]) -> Option<(u64, u64)> {
     None
 }
 
-async fn unchanged(
+pub(super) async fn unchanged(
     ws: &GitWorkspace,
     path: &[&str],
     target: &str,
@@ -147,7 +147,7 @@ async fn unchanged(
 // The coordinator keeps findings across earlier heads even though only one
 // visit supplies clean credit. Include the whole checkout history of each
 // disputed head so reviews can recognize revoked answers and redeliveries.
-fn other_finding<'a>(
+pub(super) fn other_finding<'a>(
     t: Target<'_>,
     source: &str,
     events: &[&'a Message],

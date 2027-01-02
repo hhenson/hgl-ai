@@ -7,6 +7,7 @@
 //! stops there (comment 90777, point 1) unless the document lists `unknown` for `class` or
 //! `risk`.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use hgl_ai_kit::Seat;
@@ -17,7 +18,7 @@ use crate::review_policy::{Path, Policy, PolicyDoc, Rule, When, glob};
 
 pub mod need;
 mod search;
-mod show;
+pub(crate) mod show;
 
 use need::{At, accepts};
 use search::{Found, Search};
@@ -61,6 +62,9 @@ pub struct Taken {
     pub model: String,
     pub proof: Proof,
     pub carry: Carry,
+    /// As [`Receipt::mended`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mended: Option<String>,
 }
 
 /// A receipt that took no stage, and the first fact it failed on.
@@ -139,6 +143,14 @@ impl Judgement {
 
     pub fn holds(&self) -> bool {
         matches!(self.outcome, Outcome::Holds { .. })
+    }
+
+    /// The earlier head whose review holds here, its small findings mended since.
+    pub(crate) fn mended(&self) -> Option<&str> {
+        let Outcome::Holds { stages, .. } = &self.outcome else {
+            return None;
+        };
+        stages.iter().find_map(|t| t.mended.as_deref())
     }
 
     /// Whether the stage that is missing refuses the families that wrote the change.
@@ -241,6 +253,25 @@ pub(crate) fn judge_with(
 
 static NONE: BTreeSet<u64> = BTreeSet::new();
 
+/// The receipts that count. Those of an earlier head that the author mended since count as
+/// clean where the policy asks for no second review after their findings, and else not at
+/// all, as without that setting.
+fn counted<'r>(policy: &Policy, change: &Change, receipts: &'r [Receipt]) -> Cow<'r, [Receipt]> {
+    if receipts.iter().all(|r| r.mended.is_none()) {
+        return Cow::Borrowed(receipts);
+    }
+    let (mut mended, mut here): (Vec<_>, Vec<_>) =
+        receipts.iter().cloned().partition(|r| r.mended.is_some());
+    if policy.settles(&change.risk, &mended) {
+        for r in &mut mended {
+            r.verdict = "clean".into();
+        }
+        here.extend(mended);
+        here.sort_by_key(|r| r.seq);
+    }
+    Cow::Owned(here)
+}
+
 /// [`judge_with`], where the receipts at the EVT places `early` cannot take the last
 /// stage of a path: their review began before the designer's read of a contract
 /// change ended (#2693). The policy knows nothing of that read.
@@ -279,6 +310,7 @@ pub(crate) fn judge_early(
             outcome: Outcome::Unreadable("invalid rules revision or review rows".into()),
         };
     }
+    let receipts = &*counted(parsed, change, receipts);
     let change = Normal {
         early,
         ..Normal::of(change, receipts)
@@ -513,6 +545,7 @@ fn judge_rule(
                                 model: r.model.clone(),
                                 proof: kind,
                                 carry: r.carry,
+                                mended: r.mended.clone(),
                             })
                         })
                         .collect(),

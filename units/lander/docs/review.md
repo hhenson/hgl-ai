@@ -93,6 +93,22 @@ coordinator asks for reviews by the same value.
 - Where the tier is unknown, the review is required.
 - The saved attempt names the waiver. A lander from before #3267 does not start on it.
 
+### A review whose findings are small
+
+After findings whose worst (`worst` of the receipt, `P1` where it says none) is not in
+`review.repeat_after` of the rules (`["P1"]` where absent), the author's next head needs no
+second review (#9094). The reviews of the last reviewed head then count as clean here, and
+line 2 says `reviewed at HEAD, small points mended since`. Builds and tests are needed as ever.
+
+- All that came since are commits in turns of the task's author, at least one that is no
+  merge, and merges of main that Git makes again and that leave the change as it was. With
+  such a merge the stage has to take the carry `merge`. The receiver saw each of these
+  heads, without a return.
+- Each finding came before the author's push. One at the new head needs its own answer.
+- The last stage still has to be asked for after the designer's read, where that is needed.
+- Read again all the same: a change below `contracts/`, and a task labelled `risk:sensitive`
+  or with no known risk.
+
 ### A step left out
 
 For the unit `repository` alone (#3548, #3594). The gate is asked with `full: false`,

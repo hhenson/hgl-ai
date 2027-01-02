@@ -33,6 +33,12 @@ fn unknown(what: &str, why: &str, limits: &Limits) -> String {
     format!("{what} not known ({})", limits.reason(why))
 }
 
+/// What the review line says of a review at `head`, an earlier one.
+pub(crate) fn mended(head: &str) -> String {
+    let head = head.get(..12).unwrap_or(head);
+    format!("reviewed at {head}, small points mended since")
+}
+
 impl Cause {
     /// The cause as text, for a receipt that `accepts` refuses.
     pub(super) fn shown(&self, accepts: &Accepts, limits: &Limits) -> String {
@@ -154,6 +160,9 @@ impl fmt::Display for Shown<'_> {
                     )?;
                     if t.carry != Carry::Exact {
                         write!(f, ", {}", t.carry.as_str())?;
+                    }
+                    if let Some(head) = &t.mended {
+                        write!(f, ", {}", mended(head))?;
                     }
                     f.write_str(")")?;
                 }

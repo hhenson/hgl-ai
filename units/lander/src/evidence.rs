@@ -1,12 +1,13 @@
 //! One fact per original authenticated EVT place (#2630). No routed copies.
 pub(crate) mod carry;
 pub use carry::main_carries;
+pub(crate) mod mended;
 pub(crate) mod merged;
 mod writers;
 pub use writers::Writers;
 
 use crate::git::full_head;
-use crate::review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt};
+use crate::review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt, Worst};
 use crate::review_judge::{Judgement, Limits, Outcome, Refusal};
 use crate::review_policy::PolicyDoc;
 use crate::standing::fails;
@@ -938,6 +939,12 @@ impl<'a> Checked<'a> {
                 (false, _) => Fact::Unknown("unauthenticated receipt".into()),
             };
             let reviewed = text("main");
+            // What a receipt that is not authenticated says of itself is not believed.
+            let worst = match (result.is_ok(), b["worst"].as_str()) {
+                (true, Some("P2")) => Worst::P2,
+                (true, Some("P3")) => Worst::P3,
+                _ => Worst::P1,
+            };
             receipts.push(Receipt {
                 seq: m.place.seq,
                 seat: result.unwrap_or_default(),
@@ -959,6 +966,8 @@ impl<'a> Checked<'a> {
                 } else {
                     Carry::Exact
                 },
+                worst,
+                mended: None,
             });
         }
         let change = Change {

@@ -107,12 +107,19 @@ pub(crate) struct Chain<'a> {
     root: Option<&'a str>,
     // Where turns off the line ended as they started. Each must be on main.
     idle: BTreeSet<&'a str>,
+    // From the end of each turn of the author that moved the head to its start.
+    author: BTreeMap<&'a str, &'a str>,
 }
 
 impl<'a> Chain<'a> {
     /// The heads besides the target's that `prove` asks `on_main` about.
     pub fn bases(&self) -> impl Iterator<Item = &'a str> {
         self.root.into_iter().chain(self.idle.iter().copied())
+    }
+
+    /// The steps of the task's author alone, from each head to the one before it.
+    pub fn author(&self) -> &BTreeMap<&'a str, &'a str> {
+        &self.author
     }
 
     pub fn prove(self, t: &Target<'_>, on_main: impl Fn(&str) -> bool) -> Result<Writers, String> {
@@ -283,6 +290,7 @@ impl Writers {
             .min_by_key(|m| m.place.seq)
             .map(|m| &m.body["id"]);
         let mut carried = None;
+        let mut author = BTreeMap::new();
         for m in ends {
             let b = &m.body;
             let reported = b["end_head"].as_str();
@@ -344,6 +352,9 @@ impl Writers {
             // Independence covers every completed write-capable turn, even
             // when it leaves no new commit to traverse (#2658).
             let seat = writer(m, t).ok_or(end)?;
+            if start != end && matches!(&seat, Seat::Worker { role, .. } if role == "impl") {
+                author.insert(end, start);
+            }
             writers.seats.insert(seat.key().map_err(|_| end)?);
             if b["role"] != "pin-updater" {
                 writers.families.insert(
@@ -411,6 +422,7 @@ impl Writers {
             writers,
             root: (carried != Some(at)).then_some(at),
             idle,
+            author,
         })
     }
 }

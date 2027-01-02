@@ -249,6 +249,10 @@ impl Record {
             );
             let mut stage = serde_json::to_value(t)?;
             stage["seat"] = json!(seat);
+            // The contract of the event has no such field.
+            if let Some(stage) = stage.as_object_mut() {
+                stage.remove("mended");
+            }
             taken.push(stage);
         }
         Ok(Some(json!({
@@ -407,6 +411,8 @@ mod tests {
             model: model.into(),
             proof: Proof::Bridge,
             carry: Carry::Exact,
+            // The event does not say it.
+            mended: Some("b".repeat(40)),
         };
         let head = expected.env.about.as_ref().unwrap().head.clone().unwrap();
         let mut record = Record {

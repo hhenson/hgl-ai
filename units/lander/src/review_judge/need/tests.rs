@@ -104,6 +104,8 @@ fn receipt(seq: u64, seat: &str, family: &str, model: &str) -> Receipt {
         },
         main: MainFact::Current,
         carry: Carry::Exact,
+        worst: Default::default(),
+        mended: None,
     }
 }
 
