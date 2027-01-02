@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::Clock;
 use crate::hub::memory::MemoryHub;
 
 fn at(seconds: i64) -> Time {
@@ -178,6 +179,7 @@ fn overdue_distinguishes_missing_late_and_old() {
         item: Item::Pass {
             repo: "demo".into(),
         },
+        on: "landing".into(),
         since: at(0),
         until: at(50),
         ..fixture(task())
@@ -193,7 +195,7 @@ fn overdue_distinguishes_missing_late_and_old() {
         pr: 40,
     };
     let open = [old.item.clone(), late.item.clone(), missing.clone()];
-    assert!(overdue(&open, &[fresh], &limits, at(61)).is_empty());
+    assert!(overdue(&[fresh.item.clone()], &[fresh], &limits, at(61)).is_empty());
     assert_eq!(
         overdue(&open, &[old.clone(), late.clone()], &limits, at(101)),
         [

@@ -415,6 +415,7 @@ mod tests {
     use tokio::time::advance;
 
     use super::*;
+    use crate::Clock;
     use crate::hub::Hub;
     use crate::hub::memory::{MemoryClient, MemoryHub};
 

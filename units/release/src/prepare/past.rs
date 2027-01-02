@@ -349,7 +349,7 @@ impl Preparer {
             Ok(at) => at,
             Err(e) => return Ok(Inspection::Unchecked(Some(e))),
         };
-        let cut = doc.value["commit"].as_str();
+        let cut = run::commit_of(&doc.value);
         if let Some(at) = at
             && cut.is_none_or(|cut| cut == at)
         {
