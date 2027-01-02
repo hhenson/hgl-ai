@@ -708,7 +708,7 @@ struct Pair {
     reading: hgl_ai_kit::hub::memory::Gate,
 }
 
-async fn serving(limit: Duration, number: u64) -> Pair {
+async fn serving(limit: impl Into<Option<Duration>> + Send + 'static, number: u64) -> Pair {
     let (bus, clock) = MemoryHub::scripted();
     bus.only("req.*.health", &["operator"]);
     let c = Ctx {
@@ -734,6 +734,19 @@ async fn serving(limit: Duration, number: u64) -> Pair {
     }
 }
 
+/// Stop the writer beside its registered standby. Gives the request, and the tickets after it.
+async fn ask_to_stop(
+    c: &Ctx,
+    first: &mpsc::UnboundedSender<()>,
+) -> (hgl_ai_kit::Revisions, hgl_ai_kit::Doc) {
+    let mut tickets = c.hub.doc_watch("doc.state.handoff").await.unwrap();
+    let _registered = tickets.try_next().await.unwrap().unwrap();
+    first.unbounded_send(()).unwrap();
+    let asked = tickets.try_next().await.unwrap().unwrap();
+    assert!(asked.value["request"].is_string());
+    (tickets, asked)
+}
+
 async fn renewals(c: &Ctx, clock: &ScriptedClock, rounds: usize) {
     let mut leases = c.hub.doc_watch("doc.state.service").await.unwrap();
     let owner = leases.try_next().await.unwrap().unwrap();
@@ -749,7 +762,7 @@ async fn renewals(c: &Ctx, clock: &ScriptedClock, rounds: usize) {
 
 #[tokio::test]
 async fn a_stop_waits_for_the_reader_and_only_the_successor_takes_the_tail() {
-    let limit = Duration::minutes(3);
+    let limit = Duration::minutes(30);
     let Pair {
         bus,
         clock,
@@ -774,19 +787,19 @@ async fn a_stop_waits_for_the_reader_and_only_the_successor_takes_the_tail() {
         2
     );
     let check = standby.checks(&c).await;
-    assert_eq!(check[0].detail, "standby: reading");
+    let far = "standby: reading, 0 of ";
+    assert!(check[0].detail.starts_with(far), "{}", check[0].detail);
     assert_eq!(check[0].level, hgl_ai_kit::Level::Ok);
-    let mut tickets = c.hub.doc_watch("doc.state.handoff").await.unwrap();
-    let _registered = tickets.try_next().await.unwrap().unwrap();
-    first.unbounded_send(()).unwrap();
-    let asked = tickets.try_next().await.unwrap().unwrap();
-    assert!(asked.value["request"].is_string());
+    let (mut tickets, asked) = ask_to_stop(&c, &first).await;
     // A full lease passes while the reader is behind. The same owner
     // renews throughout the wait.
     renewals(&c, &clock, 2).await;
     assert_eq!(saved::health(&operator).await["level"], "ok");
     let more = deliver(&bus, &c, 102).await;
     assert_eq!(writer(&c).await, original);
+    // It saves meanwhile, so a way back reads only what came since.
+    let mut saves = c.hub.doc_watch("doc.state.picture.head.old").await.unwrap();
+    while saves.try_next().await.unwrap().unwrap().value["through"] != more {}
 
     let drain = bus.gate("create:doc.state.task.demo.105");
     let mut held = issue(105);
@@ -829,6 +842,7 @@ async fn a_stop_waits_for_the_reader_and_only_the_successor_takes_the_tail() {
     assert!(later.iter().all(|&place| place > more), "{later:?}");
     assert_ne!(writer(&c).await, original);
     assert_eq!(get(&c, "event.writer").await["fold"], "new");
+    assert!(usable(&c, "old").await);
     assert_eq!(saved::health(&operator).await["level"], "ok");
     second.unbounded_send(()).unwrap();
     new.await.unwrap().unwrap();
@@ -850,10 +864,7 @@ async fn a_failed_listener_withdraws_before_the_writer_can_accept() {
     let fail = client.fail_requests();
     let standby = tokio::spawn(serve(client, of("new"), limit, futures::stream::pending()));
     reading.reached().await;
-    let mut tickets = c.hub.doc_watch("doc.state.handoff").await.unwrap();
-    let _registered = tickets.try_next().await.unwrap().unwrap();
-    first.unbounded_send(()).unwrap();
-    let _asked = tickets.try_next().await.unwrap().unwrap();
+    let _asked = ask_to_stop(&c, &first).await;
     let ready = bus.gate("put:doc.state.handoff");
     reading.open();
     ready.reached().await;
@@ -892,11 +903,7 @@ async fn a_lost_acceptance_reply_and_listener_failures_do_not_break_transfer() {
     reading.reached().await;
     let release = bus.gate("put:doc.state.service");
     let handoff = "doc.state.handoff";
-    let mut tickets = c.hub.doc_watch(handoff).await.unwrap();
-    let _registered = tickets.try_next().await.unwrap().unwrap();
-    first.unbounded_send(()).unwrap();
-    let asked = tickets.try_next().await.unwrap().unwrap();
-    assert!(asked.value["request"].is_string());
+    let _asked = ask_to_stop(&c, &first).await;
     // With the standby still reading, the writer's next update accepts its reply.
     faults.take_reads();
     faults.lose_answer(handoff);
@@ -945,10 +952,9 @@ async fn standby_up(bus: &MemoryHub, count: usize) {
             == count
     })
     .await;
-    assert_eq!(
-        saved::health(&bus.connect("operator")).await["detail"],
-        "standby: reading"
-    );
+    let check = saved::health(&bus.connect("operator")).await;
+    let detail = check["detail"].as_str().unwrap();
+    assert!(detail.starts_with("standby: reading"), "{detail}");
 }
 
 #[tokio::test]
@@ -974,10 +980,7 @@ async fn a_dead_standby_cannot_retire_the_writer_even_after_the_limit() {
     reading.reached().await;
     second.unbounded_send(()).unwrap();
     new.await.unwrap().unwrap();
-    let mut tickets = c.hub.doc_watch("doc.state.handoff").await.unwrap();
-    let _registered = tickets.try_next().await.unwrap().unwrap();
-    first.unbounded_send(()).unwrap();
-    let asked = tickets.try_next().await.unwrap().unwrap();
+    let (mut tickets, asked) = ask_to_stop(&c, &first).await;
     clock.advance(limit);
     // Even a reply arriving at the deadline cannot retire the writer.
     let mut late = asked.value.clone();
@@ -1312,4 +1315,309 @@ async fn longer_retention_counts_the_whole_standby_replay() {
     assert_eq!(restored, read(1, 1));
     assert_eq!(round(&reader, &new).await, read(1, 0));
     only_pictures(&bus);
+}
+
+#[tokio::test]
+async fn without_a_limit_only_a_standby_that_stands_still_is_given_up() {
+    const PROGRESS: &str = "doc.state.handoff.progress";
+    let Pair {
+        faults,
+        bus,
+        clock,
+        c,
+        first,
+        old,
+        original,
+        reading,
+    } = serving(None, 801).await;
+    // What another standby told before.
+    let progress = json!({"whole":true,"size":1,"phase":9,"done":9,"steps":{"more":[9]}});
+    let other = json!({"next":"another","request":"another","progress":progress});
+    c.hub.doc_create(PROGRESS, other.clone()).await.unwrap();
+    let lost = faults.fail_watch(PROGRESS);
+    let client = Arc::new(bus.connect("state"));
+    let new = tokio::spawn(serve(client, of("new"), None, futures::stream::pending()));
+    reading.reached().await;
+    let (mut tickets, asked) = ask_to_stop(&c, &first).await;
+    // It tells once where it stands, and the two hours begin with that.
+    renewals(&c, &clock, 1).await;
+    let told = get(&c, "handoff.progress").await;
+    assert_eq!(told["next"], asked.value["next"]);
+    assert_eq!(told["request"], asked.value["request"]);
+    assert_eq!(told["progress"]["whole"], true);
+    renewals(&c, &clock, 58).await;
+    // None of this is progress: another's word, a round that began again, and the last word
+    // once more as the watch is opened again.
+    let size = told["progress"]["size"].as_u64().unwrap();
+    let mut again = told.clone();
+    again["progress"]["size"] = json!(size + 1);
+    for word in [other, again, told] {
+        overwrite(&c, "handoff.progress", word).await;
+    }
+    lost.send(()).unwrap();
+    // So the wait ends two hours after the first word, at minute 121.
+    renewals(&c, &clock, 61).await;
+    first.unbounded_send(()).unwrap();
+    deliver(&bus, &c, 802).await;
+    assert_eq!(get(&c, "handoff").await, asked.value);
+    // The second stop is taken up once the first wait has ended, and the writer serves on.
+    renewals(&c, &clock, 1).await;
+    let again = tokio::select! {
+        biased;
+        again = tickets.try_next() => again.unwrap().unwrap(),
+        () = renewals(&c, &clock, 5) => panic!("what is no progress extended the wait"),
+    };
+    assert_ne!(again.value["request"], asked.value["request"]);
+    deliver(&bus, &c, 803).await;
+    assert_eq!(writer(&c).await, original);
+    // In the second wait a whole read had ended both steps, and begins again on a history that
+    // has grown. It is at work in each for two hours and a half, and each minute counts, also
+    // in the step that counts parts and never comes near the number of events.
+    first.unbounded_send(()).unwrap();
+    renewals(&c, &clock, 1).await;
+    let mut word = get(&c, "handoff.progress").await;
+    assert_eq!(word["request"], again.value["request"]);
+    word["progress"]["size"] = json!(1_000_000);
+    word["progress"]["steps"] = json!({"events read":[1_000_000],"parts":[20],"saved":[3]});
+    overwrite(&c, "handoff.progress", word.clone()).await;
+    word["progress"]["size"] = json!(1_010_000);
+    for minute in 1..=300 {
+        let (events, parts) = (minute.min(150) * 60, (minute - 150).max(0));
+        let steps = json!({"events read":[1_000_000 + events],"parts":[20 + parts]});
+        word["progress"]["steps"] = steps;
+        overwrite(&c, "handoff.progress", word.clone()).await;
+        renewals(&c, &clock, 1).await;
+    }
+    // Had the wait ended, the third stop would have asked anew.
+    deliver(&bus, &c, 805).await;
+    assert_eq!(get(&c, "handoff").await, again.value);
+    reading.open();
+    old.await.unwrap().unwrap();
+    deliver(&bus, &c, 804).await;
+    assert_eq!(get(&c, "event.writer").await["fold"], "new");
+    new.abort();
+}
+
+/// `of`, where each turn that it gets takes `turn` of the scripted time. It always waits for
+/// some time itself, and so the time goes on whatever the others do.
+fn passing<T>(
+    clock: ScriptedClock,
+    turn: Duration,
+    of: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    let mut of = Box::pin(of);
+    std::future::poll_fn(move |cx| {
+        clock.advance(turn);
+        of.as_mut().poll(cx)
+    })
+}
+
+/// A writer that has folded `history` events, and the log of a standby's connection, which
+/// has each answer of both.
+struct Long {
+    bus: MemoryHub,
+    clock: ScriptedClock,
+    c: Ctx,
+    first: mpsc::UnboundedSender<()>,
+    old: tokio::task::JoinHandle<anyhow::Result<()>>,
+    counted: Arc<rejection::RejectOnce>,
+    /// The standby's.
+    fold: Projector,
+    log: rejection::Log,
+}
+
+async fn long(history: u64) -> Long {
+    let (bus, clock) = MemoryHub::scripted();
+    bus.only("req.*.health", &["operator"]);
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    for seq in 1..=history {
+        // EVT gave these places, and no longer has the events.
+        bus.remove(&bus.inject("evt.test.filler", Vec::new()));
+        let message = msg(issue(1 + seq % 2_000), seq).to_json();
+        let entry = json!({"message":message,"at":"20261217T000000Z"});
+        let key = format!("doc.state.event.{seq:020}");
+        c.hub.doc_create(&key, entry).await.unwrap();
+    }
+    let counted = rejection::RejectOnce::new(Arc::new(bus.connect("state")));
+    let log = counted.log();
+    let next = paced();
+    counted.tell_answers("new", log.clone(), next.clone());
+    let served = rejection::RejectOnce::new(c.hub.clone());
+    served.tell_answers("old", log.clone(), next.clone());
+    let (first, stop) = mpsc::unbounded();
+    let fold = Projector::saving_as("old", 1_000);
+    let old = tokio::spawn(serve(served, fold, None, stop));
+    deliver(&bus, &c, 1).await;
+    Long {
+        bus,
+        clock,
+        c,
+        first,
+        old,
+        counted,
+        fold: next,
+        log,
+    }
+}
+
+fn paced() -> Projector {
+    Projector::configured(Shown::default(), BesideReads::default())
+}
+
+#[tokio::test]
+async fn the_writer_waits_past_two_hours_for_a_slow_read_that_new_rules_speed_up() {
+    use hgl_ai_kit::{Clock, Hub};
+    let Long {
+        bus,
+        clock,
+        c,
+        first,
+        old,
+        counted,
+        fold,
+        ..
+    } = long(12_000).await;
+    let rules = bus.connect("rules");
+    let name = "doc.rules.rules";
+    // The idle writer still has the rules from before, as only its events make it read them.
+    let slow = json!({"state":{"beside_reads_per_second":1}});
+    let slow = rules.doc_create(name, slow).await.unwrap();
+    let began = clock.now();
+    let standby = serve(
+        counted.clone(),
+        fold.clone(),
+        None,
+        futures::stream::pending(),
+    );
+    let new = tokio::spawn(passing(clock.clone(), Duration::milliseconds(500), standby));
+    let _asked = ask_to_stop(&c, &first).await;
+    clock.until(began + Duration::minutes(130)).await;
+    let read = entries(&counted).len();
+    assert!((7_000..=7_810).contains(&read), "{read}");
+    assert!(!old.is_finished());
+    // Its health has the rule in force and the rate that comes of it.
+    let told = fold.checks(&c).await[0].detail.clone();
+    assert!(told.ends_with("; beside_reads_per_second is 1"), "{told}");
+    assert!(
+        told.contains(", 1.0 a second") || told.contains(", 0.9 a second"),
+        "{told}"
+    );
+    // The same round takes the new pace.
+    let fast = json!({"state":{"beside_reads_per_second":10_000}});
+    rules.doc_update(name, fast, slow).await.unwrap();
+    old.await.unwrap().unwrap();
+    let took = clock.now() - began;
+    assert!(took < Duration::minutes(160), "{took}");
+    deliver(&bus, &c, 2).await;
+    assert_ne!(get(&c, "event.writer").await["fold"], "old");
+    new.abort();
+}
+
+#[tokio::test]
+async fn a_new_fold_of_a_long_history_leaves_at_most_one_round_to_the_takeover() {
+    use hgl_ai_kit::Clock;
+    const HISTORY: u64 = 100_000;
+    let Long {
+        bus,
+        clock,
+        c,
+        first,
+        old,
+        counted,
+        fold,
+        log,
+    } = long(HISTORY).await;
+    let began = clock.now();
+    log.lock().unwrap().clear();
+    let standby = serve(counted.clone(), fold, None, futures::stream::pending());
+    let new = tokio::spawn(passing(clock.clone(), Duration::milliseconds(5), standby));
+    // An event and a question come with each second, whatever the two do.
+    let (feed, time, arrived) = (bus.clone(), clock.clone(), log.clone());
+    let events = tokio::spawn(async move {
+        let mut n = 0;
+        loop {
+            n += 1;
+            time.until(began + Duration::seconds(n)).await;
+            let mut event = issue(1_000 + n as u64 % 50);
+            event["env"]["id"] = json!(format!("second-{n}"));
+            feed.inject("evt.forge.issue", serde_json::to_vec(&event).unwrap());
+            arrived.lock().unwrap().push("arrival".into());
+        }
+    });
+    let (operator, time) = (bus.connect("operator"), clock.clone());
+    let questions = tokio::spawn(async move {
+        let mut n = 0;
+        loop {
+            n += 1;
+            time.until(began + Duration::seconds(n)).await;
+            saved::health(&operator).await;
+        }
+    });
+    let _asked = ask_to_stop(&c, &first).await;
+    // The standby has caught up, and the old one still takes an event and answers before it
+    // accepts that.
+    let ready = bus.gate("put:doc.state.handoff");
+    ready.reached().await;
+    let accept = bus.gate("put:doc.state.handoff");
+    ready.open();
+    accept.reached().await;
+    log.lock().unwrap().push("ready".into());
+    deliver(&bus, &c, 3).await;
+    // Only the old one takes this question.
+    counted.take_requests(false);
+    let told = saved::health(&bus.connect("operator")).await;
+    assert!(
+        told["detail"].as_str().unwrap().starts_with("history read"),
+        "{told}"
+    );
+    counted.take_requests(true);
+    accept.open();
+    old.await.unwrap().unwrap();
+    // Once an event after the change is in, the new one has answered as the writer too.
+    deliver(&bus, &c, 2).await;
+    saved::health(&bus.connect("operator")).await;
+    let took = (clock.now() - began).num_seconds() as usize;
+    events.abort();
+    questions.abort();
+    new.abort();
+
+    let log = std::mem::take(&mut *log.lock().unwrap());
+    let arrivals = |log: &[String]| log.iter().filter(|l| *l == "arrival").count();
+    let places = |log: &[String]| -> Vec<u64> {
+        let keys = log
+            .iter()
+            .filter_map(|l| l.strip_prefix("doc.state.event."));
+        keys.filter_map(|place| place.parse().ok()).collect()
+    };
+    assert!(
+        arrivals(&log).abs_diff(took) <= 1,
+        "{} in {took} s",
+        arrivals(&log)
+    );
+    let head = format!("doc.state.{HEAD}");
+    let writes = bus.writes().into_iter().filter(|w| w.name == head);
+    let through = writes.filter_map(|w| w.value["through"].as_u64()).next();
+    let through = through.expect("a picture saved after the first round");
+    let round = log.iter().position(|l| *l == "new: saved").unwrap();
+    let in_round = arrivals(&log[..round]);
+    assert_eq!(places(&log[..round]), (1..=through).collect::<Vec<_>>());
+    assert!(in_round >= HISTORY as usize / 1_000, "{in_round}");
+
+    let last = log.iter().rposition(|l| l.starts_with("old: history read"));
+    let last = last.expect("an answer of the old one as the writer");
+    let next = log.iter().position(|l| l.starts_with("new: history read"));
+    let next = next.expect("an answer of the new one as the writer");
+    let ready = log.iter().position(|l| *l == "ready").unwrap();
+    assert!(ready < last && last < next, "{ready} {last} {next}");
+    // Each answer comes after the count of what the new one has folded by then.
+    let folds = |answer: usize| -> usize {
+        let count = log[answer - 1].strip_prefix("folds ");
+        count.and_then(|n| n.parse().ok()).unwrap()
+    };
+    assert!(folds(last) >= HISTORY as usize, "{}", folds(last));
+    let between = folds(next) - folds(last);
+    assert!((1..=in_round).contains(&between), "{between} of {in_round}");
 }

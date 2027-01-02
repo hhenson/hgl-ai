@@ -349,6 +349,8 @@ struct Charge {
     step: Running,
     before: u64,
     after: u64,
+    /// Whether the two were read. If not they are 0, so that the whole reservation counts.
+    known: bool,
 }
 
 /// What every tester on the host runs, beside what the host has free.
@@ -842,17 +844,21 @@ impl Host {
             Some(ledger) => ledger.peers(&mut running, class)?,
             None => Peers::default(),
         };
-        let charge = |step, before, after| Charge {
+        let charge = |step, before, after, known| Charge {
             step,
             before,
             after,
+            known,
         };
         let (free, charges);
         if running.iter().all(|r| r.bytes == 0) {
             // The idle watch commits its maximum and can end a step. Read current
             // capacity even inside FRESH. No reservation needs RSS credit here.
             free = self.capacity()?;
-            charges = running.into_iter().map(|r| charge(r, 0, 0)).collect();
+            charges = running
+                .into_iter()
+                .map(|r| charge(r, 0, 0, false))
+                .collect();
         } else if let Some(readings) = &self.readings {
             // Credit only residency observed on both sides of MemAvailable.
             let mut readings = readings.lock().unwrap();
@@ -860,7 +866,8 @@ impl Host {
             free = reading.free;
             let read = |r: Running| {
                 let (before, after) = reading.of(r.slice.as_deref());
-                charge(r, before, after)
+                let known = reading.knows(r.slice.as_deref());
+                charge(r, before, after, known)
             };
             charges = running.into_iter().map(read).collect();
         } else {
@@ -868,7 +875,7 @@ impl Host {
             free = self.capacity()?;
             let read = |(r, before): (Running, u64)| {
                 let after = r.rss(self.rss);
-                charge(r, before, after)
+                charge(r, before, after, false)
             };
             charges = running.into_iter().zip(before).map(read).collect();
         }
@@ -925,10 +932,12 @@ impl Host {
         Ok((free, pool, peers))
     }
 
-    /// What the running steps of every tester on this host hold, and their longest waits.
+    /// What the running steps of every tester on this host hold, and their longest waits,
+    /// by the figures as they are now.
     /// Blocks on the ledger and on a pass over the processes.
     pub(crate) fn memory(&self) -> std::io::Result<Memory> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        self.follow_source(&mut state);
         let rules = self.rules();
         let (snapshot, mut waits) = {
             let _gate = self.ledger.as_ref().map(Ledger::gate).transpose()?;
@@ -938,7 +947,6 @@ impl Host {
                 .collect::<std::io::Result<Vec<_>>>()?;
             (snapshot, waits)
         };
-        let known = self.readings.is_some();
         // What a peer charges beyond its steps, for an exclusive one, is no step.
         let steps = (snapshot.charges.into_iter()).filter(|c| c.step.bytes > 0 && c.step.jobs > 0);
         let mut holders: Vec<_> = steps
@@ -953,8 +961,8 @@ impl Host {
                     reserved,
                     full: c.step.full,
                     scales: c.step.scales,
-                    in_use: known.then_some(c.before.min(c.after)),
-                    growth: known.then(|| growth(reserved, c.before, c.after)),
+                    in_use: c.known.then_some(c.before.min(c.after)),
+                    growth: c.known.then(|| growth(reserved, c.before, c.after)),
                 }
             })
             .collect();
@@ -1062,14 +1070,17 @@ impl Host {
         self.script_clock()
     }
 
-    /// The run `id` has one step that runs and one that waits for the whole pool, until
-    /// the answer is dropped.
+    /// The run `id` has one step that runs and one that waits for the whole pool, as its
+    /// runs were measured, until the answer is dropped.
     #[cfg(test)]
     pub(crate) fn hold_and_wait(self: &Arc<Self>, id: &str) -> Box<dyn std::any::Any> {
         let client = self.build().client(|| {}).for_run(id);
         let mut state = self.state.lock().unwrap();
         let mut ask = |index, minimum| {
-            let need = Need::fixed(1, minimum);
+            let need = Need {
+                lever: Lever::Percent,
+                ..Need::fixed(1, minimum)
+            };
             client.seek(&mut state, index, need, || Duration::ZERO, true, None)
         };
         let held = ask(0, 1).expect("one byte is free");
@@ -3612,6 +3623,67 @@ mod tests {
             let at = pool.script();
             (pool, Box::new(at) as _)
         })
+    }
+
+    /// hgl-ai#8603: a holder without a reading looked as if it used nothing.
+    #[test]
+    fn only_a_holder_that_was_read_has_figures_and_a_measured_zero_is_one() {
+        use super::super::resident::{Bytes, Readings};
+        let passes: [(fn() -> Bytes, _); 3] = [
+            (|| Bytes::from([("held".into(), 6 << 30)]), Some((6, 2))),
+            (|| Bytes::from([("held".into(), 0)]), Some((0, 8))),
+            // No process shows the step.
+            (Bytes::new, None),
+        ];
+        for (pass, read) in passes {
+            let dir = tempfile::tempdir().unwrap();
+            let [(old, _), (mut new, at_new)] = two_testers(dir.path());
+            Arc::get_mut(&mut new).unwrap().readings = Some(Mutex::new(Readings::by(pass)));
+            let client = old.build().client(|| {}).for_run("run-a");
+            let _held = start(&client, &step("jobs=8\nmemory_per_job_mib=1024"));
+            // Each figure by itself, in the sums and of the holder. Unknown is null.
+            let has = |row: &serde_json::Value, read: Option<(u64, u64)>| {
+                let (used, growth) = read.unzip();
+                for part in [row, &row["holders"][0]] {
+                    for (name, gib) in [("in_use_bytes", used), ("growth_bytes", growth)] {
+                        let bytes = serde_json::json!(gib.map(|n| n << 30));
+                        assert_eq!(part.get(name), Some(&bytes), "{name}: {row}");
+                    }
+                }
+            };
+            let free = || {
+                let state = new.state.lock().unwrap();
+                let (free, pool, _) = new.free(&state, ORDINARY).unwrap();
+                (free.bytes >> 30, pool >> 30)
+            };
+            has(&shown(&new), read);
+            let (used, _) = read.unwrap_or_default();
+            assert_eq!(free(), (24 + used, 24));
+
+            // Its details are torn: the whole reservation is charged, and no use is known.
+            at_new(10);
+            std::fs::write(details(&old.ledger.as_ref().unwrap().path), "[{").unwrap();
+            let row = shown(&new);
+            assert_eq!(row["reserved_bytes"], 8u64 << 30);
+            has(&row, None);
+            assert_eq!(free(), (24, 24));
+        }
+    }
+
+    #[test]
+    fn a_look_goes_by_the_settings_in_force() {
+        let (mut host, at, _) = shown_pool();
+        let percent = Arc::new(AtomicUsize::new(100));
+        let read = percent.clone();
+        host.follow(move || Rules {
+            count_percent: read.load(Ordering::SeqCst) as u32,
+            ..Rules::of(32 << 30)
+        });
+        let _waits = host.hold_and_wait("run-a");
+        at(360);
+        percent.store(50, Ordering::SeqCst);
+        let fix = shown(&host)["fix"].as_str().unwrap().to_owned();
+        assert!(fix.contains("step_count_percent (now 50)"), "{fix}");
     }
 
     #[test]

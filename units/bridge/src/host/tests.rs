@@ -10,7 +10,11 @@ type Answer = oneshot::Sender<Result<Said, Fault>>;
 
 /// Each listing waits for its answer.
 struct Play {
+    /// Those with the sizes.
     asks: mpsc::UnboundedSender<Answer>,
+    /// Those without. None: each says at once that there are no trees. One that nobody
+    /// receives fails, as with a tree from before the option.
+    quick: Option<mpsc::UnboundedSender<Answer>>,
     free: Mutex<Option<u64>>,
     /// The volume does not answer.
     stuck: std::sync::atomic::AtomicBool,
@@ -18,9 +22,18 @@ struct Play {
 
 #[async_trait::async_trait]
 impl Look for Play {
-    async fn list(&self) -> Result<Said, Fault> {
+    async fn list(&self, words: &[&str]) -> Result<Said, Fault> {
         let (answer, said) = oneshot::channel();
-        self.asks.send(answer).unwrap();
+        if words == LIST {
+            self.asks.send(answer).unwrap();
+        } else {
+            assert_eq!(words, ["list", "--local", "--no-size", "--json"]);
+            let Some(quick) = &self.quick else {
+                let result = json!([]);
+                return Ok(Said { exit: 0, result });
+            };
+            let _ = quick.send(answer);
+        }
         said.await.unwrap_or(Err("was killed".into()))
     }
 
@@ -39,6 +52,8 @@ struct T {
     tuning: tuning::Shown,
     play: Arc<Play>,
     asked: mpsc::UnboundedReceiver<Answer>,
+    /// The listings without the sizes.
+    quick: mpsc::UnboundedReceiver<Answer>,
     room: Room,
     first: oneshot::Receiver<Vec<Value>>,
 }
@@ -48,12 +63,14 @@ fn scripted_room(
     dir: &Path,
     tuning: &tuning::Shown,
     first: oneshot::Sender<Vec<Value>>,
+    quick: Option<mpsc::UnboundedSender<Answer>>,
 ) -> (Room, Arc<Play>, mpsc::UnboundedReceiver<Answer>) {
     let file = dir.join("host.toml");
     std::fs::write(&file, "[tree]\nwork_root = '/work'\n").unwrap();
     let (asks, asked) = mpsc::unbounded_channel();
     let play = Arc::new(Play {
         asks,
+        quick,
         free: Mutex::new(Some(41_999_999_999)),
         stuck: Default::default(),
     });
@@ -63,7 +80,13 @@ fn scripted_room(
 }
 
 impl T {
+    /// The listing without the sizes is over at once.
     fn new() -> Self {
+        Self::of(false)
+    }
+
+    /// `held`: that listing waits for its answer too.
+    fn of(held: bool) -> Self {
         let paths = [PathBuf::from("../../contracts")];
         let p = Player::new(&paths).unwrap();
         let bus = Bus {
@@ -77,13 +100,16 @@ impl T {
         let dir = tempfile::tempdir().unwrap();
         let tuning = tuning::Shown::default();
         let (first, listed) = oneshot::channel();
-        let (room, play, asked) = scripted_room(&bus, dir.path(), &tuning, first);
+        let (asks, quick) = mpsc::unbounded_channel();
+        let asks = held.then_some(asks);
+        let (room, play, asked) = scripted_room(&bus, dir.path(), &tuning, first, asks);
         Self {
             p,
             dir,
             tuning,
             play,
             asked,
+            quick,
             room,
             first: listed,
         }
@@ -92,6 +118,12 @@ impl T {
     async fn answer(&mut self, exit: i32, result: Value) {
         let answer = self.asked.recv().await.unwrap();
         let _ = answer.send(Ok(Said { exit, result }));
+    }
+
+    async fn answer_quick(&mut self, exit: i32, result: Value) {
+        let answer = self.quick.recv().await.unwrap();
+        let _ = answer.send(Ok(Said { exit, result }));
+        settle().await;
     }
 
     /// The task has gone as far as it can, and asks for no listing.
@@ -137,7 +169,9 @@ pub(crate) async fn with_stalled_volume(bus: &Bus, bind: impl Future<Output = ()
     let dir = tempfile::tempdir().unwrap();
     let tuning = tuning::Shown::default();
     let (first, listed) = oneshot::channel();
-    let (_room, play, mut asked) = scripted_room(bus, dir.path(), &tuning, first);
+    // So the users come from the listing with the sizes, just before the volume is asked.
+    let (none, _) = mpsc::unbounded_channel();
+    let (_room, play, mut asked) = scripted_room(bus, dir.path(), &tuning, first, Some(none));
     play.stuck.store(true, std::sync::atomic::Ordering::Relaxed);
     let answer = asked.recv().await.unwrap();
     let _ = answer.send(Ok(Said {
@@ -182,6 +216,17 @@ fn listing() -> Value {
     ])
 }
 
+/// As `--no-size` has it.
+fn unsized_listing() -> Value {
+    let mut rows = listing();
+    for row in rows.as_array_mut().unwrap() {
+        let row = row.as_object_mut().unwrap();
+        row.remove("size_bytes");
+        row.remove("build_bytes");
+    }
+    rows
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_event_has_the_free_room_and_each_tree_without_its_path() {
     let mut t = T::new();
@@ -201,7 +246,10 @@ async fn the_event_has_the_free_room_and_each_tree_without_its_path() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].body, expected);
     let at = utc_stamp(t.p.clock.now());
-    t.shows("ok", &format!("last published: {at}"));
+    t.shows(
+        "ok",
+        &format!("last published: {at}, with the sizes of {at}"),
+    );
 
     // Room that is not known is 0, and says so. A host can have no trees.
     *t.play.free.lock().unwrap() = None;
@@ -268,7 +316,12 @@ async fn a_listing_that_does_not_end_is_the_only_one_and_health_says_so() {
     let _ = answer.send(Ok(Said { exit: 0, result }));
     settle().await;
     assert_eq!(t.events().len(), 1);
-    t.shows("ok", "last published");
+    // The sizes are as old as the start of their listing.
+    let at = utc_stamp(t.p.clock.now());
+    t.shows(
+        "ok",
+        &format!("last published: {at}, with the sizes of {since}"),
+    );
     // The next is as long after its end as any.
     t.asks_after(600).await;
 }
@@ -329,12 +382,15 @@ fn turn(role: &str) -> Value {
 }
 
 /// The bridge ends by it the claims of turns that do not run (hgl-ai#5032), those of the
-/// readers too, whose trees have no row (hgl-ai#8167).
+/// readers too, whose trees have no row (hgl-ai#8167). A tree from before `--no-size` tells
+/// them in the listing with the sizes.
 #[tokio::test(start_paused = true)]
 async fn the_first_listing_that_is_good_is_handed_on_with_its_users() {
     let build = json!({"kind":"build","build":"20261219-090500-ab12cd"});
     for writer in [None, Some(turn("impl"))] {
-        let mut t = T::new();
+        let mut t = T::of(true);
+        t.answer_quick(2, Value::Null).await;
+        t.shows("warn", "tree list failed with exit 2");
         t.answer(2, Value::Null).await;
         settle().await;
         assert!(t.first.try_recv().is_err());
@@ -367,9 +423,8 @@ async fn the_first_listing_that_is_good_is_handed_on_with_its_users() {
 /// As an older tree gives them, or where no reader has a tree of its own.
 #[tokio::test(start_paused = true)]
 async fn a_listing_without_readers_hands_on_the_users_of_its_rows() {
-    let mut t = T::new();
-    t.answer(0, listing()).await;
-    settle().await;
+    let mut t = T::of(true);
+    t.answer_quick(0, unsized_listing()).await;
     let gate = &listing()[2];
     let expected = vec![json!({"key":gate["key"],"user":gate["user"]})];
     assert_eq!(t.first.try_recv().unwrap(), expected);
@@ -377,7 +432,8 @@ async fn a_listing_without_readers_hands_on_the_users_of_its_rows() {
 
 #[tokio::test(start_paused = true)]
 async fn a_volume_that_does_not_answer_keeps_no_listing_back() {
-    let mut t = T::new();
+    let mut t = T::of(true);
+    t.answer_quick(2, Value::Null).await;
     t.play
         .stuck
         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -385,4 +441,75 @@ async fn a_volume_that_does_not_answer_keeps_no_listing_back() {
     settle().await;
     assert_eq!(t.first.try_recv().unwrap().len(), 1, "the gate's user");
     assert!(t.events().is_empty());
+}
+
+/// hgl-ai#8586: on a host with many trees the walk for the sizes takes minutes, and a tree
+/// that a turn cut short still has lets no other turn start.
+#[tokio::test(start_paused = true)]
+async fn the_users_of_the_trees_do_not_wait_for_the_sizes() {
+    let mut t = T::of(true);
+    t.quiet().await;
+    // Where it fails the sizes are measured, and it is asked again beside them.
+    t.answer_quick(1, json!({"code":"tree","error":"gone"}))
+        .await;
+    t.shows("warn", "tree list failed: tree");
+    let sizes = t.asked.try_recv().expect("the listing with the sizes");
+    t.advance(29);
+    settle().await;
+    assert!(t.quick.is_empty(), "asked again before the next beat");
+    t.advance(1);
+    t.answer_quick(0, unsized_listing()).await;
+    assert_eq!(t.first.try_recv().unwrap().len(), 1, "the gate's user");
+    assert!(t.events().is_empty());
+    t.shows("ok", "nothing yet");
+
+    // It has told all that it is for. The event has the sizes.
+    t.advance(60);
+    t.quiet().await;
+    assert!(t.quick.is_empty(), "asked again after a good answer");
+    let result = listing();
+    let _ = sizes.send(Ok(Said { exit: 0, result }));
+    settle().await;
+    assert_eq!(t.events()[0].body["trees"][1]["size_bytes"], 912);
+}
+
+#[tokio::test(start_paused = true)]
+async fn health_names_a_listing_without_sizes_that_does_not_end() {
+    let mut t = T::of(true);
+    let since = utc_stamp(t.p.clock.now());
+    t.quiet().await;
+    t.advance(600);
+    t.quiet().await;
+    t.shows("warn", &format!("tree list runs since {since}"));
+    t.answer_quick(0, unsized_listing()).await;
+    t.shows("ok", "nothing yet");
+    assert!(!t.asked.is_empty(), "no listing with the sizes");
+}
+
+/// Each listing has a fault of its own, and the way to look at it.
+#[tokio::test(start_paused = true)]
+async fn a_good_answer_on_the_users_hides_no_listing_of_the_sizes_that_does_not_end() {
+    let mut t = T::of(true);
+    t.answer_quick(2, Value::Null).await;
+    let since = utc_stamp(t.p.clock.now());
+    let sizes = t.asked.try_recv().expect("the listing with the sizes");
+    // The second try, which takes longer than the first listing with the sizes may.
+    t.advance(30);
+    settle().await;
+    t.advance(570);
+    settle().await;
+    let both = [
+        "who has the trees is not known: tree list failed with exit 2".to_owned(),
+        format!("; tree list runs since {since}; last published: nothing yet"),
+        "`hgl-ai tree list --local --no-size --json` and `hgl-ai tree list --local --json`".into(),
+    ];
+    both.iter().for_each(|what| t.shows("warn", what));
+    t.answer_quick(0, unsized_listing()).await;
+    t.shows("warn", &format!("tree list runs since {since}"));
+    t.shows("warn", "run `hgl-ai tree list --local --json` as");
+    assert!(!t.room.check().line().contains("who has the trees"));
+    let result = listing();
+    let _ = sizes.send(Ok(Said { exit: 0, result }));
+    settle().await;
+    t.shows("ok", "last published");
 }
