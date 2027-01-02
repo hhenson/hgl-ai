@@ -75,6 +75,10 @@ fn is_zero_u64(n: &u64) -> bool {
 pub struct Cursor {
     #[serde(default)]
     pub through: u64,
+    /// When a settled digest omitted `hub_store` warnings, the sequence of the last delivered
+    /// warning (or prior scan start if none fit) so omitted crossings carry forward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_store_after: Option<u64>,
     /// Latest expired tick still outside the settled window.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub missed: u64,
@@ -106,8 +110,15 @@ pub struct Deferred {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DigestItem {
     pub after: u64,
+    /// Scan start for `hub_store` warnings when omitted crossings carried forward from an
+    /// earlier digest; `None` means `after`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_store_after: Option<u64>,
     pub through: u64,
     pub summary: Summary,
+    /// How many entries of `summary.hub_stores` were rendered into the digest message.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shown_hub_stores: usize,
     /// Snapshot ID for sharded `doc.notifier.digest-qs.<tick id>.<overflow_id>.<part>`
     /// documents holding exact omitted open `p2` questions when `summary.compact` overflowed.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -115,6 +126,28 @@ pub struct DigestItem {
     /// Number of sharded overflow documents (`0..overflow_parts`) under `overflow_id`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub overflow_parts: usize,
+}
+
+impl DigestItem {
+    fn hub_store_start(&self) -> u64 {
+        self.hub_store_after.unwrap_or(self.after).min(self.after)
+    }
+
+    fn next_hub_store_after(&self) -> Option<u64> {
+        let shown = self.shown_hub_stores.min(self.summary.hub_stores.len());
+        let omitted = shown < self.summary.hub_stores.len() || self.summary.extra_hub_stores > 0;
+        if !omitted {
+            return None;
+        }
+        let next = if shown > 0 {
+            self.summary.hub_stores[shown - 1]
+                .seq
+                .max(self.hub_store_start())
+        } else {
+            self.hub_store_start()
+        };
+        (next < self.through).then_some(next)
+    }
 }
 
 /// One open `p2` question in the digest (v2's `crates/owner/src/digest.rs::Question`).
@@ -147,19 +180,34 @@ pub struct Aside {
 /// A level of the hub's store, and its largest streams, each with its name and its size.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubStore {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub since: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub seq: u64,
     pub line: String,
     #[serde(default)]
     pub streams: Vec<(String, String)>,
 }
 
 impl HubStore {
-    fn of(body: &Value) -> Self {
+    fn of(msg: &Message) -> Self {
+        let body = &msg.body;
         let largest = body["largest"].as_array().map(Vec::as_slice);
         let streams = largest.unwrap_or_default().iter();
         Self {
+            key: stall::key(body),
+            since: body["since"].as_str().unwrap_or_default().to_owned(),
+            seq: msg.place.seq,
             line: stall::hub_store_use(body),
             streams: streams.map(stall::stream_size).collect(),
         }
+    }
+
+    fn told_name(&self) -> Option<String> {
+        (!self.key.is_empty() && !self.since.is_empty())
+            .then(|| stall::told_name_of(&self.key, &self.since))
     }
 
     /// Streams that do not fit in the line follow on one of their own. Only a name is cut, to
@@ -549,15 +597,24 @@ async fn missed_tick(hub: &dyn Hub, seq: u64) -> hub::Result<()> {
 
 /// Advance `through` for an empty window ONLY if no digest is pending and `through` is still
 /// at `expected_after`. Never clears an unrelated pending digest.
-async fn advance_empty(hub: &dyn Hub, expected_after: u64, through: u64) -> hub::Result<bool> {
+async fn advance_empty(
+    hub: &dyn Hub,
+    expected_after: u64,
+    expected_hub_store_after: Option<u64>,
+    through: u64,
+) -> hub::Result<bool> {
     let mut advanced = false;
     update(hub, |cursor| {
         advanced = false;
-        if cursor.pending.is_some() || cursor.through != expected_after || through <= cursor.through
+        if cursor.pending.is_some()
+            || cursor.through != expected_after
+            || cursor.hub_store_after != expected_hub_store_after
+            || through <= cursor.through
         {
             return false;
         }
         cursor.through = through;
+        cursor.hub_store_after = None;
         if cursor
             .deferred
             .as_ref()
@@ -578,6 +635,7 @@ async fn claim_pending(
     hub: &dyn Hub,
     item: &str,
     expected_after: u64,
+    expected_hub_store_after: Option<u64>,
     through: u64,
 ) -> hub::Result<Claim> {
     let cursor = update(hub, |cursor| {
@@ -596,7 +654,10 @@ async fn claim_pending(
             }
             return false;
         }
-        if cursor.pending.is_some() || cursor.through != expected_after || through <= cursor.through
+        if cursor.pending.is_some()
+            || cursor.through != expected_after
+            || cursor.hub_store_after != expected_hub_store_after
+            || through <= cursor.through
         {
             return false;
         }
@@ -657,15 +718,23 @@ async fn record_deferred(hub: &dyn Hub, item: &str, through: u64) -> hub::Result
 
 /// Clear `pending` (if it matches `item_id`) or recover a crash-settled digest item at
 /// `after == cursor.through`, advancing `through` and clearing covered `deferred` entries.
-async fn settle_pending(hub: &dyn Hub, item_id: &str, after: u64, through: u64) -> hub::Result<()> {
+async fn settle_pending(
+    hub: &dyn Hub,
+    item_id: &str,
+    after: u64,
+    through: u64,
+    hub_store_after: Option<u64>,
+) -> hub::Result<()> {
     update(hub, |cursor| {
         let mut changed = false;
         if let Some(pending) = cursor.pending.as_ref().filter(|p| p.item == item_id) {
             cursor.through = cursor.through.max(pending.through);
+            cursor.hub_store_after = hub_store_after.filter(|&s| s < cursor.through);
             cursor.pending = None;
             changed = true;
         } else if cursor.pending.is_none() && cursor.through == after && through > cursor.through {
             cursor.through = through;
+            cursor.hub_store_after = hub_store_after.filter(|&s| s < cursor.through);
             changed = true;
         }
         if cursor
@@ -680,6 +749,36 @@ async fn settle_pending(hub: &dyn Hub, item_id: &str, after: u64, through: u64) 
     })
     .await?;
     Ok(())
+}
+
+async fn record_sent_hub_stores(hub: &dyn Hub, meta: &DigestItem) -> hub::Result<()> {
+    let shown = meta.shown_hub_stores.min(meta.summary.hub_stores.len());
+    for store in &meta.summary.hub_stores[..shown] {
+        if !store.key.is_empty() && !store.since.is_empty() {
+            stall::record_hub_store_told(hub, &store.key, &store.since).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn settle_item_cursor(
+    hub: &dyn Hub,
+    item: &Item,
+    fallback_after: u64,
+    fallback_through: u64,
+) -> hub::Result<()> {
+    let (after, through, next_hub_store_after) = if let Some(meta) = item.digest.as_ref() {
+        let next = if item.state == ItemState::Sent {
+            record_sent_hub_stores(hub, meta).await?;
+            meta.next_hub_store_after()
+        } else {
+            None
+        };
+        (meta.after, meta.through, next)
+    } else {
+        (fallback_after, fallback_through, None)
+    };
+    settle_pending(hub, &item.id, after, through, next_hub_store_after).await
 }
 
 async fn clear_stale_deferred(hub: &dyn Hub) -> hub::Result<()> {
@@ -714,19 +813,18 @@ async fn clear_missing_pending(hub: &dyn Hub, item_id: &str) -> hub::Result<Curs
 
 /// Advance the cursor after a digest item settles as `sent` (or `dropped`), then materialize
 /// any deferred tick that arrived while it was pending.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn settle(
     hub: &dyn Hub,
-    item_id: &str,
-    after: u64,
-    through: u64,
+    item: &Item,
+    fallback_after: u64,
+    fallback_through: u64,
     from: Time,
     settings: &Settings,
     queue: &Queue,
     waker: &Waker,
 ) -> hub::Result<()> {
-    settle_pending(hub, item_id, after, through).await?;
-    delete_item_overflow(hub, item_id).await;
+    settle_item_cursor(hub, item, fallback_after, fallback_through).await?;
+    delete_item_overflow(hub, &item.id).await;
     drain_deferred(hub, from, settings, queue, waker).await
 }
 
@@ -742,25 +840,24 @@ pub(crate) async fn reconcile(
     let (cursor, _) = load(hub).await?;
     let cursor = if let Some(pending) = cursor.pending.clone() {
         let name = format!("{PREFIX}{}", pending.item);
-        let state = match hub.doc_get(&name).await? {
+        let item = match hub.doc_get(&name).await? {
             None => None,
             Some(doc) => match serde_json::from_value::<Item>(doc.value) {
-                Ok(item) => Some(item.state),
+                Ok(item) => Some(item),
                 Err(e) => {
                     tracing::error!(item = name, "not an item, clearing pending digest: {e}");
                     None
                 }
             },
         };
-        match state {
-            Some(ItemState::Unsent | ItemState::Pending) => cursor,
-            Some(ItemState::Sent | ItemState::Dropped) => {
-                let (id, after, seq) = (&pending.item, cursor.through, pending.through);
-                settle_pending(hub, id, after, seq).await?;
-                delete_item_overflow(hub, id).await;
+        match item {
+            Some(item) if matches!(item.state, ItemState::Unsent | ItemState::Pending) => cursor,
+            Some(item) if matches!(item.state, ItemState::Sent | ItemState::Dropped) => {
+                settle_item_cursor(hub, &item, cursor.through, pending.through).await?;
+                delete_item_overflow(hub, &pending.item).await;
                 load(hub).await?.0
             }
-            None => clear_missing_pending(hub, &pending.item).await?,
+            _ => clear_missing_pending(hub, &pending.item).await?,
         }
     } else {
         cursor
@@ -779,7 +876,15 @@ pub(crate) async fn recover_unsent(hub: &dyn Hub, item: &Item) -> hub::Result<bo
     let Some(meta) = item.digest.as_ref() else {
         return Ok(true);
     };
-    match claim_pending(hub, &item.id, meta.after, meta.through).await? {
+    match claim_pending(
+        hub,
+        &item.id,
+        meta.after,
+        meta.hub_store_after,
+        meta.through,
+    )
+    .await?
+    {
         Claim::Claimed => Ok(true),
         Claim::Stale => {
             drop_unsent_item(hub, &item.name()).await?;
@@ -813,6 +918,7 @@ async fn drain_deferred(
             &deferred.item,
             deferred.through,
             cursor.through,
+            cursor.hub_store_after,
             from,
             settings,
             queue,
@@ -903,23 +1009,29 @@ pub(crate) async fn prepare_tick(
         if let Some(doc) = hub.doc_get(&item_name).await?
             && let Ok(item) = serde_json::from_value::<Item>(doc.value)
         {
-            let after = item.digest.as_ref().map_or(cursor.through, |d| d.after);
+            let (after, hub_store_after) = item
+                .digest
+                .as_ref()
+                .map_or((cursor.through, cursor.hub_store_after), |d| {
+                    (d.after, d.hub_store_after)
+                });
             let seq = msg.place.seq;
             match item.state {
-                ItemState::Unsent => match claim_pending(hub, &msg.env.id, after, seq).await? {
-                    Claim::Claimed => {
-                        let holds = wake::holds(hub).await?;
-                        queue.add(&item, now, holds.get(&item.id));
-                        return Ok(TickPlan::Done { has_item: true });
+                ItemState::Unsent => {
+                    match claim_pending(hub, &msg.env.id, after, hub_store_after, seq).await? {
+                        Claim::Claimed => {
+                            let holds = wake::holds(hub).await?;
+                            queue.add(&item, now, holds.get(&item.id));
+                            return Ok(TickPlan::Done { has_item: true });
+                        }
+                        Claim::Stale => {
+                            drop_unsent_item(hub, &item_name).await?;
+                            continue;
+                        }
                     }
-                    Claim::Stale => {
-                        drop_unsent_item(hub, &item_name).await?;
-                        continue;
-                    }
-                },
+                }
                 ItemState::Sent | ItemState::Dropped => {
-                    let id = &msg.env.id;
-                    settle(hub, id, after, seq, from, settings, queue, waker).await?;
+                    settle(hub, &item, after, seq, from, settings, queue, waker).await?;
                     return Ok(TickPlan::Done { has_item: true });
                 }
                 ItemState::Pending => return Ok(TickPlan::Done { has_item: true }),
@@ -933,6 +1045,7 @@ pub(crate) async fn prepare_tick(
         let prepared = assemble_item(
             hub,
             after,
+            cursor.hub_store_after,
             through,
             from,
             &settings.tuning,
@@ -941,7 +1054,7 @@ pub(crate) async fn prepare_tick(
         )
         .await?;
         if prepared.meta.summary.is_empty() {
-            if advance_empty(hub, cursor.through, msg.place.seq).await? {
+            if advance_empty(hub, cursor.through, cursor.hub_store_after, msg.place.seq).await? {
                 forget_scan(queue, through);
                 return Ok(TickPlan::Done { has_item: false });
             }
@@ -970,6 +1083,7 @@ async fn materialize(
     tick_id: &str,
     through_seq: u64,
     after_seq: u64,
+    hub_store_after: Option<u64>,
     from: Time,
     settings: &Settings,
     queue: &Queue,
@@ -984,6 +1098,7 @@ async fn materialize(
     let prepared = assemble_item(
         hub,
         after_seq,
+        hub_store_after,
         through_seq,
         from,
         &settings.tuning,
@@ -995,7 +1110,7 @@ async fn materialize(
         if let (Some(rules), Some(msg)) = (rules.as_ref(), tick_msg.as_ref()) {
             waker.take(rules, msg, false, false).await?;
         }
-        if advance_empty(hub, after_seq, through_seq).await? {
+        if advance_empty(hub, after_seq, hub_store_after, through_seq).await? {
             forget_scan(queue, through_seq);
             drop_unsent_item(hub, &item_name).await?;
         }
@@ -1038,11 +1153,13 @@ async fn create_item(
     let now = hub.clock().now();
     let item_name = format!("{PREFIX}{tick_id}");
     let mut meta = prepared.meta;
-    let (after_seq, through_seq) = (meta.after, meta.through);
+    let (after_seq, hub_store_after, through_seq) =
+        (meta.after, meta.hub_store_after, meta.through);
     let (oid, parts) = write_overflow(hub, tick_id, &prepared.omitted, OVERFLOW_PART_BYTES).await?;
     meta.overflow_id = oid.clone();
     meta.overflow_parts = parts;
-    let (title, priority, link) = render(&meta.summary, settings);
+    let (title, priority, link, shown_hub_stores) = render_counted(&meta.summary, settings);
+    meta.shown_hub_stores = shown_hub_stores;
     let mut item = Item::digest_at(tick_id, meta, title, priority, link, now);
     if let Some(hold) = hold.filter(|h| h.until > now) {
         item.next_at = Some(hold.until);
@@ -1061,7 +1178,8 @@ async fn create_item(
     };
     match stored {
         Some(item) if item.state == ItemState::Unsent => {
-            let claim = claim_pending(hub, tick_id, after_seq, through_seq).await?;
+            let claim =
+                claim_pending(hub, tick_id, after_seq, hub_store_after, through_seq).await?;
             if claim == Claim::Claimed {
                 forget_scan(queue, through_seq);
                 queue.add(&item, now, hold);
@@ -1072,7 +1190,7 @@ async fn create_item(
             }
         }
         Some(item) if matches!(item.state, ItemState::Sent | ItemState::Dropped) => {
-            settle_pending(hub, tick_id, after_seq, through_seq).await?;
+            settle_item_cursor(hub, &item, after_seq, through_seq).await?;
             delete_item_overflow(hub, tick_id).await;
             Ok(true)
         }
@@ -1114,7 +1232,9 @@ async fn prepare_send_bounded(
     if cursor.through >= meta.through {
         return Ok(DigestSend::Drop);
     }
-    if meta.summary.questions.is_empty() && meta.summary.extra_questions == 0 {
+    let has_questions = !meta.summary.questions.is_empty() || meta.summary.extra_questions > 0;
+    let has_hub_stores = !meta.summary.hub_stores.is_empty() || meta.summary.extra_hub_stores > 0;
+    if !has_questions && !has_hub_stores {
         return Ok(DigestSend::Send);
     }
     let mut updated = meta.summary.clone();
@@ -1125,6 +1245,39 @@ async fn prepare_send_bounded(
         new: None,
     };
     let chars = settings.tuning.title_chars as usize;
+    let mut need_compact = false;
+
+    if has_hub_stores {
+        let before = updated.hub_stores.len();
+        let mut kept = Vec::with_capacity(before);
+        for store in updated.hub_stores.drain(..) {
+            let told = match store.told_name() {
+                Some(name) => hub.doc_get(&name).await?.is_some(),
+                None => false,
+            };
+            if !told {
+                kept.push(store);
+            }
+        }
+        updated.hub_stores = kept;
+        if (updated.hub_stores.len() < before || updated.hub_stores.is_empty())
+            && updated.extra_hub_stores > 0
+        {
+            let scan = assemble_hub_stores(
+                hub,
+                meta.hub_store_start(),
+                meta.through,
+                from,
+                settings.tuning.batch(),
+            )
+            .await?;
+            if !scan.gapped {
+                updated.hub_stores = scan.hub_stores;
+                updated.extra_hub_stores = 0;
+                need_compact = true;
+            }
+        }
+    }
 
     if meta.overflow_parts > 0 {
         let loaded = if meta.overflow_id.is_empty() {
@@ -1142,7 +1295,7 @@ async fn prepare_send_bounded(
         all.extend(extra);
         let before = all.len();
         prune_questions(hub, &mut all, meta.through, settings.tuning.batch()).await?;
-        if all.len() < before {
+        if all.len() < before || need_compact {
             updated.questions = all;
             updated.extra_questions = 0;
             let omitted = updated.compact_with(chars, &settings.tuning, max_bytes);
@@ -1155,29 +1308,39 @@ async fn prepare_send_bounded(
             new_overflow_parts = parts;
         }
     } else {
-        prune_questions(
-            hub,
-            &mut updated.questions,
-            meta.through,
-            settings.tuning.batch(),
-        )
-        .await?;
-        if updated.extra_questions > 0 {
-            // Pre-upgrade item without overflow shards: rescan when the EVT window is intact.
-            let scan =
-                assemble_questions(hub, meta.after, meta.through, from, settings.tuning.batch())
-                    .await?;
-            if !scan.gapped {
-                updated.questions = scan.open;
-                updated.extra_questions = 0;
-                let omitted = updated.compact_with(chars, &settings.tuning, max_bytes);
-                let (oid, parts) = write_overflow(hub, &item.id, &omitted, part_bytes).await?;
-                if parts > 0 {
-                    swap.new = Some((oid.clone(), parts));
+        if has_questions {
+            prune_questions(
+                hub,
+                &mut updated.questions,
+                meta.through,
+                settings.tuning.batch(),
+            )
+            .await?;
+            if updated.extra_questions > 0 {
+                // Pre-upgrade item without overflow shards: rescan when the EVT window is intact.
+                let scan = assemble_questions(
+                    hub,
+                    meta.after,
+                    meta.through,
+                    from,
+                    settings.tuning.batch(),
+                )
+                .await?;
+                if !scan.gapped {
+                    updated.questions = scan.open;
+                    updated.extra_questions = 0;
+                    need_compact = true;
                 }
-                new_overflow_id = oid;
-                new_overflow_parts = parts;
             }
+        }
+        if need_compact {
+            let omitted = updated.compact_with(chars, &settings.tuning, max_bytes);
+            let (oid, parts) = write_overflow(hub, &item.id, &omitted, part_bytes).await?;
+            if parts > 0 {
+                swap.new = Some((oid.clone(), parts));
+            }
+            new_overflow_id = oid;
+            new_overflow_parts = parts;
         }
     }
 
@@ -1185,8 +1348,9 @@ async fn prepare_send_bounded(
         swap.finish(hub, &item.id, false).await;
         return Ok(DigestSend::Drop);
     }
-    let (title, priority, link) = render(&updated, settings);
+    let (title, priority, link, shown_hub_stores) = render_counted(&updated, settings);
     let changed = updated != meta.summary
+        || shown_hub_stores != meta.shown_hub_stores
         || new_overflow_id != meta.overflow_id
         || new_overflow_parts != meta.overflow_parts
         || item.title != title
@@ -1201,6 +1365,7 @@ async fn prepare_send_bounded(
     item.link = link;
     if let Some(meta) = item.digest.as_mut() {
         meta.summary = updated;
+        meta.shown_hub_stores = shown_hub_stores;
         meta.overflow_id = new_overflow_id;
         meta.overflow_parts = new_overflow_parts;
     }
@@ -1250,10 +1415,9 @@ async fn prune_pending_bounded(
             return Ok(());
         };
         if matches!(item.state, ItemState::Sent | ItemState::Dropped) {
-            let id = &item.id;
             let after = item.digest.as_ref().map_or(cursor.through, |d| d.after);
             let seq = pending.through;
-            settle(hub, id, after, seq, from, settings, queue, waker).await?;
+            settle(hub, &item, after, seq, from, settings, queue, waker).await?;
             queue.drop_entry(&name);
             return Ok(());
         }
@@ -1271,8 +1435,7 @@ async fn prune_pending_bounded(
                 match hub.doc_update(&name, value, doc.revision).await {
                     Ok(_) => {
                         queue.bump_epoch();
-                        let id = &item.id;
-                        settle(hub, id, after, seq, from, settings, queue, waker).await?;
+                        settle(hub, &item, after, seq, from, settings, queue, waker).await?;
                         queue.drop_entry(&name);
                         return Ok(());
                     }
@@ -1392,10 +1555,65 @@ async fn assemble_questions(
     })
 }
 
+struct HubStoreScan {
+    hub_stores: Vec<HubStore>,
+    gapped: bool,
+}
+
+async fn filter_hub_stores(
+    hub: &dyn Hub,
+    entries: &[(String, String, HubStore)],
+) -> hub::Result<Vec<HubStore>> {
+    let mut excluded = HashSet::new();
+    for (event_id, told, _) in entries {
+        if !excluded.contains(told.as_str())
+            && (hub.doc_get(told).await?.is_some() || has_item(hub, event_id).await?)
+        {
+            excluded.insert(told.as_str());
+        }
+    }
+    let mut out = Vec::new();
+    let mut crossings = HashSet::new();
+    for (_, told, store) in entries {
+        if !excluded.contains(told.as_str()) && crossings.insert(told.as_str()) {
+            out.push(store.clone());
+        }
+    }
+    Ok(out)
+}
+
+async fn assemble_hub_stores(
+    hub: &dyn Hub,
+    after_seq: u64,
+    through_seq: u64,
+    from: Time,
+    limit: std::num::NonZeroUsize,
+) -> hub::Result<HubStoreScan> {
+    let filters = [stall::KIND.to_owned()];
+    let mut at = after_seq;
+    let mut scan = Scan::default();
+    let mut gapped = false;
+    walk_events(hub, &filters, &mut at, through_seq, limit, |step| {
+        match step {
+            EventStep::Gap { .. } => gapped = true,
+            EventStep::Event(m) if after_seq != 0 || m.accepted_at().is_none_or(|t| t >= from) => {
+                scan.take(m)
+            }
+            _ => {}
+        }
+        false
+    })
+    .await?;
+    let hub_stores = filter_hub_stores(hub, &scan.hub_stores).await?;
+    Ok(HubStoreScan { hub_stores, gapped })
+}
+
 /// One in-process prefix, also usable by a later tick if this one expires.
 /// It has no authority to settle an item or advance the durable cursor.
 pub(crate) struct Progress {
     after: u64,
+    hub_store_after: u64,
+    hub_store_at: u64,
     from: Time,
     at: u64,
     scan: Scan,
@@ -1441,23 +1659,30 @@ fn forget_scan(queue: &Queue, through: u64) {
 /// own immediate `doc.notifier.item.<id>` when handled, read set-aside items from
 /// `doc.state.unit.*`, and compact into a bounded [`DigestItem`] plus any omitted open
 /// questions to store in sharded overflow documents.
+#[allow(clippy::too_many_arguments)]
 async fn assemble_item(
     hub: &dyn Hub,
     after_seq: u64,
+    hub_store_after: Option<u64>,
     through_seq: u64,
     from: Time,
     tuning: &Tuning,
     queue: &Queue,
     max_bytes: usize,
 ) -> hub::Result<PreparedDigest> {
+    let hub_store_start = hub_store_after.unwrap_or(after_seq).min(after_seq);
     let filters = SCAN_FILTERS.map(str::to_owned);
     let mut saved = queue.digest_scan.lock().await;
-    if saved
-        .as_ref()
-        .is_none_or(|p| p.after != after_seq || p.from != from || p.at > through_seq)
-    {
+    if saved.as_ref().is_none_or(|p| {
+        p.after != after_seq
+            || p.hub_store_after != hub_store_start
+            || p.from != from
+            || p.at > through_seq
+    }) {
         *saved = Some(Progress {
             after: after_seq,
+            hub_store_after: hub_store_start,
+            hub_store_at: hub_store_start,
             from,
             at: after_seq,
             scan: Scan::default(),
@@ -1465,11 +1690,34 @@ async fn assemble_item(
         });
     }
     let Progress {
-        at, scan, suffix, ..
+        hub_store_at,
+        at,
+        scan,
+        suffix,
+        ..
     } = saved.as_mut().expect("initialized above");
     if *at < through_seq {
         // A later tick must include all event kinds up to its own boundary.
         *suffix = None;
+    }
+    if *hub_store_at < after_seq {
+        let stall_filter = [stall::KIND.to_owned()];
+        walk_events(
+            hub,
+            &stall_filter,
+            hub_store_at,
+            after_seq,
+            tuning.batch(),
+            |step| {
+                if let EventStep::Event(m) = step
+                    && (hub_store_start != 0 || m.accepted_at().is_none_or(|t| t >= from))
+                {
+                    scan.take(m);
+                }
+                false
+            },
+        )
+        .await?;
     }
     walk_events(hub, &filters, at, through_seq, tuning.batch(), |step| {
         if let EventStep::Event(m) = step
@@ -1503,19 +1751,7 @@ async fn assemble_item(
             .collect()
     };
 
-    let mut hub_stores = Vec::new();
-    let mut crossings = HashSet::new();
-    for (event_id, told, store) in &scan.hub_stores {
-        // The record of a crossing names the one report that is left to a digest. There is none
-        // where the event was not handled, such as one that was set aside.
-        let listed = match hub.doc_get(told).await? {
-            Some(record) => record.value["digest"] == event_id.as_str(),
-            None => !has_item(hub, event_id).await?,
-        };
-        if listed && crossings.insert(told) {
-            hub_stores.push(store.clone());
-        }
-    }
+    let hub_stores = filter_hub_stores(hub, &scan.hub_stores).await?;
 
     let mut landings = Vec::new();
     for (event_id, line) in &scan.landings {
@@ -1562,8 +1798,10 @@ async fn assemble_item(
     };
     let meta = DigestItem {
         after: after_seq,
+        hub_store_after: (hub_store_start < after_seq).then_some(hub_store_start),
         through: through_seq,
         summary,
+        shown_hub_stores: 0,
         overflow_id: String::new(),
         overflow_parts: 0,
     };
@@ -1594,7 +1832,7 @@ impl Scan {
                 && self.seen.insert(m.env.id.clone())
             {
                 let told = stall::told_name(&m.body);
-                let store = HubStore::of(&m.body);
+                let store = HubStore::of(m);
                 self.hub_stores.push((m.env.id.clone(), told, store));
             }
             return;
@@ -1810,6 +2048,11 @@ impl Limits {
 /// Format a non-empty digest summary into `(title, priority, link)` bounded to fit a channel
 /// (`release::MOST_BYTES`), with all untrusted strings redacted and v3 console hash links.
 pub fn render(summary: &Summary, settings: &Settings) -> (String, Priority, String) {
+    let (text, priority, link, _) = render_counted(summary, settings);
+    (text, priority, link)
+}
+
+fn render_counted(summary: &Summary, settings: &Settings) -> (String, Priority, String, usize) {
     let total_questions = summary.questions.len() + summary.extra_questions;
     let priority = if total_questions == 0 {
         Priority::Normal
@@ -1874,7 +2117,12 @@ pub fn render(summary: &Summary, settings: &Settings) -> (String, Priority, Stri
     if text.len() > max_text {
         text = bound(text, max_text);
     }
-    (text, priority, link)
+    let shown_hub_stores = if single_question {
+        0
+    } else {
+        summary.hub_stores.len().min(limits.listed)
+    };
+    (text, priority, link, shown_hub_stores)
 }
 
 fn question_label(q: &Question) -> &str {
@@ -2211,6 +2459,7 @@ mod tests {
         let prepared = assemble_item(
             hub,
             0,
+            None,
             through,
             now,
             &Tuning::default(),
@@ -3138,7 +3387,7 @@ mod tests {
         s.tuning.event_batch = 1;
         let now = clock.now();
         // Finish the prefix before injecting a failure in the suffix.
-        assemble_item(&probe, 0, tick, now, &s.tuning, &queue, SUMMARY_BYTES)
+        assemble_item(&probe, 0, None, tick, now, &s.tuning, &queue, SUMMARY_BYTES)
             .await
             .unwrap();
         probe.reads.lock().unwrap().clear();
@@ -3153,7 +3402,8 @@ mod tests {
                 .from_seat("seat-a", "implementor");
             bridge.publish(draft).await.unwrap();
         }
-        let attempt = || assemble_item(&probe, 0, tick, now, &s.tuning, &queue, SUMMARY_BYTES);
+        let attempt =
+            || assemble_item(&probe, 0, None, tick, now, &s.tuning, &queue, SUMMARY_BYTES);
         assert!(attempt().await.is_err());
         assert_eq!(load(&probe).await.unwrap().0.through, 0);
         let questions = attempt().await.unwrap().meta.summary.questions;
@@ -3183,7 +3433,18 @@ mod tests {
         let queue = Queue::default();
         let mut s = settings();
         s.tuning.event_batch = 1;
-        let attempt = || assemble_item(&probe, 0, last_seq, now, &s.tuning, &queue, SUMMARY_BYTES);
+        let attempt = || {
+            assemble_item(
+                &probe,
+                0,
+                None,
+                last_seq,
+                now,
+                &s.tuning,
+                &queue,
+                SUMMARY_BYTES,
+            )
+        };
         assert!(attempt().await.is_err());
         assert_eq!(load(&probe).await.unwrap().0.through, 0);
         assert_eq!(attempt().await.unwrap().meta.summary.questions.len(), 3);
@@ -3229,6 +3490,7 @@ mod tests {
         let later = assemble_item(
             &probe,
             0,
+            None,
             answer.place.seq,
             now,
             &s.tuning,
@@ -3264,6 +3526,7 @@ mod tests {
         let prepared = assemble_item(
             hub.as_ref(),
             0,
+            None,
             last_seq,
             now,
             &Tuning::default(),
@@ -3349,6 +3612,7 @@ mod tests {
         let prepared = assemble_item(
             hub.as_ref(),
             0,
+            None,
             last_seq,
             now,
             &Tuning::default(),

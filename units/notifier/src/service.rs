@@ -1043,6 +1043,13 @@ impl Unit for Notify {
                 Err(HubError::Invalid(why)) => tracing::error!("{why}"),
                 Err(e) => return Handled::Stuck(e.to_string()),
             }
+            if pushed && msg.body["kind"] == stall::HUB_STORE {
+                self.queue.bump_epoch();
+                let (q, w) = (&self.queue, self.waker.as_ref());
+                if let Err(e) = digest::prune_pending(hub, self.from, &settings, q, w).await {
+                    tracing::warn!("pruning pending digest after hub_store: {e}");
+                }
+            }
         }
         Handled::Done
     }

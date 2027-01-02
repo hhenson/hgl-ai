@@ -82,8 +82,9 @@ bounded so oversized unknown fields on an event cannot evict active deduplicatio
   It has a record in `doc.notifier.stall-told.<digest>` as `turns_at_limit` has, without tasks, for the same 28 days.
   However late its event comes, it is told: one that waited in the watcher's outbox is the only alarm.
   Streams that do not fit in `title_chars` go whole on a second line, as tasks do.
-  A crossing that no `urgent` row matches is in the next digest, with its streams as in a message.
-  Its first report decides: the record names that event in `digest`, and no later report of the crossing is told, also where the rules make it urgent by then.
+  A crossing that no `urgent` row matches goes into the next digest, with its streams as in a message.
+  The record in `doc.notifier.stall-told.<digest>` is written when an urgent item is created or when a digest delivers the warning, so no later report of that crossing is told again.
+  Any crossing omitted from a digest by compaction or size limits gets no record yet (so a later urgent report still goes out at once) and carries forward via `hub_store_after` on `doc.notifier.digest` to the next digest.
 - **A held train.** `train_held` (v9) is keyed by `repo`, `since`, `spent`, `next` and
   `figure`. Its command follows the title whole, on a line of its own. No tick reminds of it.
 - **Reader checks.** What the schemas of v6 and v9 cannot say is checked here, and an event that breaks it

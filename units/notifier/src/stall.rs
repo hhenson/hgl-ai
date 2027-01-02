@@ -32,9 +32,8 @@ pub const WATCH_SCHEDULE: &str = "watch";
 pub const RECORD: &str = "doc.notifier.stalls";
 /// Content-addressed exact row-tag sets for stalls whose matching rows exceed `MAX_FIELDS_BYTES`.
 pub const ROWS_PREFIX: &str = "doc.notifier.stall-rows.";
-/// One for each crossing that is told once, `{ "key", "since", "at", "tasks", "digest" }`, by
-/// [`told_id`]. `at` is when it was told. Only `turns_at_limit` has `tasks`. `digest` is the ID of
-/// the `hub_store` event that no row made urgent: the digest tells it, and no later report.
+/// One for each crossing that is told once, `{ "key", "since", "at", "tasks" }`, by
+/// [`told_id`]. `at` is when it was told. Only `turns_at_limit` has `tasks`.
 pub const TOLD_PREFIX: &str = "doc.notifier.stall-told.";
 /// Days for which the hub holds an event.
 const HUB_DAYS: i64 = 14;
@@ -580,8 +579,16 @@ pub(crate) fn is_told_once(b: &Value) -> bool {
 /// no longer has on record can count again, and then reach the number again (ruling on
 /// hgl-ai#7400): the hub took the second end later. Each report of one crossing has the same
 /// `since`. It is no key alone, as two turns can end in one second.
+fn told_id_of(key: &str, since: &str) -> String {
+    sha256_hex(format!("{key}\0{since}").as_bytes())[..16].to_owned()
+}
+
 fn told_id(b: &Value) -> String {
-    sha256_hex(format!("{}\0{}", key(b), text(b, "since")).as_bytes())[..16].to_owned()
+    told_id_of(&key(b), text(b, "since"))
+}
+
+pub(crate) fn told_name_of(key: &str, since: &str) -> String {
+    format!("{TOLD_PREFIX}{}", told_id_of(key, since))
 }
 
 pub(crate) fn told_name(b: &Value) -> String {
@@ -597,21 +604,34 @@ fn is_late(b: &Value, at: Time) -> bool {
         && parse_stamp(text(b, "since")).is_none_or(|since| at - since > Duration::days(HUB_DAYS))
 }
 
-/// Record a crossing as told at once (`pushed`), or as left to the digest.
-async fn record_told(hub: &dyn Hub, key: &str, msg: &Message, pushed: bool) -> hub::Result<()> {
-    let body = &msg.body;
+/// Record a crossing as told so no later report of the same key and `since` is told again.
+async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> {
+    let since = text(body, "since");
     let now = hub.clock().now();
     // Never before `since`, by which `is_late` judges.
-    let at = parse_stamp(text(body, "since")).map_or(now, |since| since.max(now));
+    let at = parse_stamp(since).map_or(now, |since| since.max(now));
     let mut value = json!({ "key": key, "since": body["since"], "at": utc_stamp(at) });
     // Another kind can have a field of this name that its schema does not bound.
     if text(body, "kind") == "turns_at_limit" {
         value["tasks"] = body["tasks"].clone();
     }
-    if !pushed {
-        value["digest"] = json!(msg.env.id);
+    match hub.doc_create(&told_name_of(key, since), value).await {
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e),
     }
-    match hub.doc_create(&told_name(body), value).await {
+}
+
+/// Record a `hub_store` crossing delivered in a digest so neither a later digest nor a later
+/// urgent report tells it again.
+pub(crate) async fn record_hub_store_told(
+    hub: &dyn Hub,
+    key: &str,
+    since: &str,
+) -> hub::Result<()> {
+    let now = hub.clock().now();
+    let at = parse_stamp(since).map_or(now, |s| s.max(now));
+    let value = json!({ "key": key, "since": since, "at": utc_stamp(at) });
+    match hub.doc_create(&told_name_of(key, since), value).await {
         Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
         Err(e) => Err(e),
     }
@@ -794,9 +814,10 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let msg = input.msg;
     let k = input.key;
     if is_told_once(&msg.body) {
-        // The digest has no `turns_at_limit`, so one that is not urgent can be told later.
-        if input.pushed || text(&msg.body, "kind") == HUB_STORE {
-            record_told(hub, k, msg, input.pushed).await?;
+        // Record only urgent pushes here; a non-urgent `hub_store` crossing gets its record when a
+        // digest delivers its warning, so omitted warnings stay eligible and carry forward.
+        if input.pushed {
+            record_told(hub, k, &msg.body).await?;
         }
         let seen = change(hub, None, |ledger| {
             if ledger.seen_events.contains(&msg.env.id) {

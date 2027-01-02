@@ -56,6 +56,7 @@ struct Took {
     priority: Priority,
     link: String,
     said: Option<Said>,
+    digest: Option<digest::DigestItem>,
 }
 
 /// The items that no channel has taken yet, by the names of their documents.
@@ -294,10 +295,9 @@ impl Sender {
 
     async fn settle_digest(&self, item: &Item, settings: &Settings) -> Result<(), HubError> {
         if let Some(meta) = item.digest.as_ref() {
-            let (hub, id, q) = (self.hub.as_ref(), &item.id, &self.queue);
+            let (hub, q, w) = (self.hub.as_ref(), &self.queue, &self.waker);
             let (after, seq, from) = (meta.after, meta.through, self.from);
-            let w = &self.waker;
-            digest::settle(hub, id, after, seq, from, settings, q, w).await?;
+            digest::settle(hub, item, after, seq, from, settings, q, w).await?;
         }
         Ok(())
     }
@@ -427,6 +427,7 @@ impl Sender {
                             priority: item.priority,
                             link: item.link.clone(),
                             said: item.said.clone(),
+                            digest: item.digest.clone(),
                         };
                         // Kept: where the write below fails, it is not sent once more, even
                         // if a concurrent drop removed the entry while `send` was in flight.
@@ -477,6 +478,9 @@ impl Sender {
             item.priority = sent.priority;
             item.link = sent.link.clone();
             item.said = sent.said.clone();
+            if let Some(meta) = &sent.digest {
+                item.digest = Some(meta.clone());
+            }
             item.next_at = None;
             item.failures.clear();
             let value = to_value(&item).expect("an item is JSON");
