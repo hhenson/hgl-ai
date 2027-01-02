@@ -133,6 +133,13 @@ impl DigestItem {
         self.hub_store_after.unwrap_or(self.after).min(self.after)
     }
 
+    pub(crate) fn delivered_hub_store(&self, told: &str) -> bool {
+        let shown = self.shown_hub_stores.min(self.summary.hub_stores.len());
+        self.summary.hub_stores[..shown]
+            .iter()
+            .any(|store| store.told_name().as_deref() == Some(told))
+    }
+
     fn next_hub_store_after(&self, sent: bool) -> Option<u64> {
         let shown = if sent {
             self.shown_hub_stores.min(self.summary.hub_stores.len())

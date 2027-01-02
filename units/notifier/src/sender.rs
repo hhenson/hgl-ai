@@ -131,6 +131,16 @@ impl Queue {
         e.held = None;
     }
 
+    /// Whether an accepted digest still awaiting durable recording already delivered `told`.
+    fn took_hub_store(&self, told: &str) -> bool {
+        self.entries().values().any(|e| {
+            e.took
+                .as_ref()
+                .and_then(|t| t.digest.as_ref())
+                .is_some_and(|meta| meta.delivered_hub_store(told))
+        })
+    }
+
     /// Update the cached headline of an unsent item whose live title was reconciled.
     pub(crate) fn retitle(&self, name: &str, item: &Item) {
         let headline = item.notification().headline().to_owned();
@@ -353,7 +363,8 @@ impl Sender {
                             false
                         }
                     } else if let Some(told) = item.hub_store_told.as_deref() {
-                        stall::delivered_by_other(self.hub.as_ref(), told, &item.id).await?
+                        self.queue.took_hub_store(told)
+                            || stall::delivered_by_other(self.hub.as_ref(), told, &item.id).await?
                     } else {
                         false
                     };

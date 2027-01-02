@@ -701,13 +701,22 @@ async fn an_in_flight_digest_and_urgent_hub_store_deliver_each_crossing_once() {
         }
     }
 
-    for digest_ok in [true, false] {
+    enum Case {
+        Sent,
+        ToldWriteFails,
+        ChannelFails,
+    }
+
+    for case in [Case::Sent, Case::ToldWriteFails, Case::ChannelFails] {
         let fleet = Fleet::new(&[]).await;
         fleet.rule("urgent", json!([])).await;
         let (started_tx, mut started_rx) = mpsc::unbounded_channel();
         let release = Arc::new(Notify::new());
         let gate_next = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let first_answer = if digest_ok { None } else { Some("down") };
+        let first_answer = match case {
+            Case::ChannelFails => Some("down"),
+            Case::Sent | Case::ToldWriteFails => None,
+        };
         let answers = Arc::new(Mutex::new(VecDeque::from([first_answer, None])));
         let channels: Channels = {
             let release = release.clone();
@@ -749,27 +758,57 @@ async fn an_in_flight_digest_and_urgent_hub_store_deliver_each_crossing_once() {
         assert_eq!(handled(&mut up, "urgent-race-1").await, Handled::Done);
         assert!(fleet.item("urgent-race-1").await.is_some());
 
+        // Inject a hub failure on recording `delivered_by` after channel acceptance.
+        if matches!(case, Case::ToldWriteFails) {
+            let told = fleet
+                .notifier()
+                .doc_keys(hgl_ai_notifier::stall::TOLD_PREFIX)
+                .await
+                .unwrap();
+            assert_eq!(told.len(), 1);
+            fleet.bus.cut(&told[0], 0);
+        }
+
         // Release the in-flight digest send.
         release.notify_one();
 
-        if digest_ok {
-            fleet.settled("tick-digest-1", "sent", "").await;
-            fleet.settled("urgent-race-1", "dropped", "").await;
-            fleet
-                .once(digest::RECORD, |v| v.get("pending").is_none())
-                .await;
-            assert!(
-                started_rx.try_recv().is_err(),
-                "urgent item must not send after in-flight digest delivered the crossing"
-            );
-        } else {
-            let urgent_sent = started_rx.recv().await.unwrap();
-            assert!(urgent_sent.title.starts_with("stall: hub file store high:"));
-            fleet.settled("urgent-race-1", "sent", "").await;
-            fleet
-                .once(digest::RECORD, |v| v.get("pending").is_none())
-                .await;
-            assert!(started_rx.try_recv().is_err());
+        match case {
+            Case::Sent => {
+                fleet.settled("tick-digest-1", "sent", "").await;
+                fleet.settled("urgent-race-1", "dropped", "").await;
+                fleet
+                    .once(digest::RECORD, |v| v.get("pending").is_none())
+                    .await;
+                assert!(
+                    started_rx.try_recv().is_err(),
+                    "urgent item must not send after in-flight digest delivered the crossing"
+                );
+            }
+            Case::ToldWriteFails => {
+                // Digest backs off on the hub write error; urgent item is still dropped via the
+                // accepted in-memory `Took` record instead of sending a duplicate.
+                fleet.settled("urgent-race-1", "dropped", "").await;
+                assert!(
+                    started_rx.try_recv().is_err(),
+                    "urgent item must not send while accepted digest awaits durable told write"
+                );
+                // After backoff, the accepted digest finishes recording `sent` without resending.
+                fleet.after(30);
+                fleet.settled("tick-digest-1", "sent", "").await;
+                fleet
+                    .once(digest::RECORD, |v| v.get("pending").is_none())
+                    .await;
+                assert!(started_rx.try_recv().is_err());
+            }
+            Case::ChannelFails => {
+                let urgent_sent = started_rx.recv().await.unwrap();
+                assert!(urgent_sent.title.starts_with("stall: hub file store high:"));
+                fleet.settled("urgent-race-1", "sent", "").await;
+                fleet
+                    .once(digest::RECORD, |v| v.get("pending").is_none())
+                    .await;
+                assert!(started_rx.try_recv().is_err());
+            }
         }
         up.stop().await;
     }
