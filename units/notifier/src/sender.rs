@@ -38,6 +38,9 @@ struct Entry {
     why: String,
     /// The `wake` note whose answer it waits for, up to `next_at`.
     held: Option<String>,
+    /// Deferred while backing `doc.state.*` evidence is unreadable or invalid; skipped by
+    /// `due`/`next` until a later `watch` tick reconciles readable state.
+    deferred: bool,
     /// The channel that took it, until the document says so.
     took: Option<Took>,
 }
@@ -45,6 +48,12 @@ struct Entry {
 impl Entry {
     fn waits(&self, now: Time) -> bool {
         self.held.is_some() && self.next_at > now
+    }
+
+    /// Already-accepted notifications stay eligible for durable `sent` settlement even if
+    /// state reads later become uncertain.
+    fn is_deferred(&self) -> bool {
+        self.deferred && self.took.is_none()
     }
 }
 
@@ -79,6 +88,18 @@ impl Queue {
     /// Take an unsent item in, once, and wake the sender. It waits for the deputy where its
     /// first attempt is still to come at the end of `hold`.
     pub fn add(&self, item: &Item, now: Time, hold: Option<&Hold>) {
+        self.add_with_deferred(item, now, hold, false);
+    }
+
+    /// Take an unsent item in, optionally marking it deferred until readable state clears
+    /// uncertainty on a later `watch` tick.
+    pub(crate) fn add_with_deferred(
+        &self,
+        item: &Item,
+        now: Time,
+        hold: Option<&Hold>,
+        deferred: bool,
+    ) {
         let hold = hold.filter(|h| item.untried(h.until));
         let seq = item
             .source
@@ -94,9 +115,28 @@ impl Queue {
             title: item.notification().headline().to_owned(),
             why: String::new(),
             held: hold.map(|h| h.note.clone()),
+            deferred,
             took: None,
         });
-        self.wake.notify_one();
+        if !deferred {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Mark or clear uncertain-state deferral on a queued item, waking the sender when
+    /// cleared so a due retry can proceed immediately. Already-accepted entries stay
+    /// eligible for settlement independently of state-read deferral.
+    pub(crate) fn set_deferred(&self, name: &str, deferred: bool) {
+        let mut entries = self.entries();
+        if let Some(e) = entries.get_mut(name) {
+            let next = deferred && e.took.is_none();
+            if e.deferred != next {
+                e.deferred = next;
+                if !next {
+                    self.wake.notify_one();
+                }
+            }
+        }
     }
 
     pub fn remove(&self, name: &str) {
@@ -129,6 +169,7 @@ impl Queue {
             .or_insert_with(|| entry.clone());
         e.took = Some(took);
         e.held = None;
+        e.deferred = false;
     }
 
     /// Whether an accepted digest still awaiting durable recording already delivered `told`.
@@ -174,13 +215,17 @@ impl Queue {
     fn due(&self, now: Time) -> Option<(String, Entry)> {
         self.entries()
             .iter()
-            .filter(|(_, e)| e.next_at <= now)
+            .filter(|(_, e)| !e.is_deferred() && e.next_at <= now)
             .min_by_key(|(_, e)| (e.tried, e.seq))
             .map(|(name, e)| (name.clone(), e.clone()))
     }
 
     fn next(&self) -> Option<Time> {
-        self.entries().values().map(|e| e.next_at).min()
+        self.entries()
+            .values()
+            .filter(|e| !e.is_deferred())
+            .map(|e| e.next_at)
+            .min()
     }
 
     fn change(&self, name: &str, f: impl FnOnce(&mut Entry)) {
@@ -192,7 +237,11 @@ impl Queue {
     /// Try them now, as new ones: the channels have changed. What waits for the deputy
     /// waits for no channel.
     fn hurry(&self, now: Time) {
-        for e in self.entries().values_mut().filter(|e| !e.waits(now)) {
+        for e in self
+            .entries()
+            .values_mut()
+            .filter(|e| !e.waits(now) && !e.is_deferred())
+        {
             (e.next_at, e.tried) = (now, 0);
         }
     }
@@ -426,6 +475,39 @@ impl Sender {
                         }
                     }
                 }
+                if let Some(s) = item.stall.as_ref() {
+                    let (rules_doc, _, _) = self.live.read_rules(self.hub.as_ref()).await;
+                    let rules = rules_doc.ok().flatten();
+                    let rules = rules.as_deref().unwrap_or(&serde_json::Value::Null);
+                    match stall::check_target(
+                        self.hub.as_ref(),
+                        &s.target,
+                        &s.named_ids,
+                        s.state_backed,
+                        rules,
+                    )
+                    .await?
+                    {
+                        stall::StateCheck::Resolved => {
+                            item.state = ItemState::Dropped;
+                            item.next_at = None;
+                            let value = to_value(&item).expect("an item is JSON");
+                            match self.hub.doc_update(name, value, doc.revision).await {
+                                Ok(_) => {
+                                    self.queue.remove(name);
+                                    return Ok(());
+                                }
+                                Err(HubError::Conflict { .. }) => continue,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        stall::StateCheck::Uncertain => {
+                            self.queue.set_deferred(name, true);
+                            return Ok(());
+                        }
+                        stall::StateCheck::Active { .. } | stall::StateCheck::Unknown => {}
+                    }
+                }
                 if self.queue.epoch() != epoch {
                     continue;
                 }
@@ -516,5 +598,59 @@ impl Sender {
                 Err(e) => return Err(e),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepted_entry_stays_eligible_for_settlement_despite_deferral() {
+        let now: Time = "2026-12-18T00:00:00Z".parse().unwrap();
+        let queue = Queue::default();
+        let item = Item {
+            id: "stall-1".into(),
+            title: "stall still open: hgl-ai#2410 waiting on landing".into(),
+            priority: Priority::Urgent,
+            link: "https://forge.example/o/hgl-ai/issues/2410".into(),
+            source: None,
+            asked: None,
+            stall: None,
+            hub_store_told: None,
+            state: ItemState::Unsent,
+            channel: None,
+            failures: Vec::new(),
+            created_at: Some(now),
+            sent_at: None,
+            next_at: Some(now),
+            wake: None,
+            said: None,
+            digest: None,
+        };
+        let name = item.name();
+        queue.add_with_deferred(&item, now, None, true);
+        assert!(queue.due(now).is_none());
+        assert!(queue.next().is_none());
+
+        queue.set_deferred(&name, false);
+        let (_, entry) = queue.due(now).expect("un-deferred entry is due");
+        queue.record_took(
+            &name,
+            &entry,
+            Took {
+                channel: "ntfy",
+                at: now,
+                title: item.title.clone(),
+                priority: item.priority,
+                link: item.link.clone(),
+                said: None,
+                digest: None,
+            },
+        );
+        // A later uncertain tick attempting to defer must not block durable `sent` settlement.
+        queue.set_deferred(&name, true);
+        assert!(queue.due(now).is_some());
+        assert_eq!(queue.next(), Some(now));
     }
 }

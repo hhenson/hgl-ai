@@ -15,6 +15,28 @@ pub(crate) struct Book {
     pub fences: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub fresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<Stopped>,
+}
+
+/// A builder refused the plan of a compile. Nothing is compiled ahead by the same entry of
+/// the settings again: each group has one build.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub(crate) struct Stopped {
+    pub build: String,
+    pub why: String,
+    /// The entry as JSON, so that a field that is new or gone damages no journal.
+    pub entry: Value,
+}
+
+impl Stopped {
+    pub fn alarm(&self) -> String {
+        format!(
+            "compiling ahead has stopped, each group has one build: {}: {}. Correct the build \
+             recipe, then turn compile_ahead off and on or change its entry",
+            self.build, self.why
+        )
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -125,6 +147,12 @@ impl Book {
     pub fn ids(&self) -> std::collections::BTreeSet<String> {
         let jobs = self.rows.iter().flat_map(|row| &row.jobs);
         jobs.map(|job| job.id.clone()).collect()
+    }
+
+    /// What stops this entry of the settings. One that was changed or is off has no stop.
+    pub fn stop(&self, entry: Option<&crate::settings::CompileAhead>) -> Option<&Stopped> {
+        let stopped = self.stopped.as_ref()?;
+        (stopped.entry == entry?.entry()).then_some(stopped)
     }
 
     pub fn running(&self) -> usize {

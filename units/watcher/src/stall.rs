@@ -37,7 +37,7 @@ pub struct Stall {
     pub key: String,
     /// For `not_run_wait` target `gate`: work ids named in this stall.
     pub gate_ids: Vec<String>,
-    /// Optional repeat cadence while active (`disk`, `unread_inbox`).
+    /// Optional repeat cadence while active (`disk`, `unread_inbox`, `bucket_size`).
     pub repeat_every: Option<TimeDelta>,
     /// Optional severity tag (`disk`: `"low"` / `"critical"`): a change re-reports.
     pub level_tag: Option<String>,
@@ -65,9 +65,9 @@ impl Stall {
 
 /// The contract of every stall that the watcher writes, whatever its kind, also of one
 /// that an earlier version left in the outbox.
-pub(crate) const CONTRACT: &str = "evt.watcher.stall.v6";
+pub(crate) const CONTRACT: &str = "evt.watcher.stall.v9";
 /// The version of [`CONTRACT`].
-pub(crate) const VERSION: u32 = 6;
+pub(crate) const VERSION: u32 = 9;
 
 /// The `limit` object on a stall event body.
 pub fn limit_secs(name: &str, limit: TimeDelta) -> Value {

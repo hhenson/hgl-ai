@@ -568,14 +568,26 @@ pub struct RecipeWait {
     pub max_trains: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct CompileAhead {
+    /// setting: false | file | rules: fallback for lander.compile_ahead
     pub checks: bool,
+    /// setting: 1 | file | rules: fallback for lander.compile_ahead
     pub at_once: usize,
+    /// setting: 16 | file | rules: fallback for lander.compile_ahead
     pub length: usize,
+    /// setting: 21600 | file | rules: fallback for lander.compile_ahead
     pub keep_seconds: u32,
+    /// setting: 3600 | file | rules: fallback for lander.compile_ahead
     pub timeout_seconds: u32,
+}
+
+impl CompileAhead {
+    /// As the journal keeps it.
+    pub(crate) fn entry(&self) -> serde_json::Value {
+        serde_json::json!(self)
+    }
 }
 
 impl Default for CompileAhead {
@@ -601,18 +613,20 @@ pub(crate) enum GroupProof {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    /// Read only by the check of landing rules. Each group has its full gate (#7597).
+    /// Read only by the check of landing rules. Each group has its full gate (#8822).
     #[serde(default)]
     pub(crate) group_proof: BTreeMap<String, GroupProof>,
     /// Repository for which the builder generates the built-in `checks-*` steps itself.
     /// setting: none | file | receiver: must match the builder's judge repository
     #[serde(default)]
     pub(crate) judge_repository: Option<String>,
+    /// setting: empty | file | rules: fallback for lander.compile_ahead
     #[serde(default)]
     pub(crate) compile_ahead: BTreeMap<String, CompileAhead>,
     #[serde(default)]
     pub write_v5: bool,
     /// Write `landing-attempt.v6` and v7. Only once every reader of them runs.
+    /// setting: false | file | rules: fallback for lander.write_scoped
     #[serde(default)]
     pub write_scoped: bool,
     /// Where `write_scoped` also writes `landing-attempt.v9`, for a repository train of
@@ -869,9 +883,10 @@ impl Live {
             let mut s = state.effective.clone();
             state.rules.apply_repo(&mut s, repo);
             format!(
-                "{repo}: {}, gate.stop_on_failure {}, recipe_wait {:?}, hold_labels {:?}, write_version_five {}, train {}",
+                "{repo}: {}, gate.stop_on_failure {}, recipe_wait {:?}, hold_labels {:?}, write_version_five {}, train {}, compile_ahead {}",
                 s.wide.line(), s.gate.stop_on_failure, s.recipe_limits(repo), s.hold_labels,
-                s.write_v5, s.train_repositories.contains(repo)
+                s.write_v5, s.train_repositories.contains(repo),
+                s.compile_ahead.get(repo).map_or("off".into(), |c| format!("{c:?}"))
             )
         }).collect::<Vec<_>>();
         let line = if rows.is_empty() {
@@ -1048,6 +1063,74 @@ mod tests {
         assert!(!demo.train_repositories.contains("demo"));
         assert!(demo.train_repositories.contains("other"));
         assert!(live.rules_shown().1.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compile_ahead_and_scoped_marks_are_live_rules_over_the_file() -> Result<()> {
+        use hgl_ai_kit::hub::{Hub, memory::MemoryHub};
+        use serde_json::{Value, json};
+
+        let (hub, _) = MemoryHub::scripted();
+        let (lander, writer) = (hub.connect("lander"), hub.connect("rules"));
+        let key = crate::review_policy::PolicyDoc::RULES;
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            file.path(),
+            format!(
+                "{FILE}write_scoped=true\ntrain_repositories=['demo','other']\n\
+                 [lander.compile_ahead.demo]\nat_once=3\n"
+            ),
+        )?;
+        let live = Live::open(file.path())?;
+        let mut revision = writer.doc_create(key, json!({})).await?;
+        let mut set = async |rules: Value| -> Result<Option<String>> {
+            let doc = json!({"lander":rules});
+            revision = writer.doc_update(key, doc, revision).await?;
+            live.refresh_rules(&lander).await?;
+            Ok(live.rules_shown().1)
+        };
+        let ahead = |repo: &str| live.for_repo(repo).compile_ahead.get(repo).copied();
+        let file_entry = CompileAhead {
+            at_once: 3,
+            ..Default::default()
+        };
+        assert_eq!((ahead("demo"), ahead("other")), (Some(file_entry), None));
+
+        // `off` goes before the file's entry. A field of a later contract is left out.
+        let entry = json!({
+            "at_once":0,"length":4,"keep_seconds":60,"timeout_seconds":90,"checks":true,"new":1
+        });
+        let rules = json!({"write_scoped":false,"compile_ahead":{"demo":"off","other":entry}});
+        assert_eq!(set(rules).await?, None);
+        assert!(!live.current().write_scoped && !live.for_repo("demo").write_scoped);
+        let other = CompileAhead {
+            checks: true,
+            at_once: 0,
+            length: 4,
+            keep_seconds: 60,
+            timeout_seconds: 90,
+        };
+        assert_eq!((ahead("demo"), ahead("other")), (None, Some(other)));
+        assert!(live.rules_shown().0.contains("compile_ahead off"));
+        // The defaults that a check of the rules goes by stay those of the file.
+        assert_eq!(live.captured().0.compile_ahead["demo"], file_entry);
+
+        // Without the train an entry cannot work, whoever made it. `off` can.
+        let train = json!({"demo":false});
+        for bad in [
+            json!({"train_repositories":train}),
+            json!({"compile_ahead":{"new":entry}}),
+        ] {
+            assert!(set(bad).await?.unwrap().contains("compile_ahead entry for"));
+            assert_eq!(ahead("other"), Some(other));
+        }
+        let off = json!({"train_repositories":train,"compile_ahead":{"demo":"off"}});
+        assert_eq!(set(off).await?, None);
+
+        assert_eq!(set(json!({})).await?, None);
+        assert!(live.current().write_scoped);
+        assert_eq!((ahead("demo"), ahead("other")), (Some(file_entry), None));
         Ok(())
     }
 

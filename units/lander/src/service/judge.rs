@@ -16,6 +16,19 @@ pub(super) enum Next {
     Again,
 }
 
+enum StageOutcome {
+    Done(Box<Judged>),
+    Ready(Box<StagedJudge>),
+}
+
+struct StagedJudge {
+    j: Judged,
+    staged: Staged,
+    unit: String,
+    clean: Result<()>,
+    gate: Result<()>,
+}
+
 impl Lander {
     /// Ask the receiver for the visit of each head that Forge has told of
     /// since the last look. Keep the queued refusals even on error so
@@ -267,8 +280,9 @@ impl Lander {
             .await?;
         let said = asked.as_ref().map_err(String::as_str);
         // Leave stack space for dispatch in the same round.
-        let mut judged =
-            Box::pin(self.judge(lane, s, ask, said, (&view, task), path_failure, survey)).await?;
+        let mut judged = self
+            .judge(lane, s, ask, said, (&view, task), path_failure, survey)
+            .await?;
         judged.batch = Some(lane.batch);
         judged.onward = judged.standing.minimum.is_some().then(|| view.onward());
         Ok((asked, view, judged))
@@ -490,7 +504,7 @@ impl Lander {
                 judged.stands = false;
             }
         }
-        let body = Box::pin(self.status_now(ask, &mut judged, place)).await?;
+        let body = self.status_now(ask, &mut judged, place).await?;
         let end = judged.standing.end();
         let waits = end.is_none() && !judged.standing.holds();
         let news = lane.told.get(&ask.request) != Some(&body);
@@ -687,242 +701,87 @@ impl Lander {
 
     /// Read git, the settings, the evidence and the gate. It writes only the
     /// staged merge on the second host.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn judge(
+    pub(super) fn judge<'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        s: &'f Settings,
+        ask: &'f LandAsk,
+        asked: Result<&'f Asked, &'f str>,
+        seen: (&'f View, Option<u64>),
+        path_failure: Option<(String, anyhow::Error)>,
+        survey: Option<&'f crate::journal::Survey>,
+    ) -> futures::future::BoxFuture<'f, Result<Judged>> {
+        Box::pin(self.judge_inner(lane, s, ask, asked, seen, path_failure, survey))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn judge_inner(
         &self,
         lane: &mut Lane,
         s: &Settings,
         ask: &LandAsk,
         asked: Result<&Asked, &str>,
-        (view, task): (&View, Option<u64>),
+        seen: (&View, Option<u64>),
         path_failure: Option<(String, anyhow::Error)>,
         survey: Option<&crate::journal::Survey>,
     ) -> Result<Judged> {
+        let mut prepared = match self
+            .stage_and_plan(lane, s, ask, asked, seen, path_failure, survey)
+            .await?
+        {
+            StageOutcome::Done(j) => return Ok(*j),
+            StageOutcome::Ready(prepared) => prepared,
+        };
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
-        let (ws, forge) = (&remotes.ws, &remotes.forge);
-        let main = match survey {
-            Some(scan) => Ok(scan.refs.get(MAIN).cloned()),
-            None => ws.remote_ref(forge, MAIN).await,
-        };
-        // What the record alone ends needs nothing of git: the pull ref of a
-        // closed change can be gone, and its merge need not stage.
-        if let Some(over) = over(ask, view, task) {
-            let mut j = Judged {
-                main: main.ok().flatten(),
-                ..Default::default()
-            };
-            j.standing.take::<()>(1, Err(over));
-            return Ok(j);
-        }
-        let main = main?.context("main is absent")?;
-        let head = match survey {
-            Some(scan) if asked.is_ok() && scan.refs.get(&pull_ref(ask.pr)) == Some(&ask.head) => {
-                Some(ask.head.clone())
-            }
-            // A moved ref can end the request. Confirm it after the receiver answer.
-            _ => ws.remote_ref(forge, &pull_ref(ask.pr)).await?,
-        };
-        let mut j = Judged {
-            main: Some(main.clone()),
-            ..Default::default()
-        };
-        if !j.check_head(ask, head.as_deref(), path_failure) {
-            return Ok(j);
-        }
-        let cached = lane.train.is_some()
-            && lane
-                .merges
-                .get(&ask.request)
-                .is_some_and(|m| m.matches(&main, ask));
-        let ends = if cached {
-            Ok(())
-        } else {
-            remotes.fetch_ends(ask.pr, &main, &ask.head).await
-        };
-        if ends.is_ok() {
-            j.fetched = true;
-            // Against an older `main` its own landings would count as the change's (#4815).
-            let known = lane.known_mains();
-            let newer = match remotes.newer_main(&main, &ask.head, &known).await {
-                Ok(newer) => newer,
-                Err(e) if e.is::<Unmet>() => {
-                    j.standing.take::<()>(1, Err(e));
-                    return Ok(j);
-                }
-                Err(e) => return Err(e),
-            };
-            if let Some(newer) = newer {
-                let why = older_main(&main, &newer);
-                j.standing.take::<()>(1, Err(on(1, why)));
-                return Ok(j);
-            }
-            // Nor is a gate asked for or a merge staged on one that can be older.
-            if !lane.mains.whole() {
-                j.standing.take::<()>(1, Err(on(1, UNREAD)));
-                return Ok(j);
-            }
-        }
-        let staged = match ends {
-            Ok(()) if let Some(train) = &lane.train => {
-                let cache = lane.merges.get_mut(&ask.request).filter(|_| cached);
-                train.stage(ws, &main, ask, cache).await
-            }
-            Ok(()) => {
-                let now = self.now();
-                remotes.stage_fetched(ask.pr, &main, &ask.head, now).await
-            }
-            Err(e) => Err(e),
-        };
-        let staged = match staged {
-            Ok(staged) => staged,
-            Err(ref e) if let Some(conflict) = e.downcast_ref::<train::PrefixConflict>() => {
-                let enabled = lane.train.as_ref().is_some_and(|t| t.compiling);
-                train::ahead::conflict(&mut j, enabled, conflict);
-                return Ok(j);
-            }
-            Err(e) if e.is::<Unmet>() => {
-                j.standing.take::<()>(6, Err(e));
-                return Ok(j);
-            }
-            Err(e) => return Err(e),
-        };
+        let base = prepared.j.main.as_deref().context("main is absent")?;
         let stage = match &lane.train {
             Some(_) => Stage::Member {
-                base: &main,
-                merge: &staged.merge,
+                base,
+                merge: &prepared.staged.merge,
             },
             None => Stage::Single,
         };
-        let main = &staged.main;
-        // The push brings these commits to `main`, and the forge acts on their
-        // closing keywords then.
-        let commits = match ws.commit_messages(main, &ask.head).await {
-            Ok(commits) => commits,
-            Err(e) if e.is::<Unmet>() => {
-                j.standing.take::<()>(1, Err(e));
-                return Ok(j);
-            }
-            Err(e) => return Err(e),
-        };
-        let closes = closing::check(&s.full(&ask.repo), ask.task(), &commits);
-        let clean = if closes.is_ok() {
-            hygiene::check(ws, &staged).await?
-        } else {
-            closes
-        };
-        if clean.is_err() && !lane.flow_destination {
-            j.standing.take(1, clean);
-            return Ok(j);
-        }
-        if let Some(why) = &view.unproved {
-            j.standing.take::<()>(1, Err(on(1, why.as_str())));
-            return Ok(j);
-        }
-        let target = Target {
-            repo: &ask.repo,
-            issue: ask.task(),
-            pr: ask.pr,
-            head: &ask.head,
-            main,
-        };
-        let changes = match remotes.landing_changes(target, &staged.merge, stage).await {
-            Ok(paths) => paths,
-            Err(e) if e.is::<Unmet>() => {
-                j.standing.take::<()>(1, Err(e));
-                return Ok(j);
-            }
-            Err(e) => return Err(e),
-        };
-        let paths = changes.combined();
-        let mut unplanned = None;
-        let chosen = match landing_file(s) {
-            Ok(file) => match choose(ws, &ask.repo, &file, &paths, [main, &staged.merge]).await? {
-                Err(e) if lane.flow_destination => {
-                    unplanned = Some(e);
-                    Ok((plan::REPOSITORY.to_owned(), file))
-                }
-                other => other.map(|unit| (unit, file)),
-            },
-            Err(e) => Err(on(5, e.to_string())),
-        };
-        let Some((unit, file)) = j.standing.take(1, chosen) else {
-            return Ok(j);
-        };
-        j.rows = plan::rows(&file, &ask.repo).clone();
-        j.scope = plan::scope(&unit, &j.rows);
-        j.change = Some(Changes {
-            unit: unit.clone(),
-            paths,
-        });
-        let source = Source {
-            ws,
-            file: &file,
-            repo: &ask.repo,
-            staged: &staged,
-            checks: s.checks.as_deref(),
-        };
-        let targets = if let Some(e) = unplanned {
-            Err(e)
-        } else if lane.train.is_some() && !plan::whole(&j.rows) {
-            source.member_targets(&unit, &changes).await
-        } else {
-            Box::pin(source.targets(&unit)).await
-        };
-        if lane.train.is_some() {
-            j.member_paths = Some(changes);
-        }
-        let gate = match targets {
-            Ok(targets) => {
-                j.targets = targets;
-                let own = lane.gates.iter().filter(|row| row.request == ask.request);
-                let own: Vec<_> = own.cloned().collect();
-                let past = Past::new(ws, &staged, &unit, &own);
-                let above = if lane.train.is_some() {
-                    Ok(None)
-                } else {
-                    Box::pin(self.above(lane, &source, ask, &unit, &own, &mut j)).await
-                };
-                match above {
-                    Ok(above) => {
-                        let on = (&staged, &past, above.as_ref());
-                        Box::pin(self.gate(lane, ask, asked, view, on, &mut j)).await
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            Err(e) => Err(e),
-        };
-        let scope: Vec<_> = j.scope.iter().map(String::as_str).collect();
+        let scope: Vec<_> = prepared.j.scope.iter().map(String::as_str).collect();
         let full = s.full(&ask.repo);
         let holds = || s.hold_labels.clone();
+        let view = seen.0;
         let mut judge = Self::decision_gate(
             s,
             asked,
             view,
             &scope,
             &full,
-            &unit,
-            &j.rows,
-            &j.work,
+            &prepared.unit,
+            &prepared.j.rows,
+            &prepared.j.work,
             &holds,
             &|| false,
             &|| Box::pin(async { Ok(()) }),
         );
         judge.started = match lane.train {
             Some(_) => lane.started.contains(&ask.request),
-            None => j.running || j.begun || !j.work.is_empty(),
+            None => prepared.j.running || prepared.j.begun || !prepared.j.work.is_empty(),
         };
-        j.standing = judge
+        prepared.j.standing = judge
             .standing(
                 self.hub.as_ref(),
                 remotes,
                 ask,
-                &staged,
+                &prepared.staged,
                 lane.mark.as_deref(),
                 stage,
                 survey,
             )
             .await;
+        let StagedJudge {
+            mut j,
+            staged,
+            unit,
+            clean,
+            gate,
+        } = *prepared;
         if let Err(e) = clean {
             if j.standing.flow.as_ref().is_some_and(|f| f.mark.is_some()) {
                 j.standing.proof::<()>(1, Err(e));
@@ -938,6 +797,13 @@ impl Lander {
                 j.targets.clear();
             }
             if j.targets.is_empty() {
+                let target = Target {
+                    repo: &ask.repo,
+                    issue: ask.task(),
+                    pr: ask.pr,
+                    head: &ask.head,
+                    main: &staged.main,
+                };
                 let originals =
                     complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
                 let push = crate::tier::bound(target, &originals)?.0.after;
@@ -962,9 +828,271 @@ impl Lander {
         Ok(j)
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn stage_and_plan<'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        s: &'f Settings,
+        ask: &'f LandAsk,
+        asked: Result<&'f Asked, &'f str>,
+        seen: (&'f View, Option<u64>),
+        path_failure: Option<(String, anyhow::Error)>,
+        survey: Option<&'f crate::journal::Survey>,
+    ) -> futures::future::BoxFuture<'f, Result<StageOutcome>> {
+        Box::pin(self.stage_and_plan_inner(lane, s, ask, asked, seen, path_failure, survey))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_and_plan_inner(
+        &self,
+        lane: &mut Lane,
+        s: &Settings,
+        ask: &LandAsk,
+        asked: Result<&Asked, &str>,
+        (view, task): (&View, Option<u64>),
+        path_failure: Option<(String, anyhow::Error)>,
+        survey: Option<&crate::journal::Survey>,
+    ) -> Result<StageOutcome> {
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        let (ws, forge) = (&remotes.ws, &remotes.forge);
+        let main = match survey {
+            Some(scan) => Ok(scan.refs.get(MAIN).cloned()),
+            None => ws.remote_ref(forge, MAIN).await,
+        };
+        // What the record alone ends needs nothing of git: the pull ref of a
+        // closed change can be gone, and its merge need not stage.
+        if let Some(over) = over(ask, view, task) {
+            let mut j = Judged {
+                main: main.ok().flatten(),
+                ..Default::default()
+            };
+            j.standing.take::<()>(1, Err(over));
+            return Ok(StageOutcome::Done(Box::new(j)));
+        }
+        let main = main?.context("main is absent")?;
+        let head = match survey {
+            Some(scan) if asked.is_ok() && scan.refs.get(&pull_ref(ask.pr)) == Some(&ask.head) => {
+                Some(ask.head.clone())
+            }
+            // A moved ref can end the request. Confirm it after the receiver answer.
+            _ => ws.remote_ref(forge, &pull_ref(ask.pr)).await?,
+        };
+        let mut j = Judged {
+            main: Some(main.clone()),
+            ..Default::default()
+        };
+        if !j.check_head(ask, head.as_deref(), path_failure) {
+            return Ok(StageOutcome::Done(Box::new(j)));
+        }
+        let cached = lane.train.is_some()
+            && lane
+                .merges
+                .get(&ask.request)
+                .is_some_and(|m| m.matches(&main, ask));
+        let ends = if cached {
+            Ok(())
+        } else {
+            remotes.fetch_ends(ask.pr, &main, &ask.head).await
+        };
+        if ends.is_ok() {
+            j.fetched = true;
+            // Against an older `main` its own landings would count as the change's (#4815).
+            let known = lane.known_mains();
+            let newer = match remotes.newer_main(&main, &ask.head, &known).await {
+                Ok(newer) => newer,
+                Err(e) if e.is::<Unmet>() => {
+                    j.standing.take::<()>(1, Err(e));
+                    return Ok(StageOutcome::Done(Box::new(j)));
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(newer) = newer {
+                let why = older_main(&main, &newer);
+                j.standing.take::<()>(1, Err(on(1, why)));
+                return Ok(StageOutcome::Done(Box::new(j)));
+            }
+            // Nor is a gate asked for or a merge staged on one that can be older.
+            if !lane.mains.whole() {
+                j.standing.take::<()>(1, Err(on(1, UNREAD)));
+                return Ok(StageOutcome::Done(Box::new(j)));
+            }
+            if lane.train.is_none() && lane.stack_libs_main.as_deref() != Some(main.as_str()) {
+                let libs = crate::libs::read_users_for_past(ws, &[main.as_str()]).await;
+                lane.stack.set_libs(libs);
+                lane.stack_libs_main = Some(main.clone());
+            }
+        }
+        let staged = match ends {
+            Ok(()) if let Some(train) = &lane.train => {
+                let cache = lane.merges.get_mut(&ask.request).filter(|_| cached);
+                train.stage(ws, &main, ask, cache).await
+            }
+            Ok(()) => {
+                let now = self.now();
+                remotes.stage_fetched(ask.pr, &main, &ask.head, now).await
+            }
+            Err(e) => Err(e),
+        };
+        let staged = match staged {
+            Ok(staged) => staged,
+            Err(ref e) if let Some(conflict) = e.downcast_ref::<train::PrefixConflict>() => {
+                let enabled = lane.train.as_ref().is_some_and(|t| t.compiling);
+                train::ahead::conflict(&mut j, enabled, conflict);
+                return Ok(StageOutcome::Done(Box::new(j)));
+            }
+            Err(e) if e.is::<Unmet>() => {
+                j.standing.take::<()>(6, Err(e));
+                return Ok(StageOutcome::Done(Box::new(j)));
+            }
+            Err(e) => return Err(e),
+        };
+        let stage = match &lane.train {
+            Some(_) => Stage::Member {
+                base: &main,
+                merge: &staged.merge,
+            },
+            None => Stage::Single,
+        };
+        let main = &staged.main;
+        // The push brings these commits to `main`, and the forge acts on their
+        // closing keywords then.
+        let commits = match ws.commit_messages(main, &ask.head).await {
+            Ok(commits) => commits,
+            Err(e) if e.is::<Unmet>() => {
+                j.standing.take::<()>(1, Err(e));
+                return Ok(StageOutcome::Done(Box::new(j)));
+            }
+            Err(e) => return Err(e),
+        };
+        let closes = closing::check(&s.full(&ask.repo), ask.task(), &commits);
+        let clean = if closes.is_ok() {
+            hygiene::check(ws, &staged).await?
+        } else {
+            closes
+        };
+        if clean.is_err() && !lane.flow_destination {
+            j.standing.take(1, clean);
+            return Ok(StageOutcome::Done(Box::new(j)));
+        }
+        if let Some(why) = &view.unproved {
+            j.standing.take::<()>(1, Err(on(1, why.as_str())));
+            return Ok(StageOutcome::Done(Box::new(j)));
+        }
+        let target = Target {
+            repo: &ask.repo,
+            issue: ask.task(),
+            pr: ask.pr,
+            head: &ask.head,
+            main,
+        };
+        let changes = match remotes.landing_changes(target, &staged.merge, stage).await {
+            Ok(paths) => paths,
+            Err(e) if e.is::<Unmet>() => {
+                j.standing.take::<()>(1, Err(e));
+                return Ok(StageOutcome::Done(Box::new(j)));
+            }
+            Err(e) => return Err(e),
+        };
+        let paths = changes.combined();
+        let mut unplanned = None;
+        let chosen = match landing_file(s) {
+            Ok(file) => match choose(ws, &ask.repo, &file, &paths, [main, &staged.merge]).await? {
+                Err(e) if lane.flow_destination => {
+                    unplanned = Some(e);
+                    Ok((
+                        plan::Chosen {
+                            primary: plan::REPOSITORY.to_owned(),
+                            is_library: false,
+                            lib_users: BTreeSet::new(),
+                        },
+                        file,
+                    ))
+                }
+                other => other.map(|chosen| (chosen, file)),
+            },
+            Err(e) => Err(on(5, e.to_string())),
+        };
+        let Some((chosen, file)) = j.standing.take(1, chosen) else {
+            return Ok(StageOutcome::Done(Box::new(j)));
+        };
+        let unit = chosen.primary.clone();
+        j.rows = plan::rows(&file, &ask.repo).clone();
+        j.scope = plan::scope_of(&chosen, &j.rows);
+        j.is_library = chosen.is_library;
+        j.change = Some(Changes {
+            unit: unit.clone(),
+            paths,
+            extra_targets: BTreeSet::new(),
+        });
+        let source = Source {
+            ws,
+            file: &file,
+            repo: &ask.repo,
+            staged: &staged,
+            checks: s.checks.as_deref(),
+        };
+        let targets = if let Some(e) = unplanned {
+            Err(e)
+        } else if lane.train.is_some() && !plan::whole(&j.rows) {
+            source.member_targets(&unit, &changes).await
+        } else {
+            Box::pin(source.targets(&unit)).await
+        };
+        if lane.train.is_some() {
+            j.member_paths = Some(changes);
+        }
+        let gate = match targets {
+            Ok(targets) => {
+                if let Some(change) = &mut j.change {
+                    change.extra_targets = targets.iter().skip(1).map(|t| t.unit.clone()).collect();
+                }
+                let target_names: Vec<String> = targets.iter().map(|t| t.unit.clone()).collect();
+                let single_unit = targets.len() == 1 && !j.is_library;
+                j.targets = targets;
+                let own = lane.gates.iter().filter(|row| row.request == ask.request);
+                let own: Vec<_> = own.cloned().collect();
+                let past = Past::for_targets(ws, &staged, target_names, &own);
+                let above = if lane.train.is_some() || !single_unit {
+                    Ok(None)
+                } else {
+                    self.above(lane, &source, ask, &unit, &own, &mut j).await
+                };
+                match above {
+                    Ok(above) => {
+                        let on = (&staged, &past, above.as_ref());
+                        self.gate(lane, ask, asked, view, on, &mut j).await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        Ok(StageOutcome::Ready(Box::new(StagedJudge {
+            j,
+            staged,
+            unit,
+            clean,
+            gate,
+        })))
+    }
+
     /// What the gate of this change stands on, if it depends on asks ahead of it. Its base
     /// is the `main` of now with those merged in the order of landing.
-    pub(super) async fn above(
+    #[inline(never)]
+    pub(super) fn above<'f>(
+        &'f self,
+        lane: &'f Lane,
+        source: &'f Source<'f>,
+        ask: &'f LandAsk,
+        unit: &'f str,
+        own: &'f [AskedOn],
+        j: &'f mut Judged,
+    ) -> futures::future::BoxFuture<'f, Result<Option<Above>>> {
+        Box::pin(self.above_inner(lane, source, ask, unit, own, j))
+    }
+
+    async fn above_inner(
         &self,
         lane: &Lane,
         source: &Source<'_>,
@@ -1067,8 +1195,28 @@ pub(super) async fn changed(
     let (tree, paths) = remotes.merged_paths(main, &ask.head, Stage::Single).await?;
     let paths = paths.combined();
     let file = landing_file(s)?;
-    let unit = choose(ws, &ask.repo, &file, &paths, [main, &tree]).await??;
-    Ok(Changes { unit, paths })
+    let chosen = choose(ws, &ask.repo, &file, &paths, [main, &tree]).await??;
+    let mut extra_targets = BTreeSet::new();
+    if chosen.is_library || !chosen.lib_users.is_empty() {
+        let libs = crate::libs::read_users_for_past(ws, &[main, &tree]).await;
+        for lib in &chosen.lib_users {
+            extra_targets.insert(lib.clone());
+            if let Some(users) = libs.get(lib) {
+                extra_targets.extend(users.iter().cloned());
+            }
+        }
+        if chosen.is_library
+            && let Some(users) = libs.get(&chosen.primary)
+        {
+            extra_targets.extend(users.iter().cloned());
+        }
+        extra_targets.remove(&chosen.primary);
+    }
+    Ok(Changes {
+        unit: chosen.primary,
+        paths,
+        extra_targets,
+    })
 }
 
 /// The gate of these paths. The outer error is git's, the inner says why
@@ -1079,7 +1227,7 @@ pub(super) async fn choose(
     file: &Value,
     paths: &BTreeSet<String>,
     commits: [&str; 2],
-) -> Result<Result<String>> {
+) -> Result<Result<plan::Chosen>> {
     let rows = plan::rows(file, repo);
     if plan::whole(rows) {
         let trees = ["units/ in main", "units/ in the merge"];
@@ -1092,7 +1240,7 @@ pub(super) async fn choose(
             }
         }
     }
-    Ok(plan::unit_of(repo, rows, paths))
+    Ok(plan::choose(repo, rows, paths))
 }
 
 /// Why the record so far ends this ask, whatever git and the gate say: the

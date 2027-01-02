@@ -40,10 +40,11 @@ impl Lane {
     pub(super) fn train_targets(
         &self,
         ws: &Workspace,
+        repo: &str,
         (base, tip, pr): (&str, &str, Option<u64>),
         judge: &Judge,
         told: Told<'_>,
-    ) -> Result<Option<BTreeSet<String>>> {
+    ) -> Result<Option<(BTreeSet<String>, BTreeSet<String>)>> {
         let src = &ws.src;
         let Some(members) = chain(base, tip, pr, &self.train_commits(src, base, tip)?)? else {
             return Ok(None);
@@ -57,14 +58,20 @@ impl Lane {
             .zip(&starts)
             .map(|(m, start)| [&m.head, start]);
         let changes = self.changes(src, &merges.chain(own).collect::<Vec<_>>())?;
-        self.prove_merges(src, &members)?;
+        self.prove_merges(src, repo, &members)?;
         let units = self.targets(ws, judge, &changes)?;
         let (units, before) = units.split_at(members.len());
         ensure!(
             units == before,
             WrongTarget("train member changes target on merge".into())
         );
-        Ok(Some(units.iter().cloned().collect()))
+        let mut all_units = BTreeSet::new();
+        let mut all_libs = BTreeSet::new();
+        for found in units {
+            all_units.extend(found.units.iter().cloned());
+            all_libs.extend(found.libs.iter().cloned());
+        }
+        Ok(Some((all_units, all_libs)))
     }
 
     /// The first parents from `tip` back to `base`, each with its tree, parents and subject.
@@ -125,14 +132,14 @@ impl Lane {
     }
 
     /// Each member is the clean merge of its two parents, by the attributes of the first one.
-    fn prove_merges(&self, src: &str, members: &[Member]) -> Result<()> {
+    fn prove_merges(&self, src: &str, repo: &str, members: &[Member]) -> Result<()> {
         let merges: Vec<_> = members
             .iter()
             .map(|m| (m.parent.as_str(), m.head.as_str()))
             .collect();
         let merged = self
             .exec
-            .merge_trees(src, crate::unit::HOME, &merges)
+            .merge_trees(src, repo, &merges)
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         ensure!(
             merged.ok && merged.stdout.lines().eq(members.iter().map(|m| &m.tree)),

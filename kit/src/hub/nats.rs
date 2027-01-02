@@ -63,7 +63,7 @@ use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocRow, DocRows, DocWrite, Draft, EVENTS, EventStep,
     EventsFence, ExpectedTail, HOST_PREFIX, Held, Hub, HubError, Malformed, Message, NOTES,
     NoteInbox, NoteTarget, Place, ReplyTarget, ReplyWrite, Result, Revision, Revisions, Seat,
-    SendReceipt, StreamState, UnreadDoc, another_request, binding, bucket_made_again,
+    SendReceipt, StreamState, UnreadDoc, ack_wait, another_request, binding, bucket_made_again,
     check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_limit,
     check_message_stream, check_name, control_inbox_filters, covers, event_step,
     expiring_control_filters, expiring_note_filters, first_after, gap_before, is_host, is_reply_to,
@@ -87,7 +87,9 @@ pub const REPLIES: &str = "REPLY";
 pub const REPLY_PREFIX: &str = "_reply";
 /// Revisions kept for each key of a unit's bucket (v2's `STATE_HISTORY`).
 pub const HISTORY: i64 = 5;
-/// A delivery not acknowledged in this time comes again (v2's `INBOX_ACK_WAIT`).
+/// The most that a delivery neither acknowledged nor extended takes to come again (v2's
+/// `INBOX_ACK_WAIT`): the default of `[kit] ack_wait`, for the requests of a service, and of
+/// `serial_ack_wait`, for events and notes, and the wait of a seat's inbox.
 pub const ACK_WAIT: Duration = Duration::from_secs(300);
 /// No cap on the deliveries that a durable has given and not had settled: one held, or put
 /// off for a while, keeps its slot, so under a cap enough of them stop what comes after. For
@@ -117,6 +119,9 @@ pub const REQUEST_HEADER: &str = "Hgl-Request";
 /// Original REQ sequence on passes and replies, independent of the content binding. An
 /// older program writes none.
 const REQUEST_SEQ: &str = "Hgl-Request-Sequence";
+/// Original REQ acceptance time carried on passes so an untagged legacy reply to the same
+/// original record is preserved even if the pass is stored later. An older program writes none.
+const REQUEST_ACCEPTED_AT: &str = "Hgl-Request-Accepted-At";
 
 /// The request sequence that `headers` give, `None` without the header. One that cannot be
 /// read is an error: only a missing one is an older program's.
@@ -127,6 +132,17 @@ fn request_seq(headers: Option<&async_nats::HeaderMap>) -> Result<Option<u64>, S
     let seq = seq.as_str();
     let read = seq.parse().map(Some);
     read.map_err(|e| format!("{REQUEST_SEQ} {seq:?}: {e}"))
+}
+
+/// The original request acceptance time that `headers` give, `None` without the header.
+fn request_accepted_at(headers: Option<&async_nats::HeaderMap>) -> Result<Option<Time>, String> {
+    let Some(at) = headers.and_then(|h| h.get(REQUEST_ACCEPTED_AT)) else {
+        return Ok(None);
+    };
+    let at = at.as_str();
+    chrono::DateTime::parse_from_rfc3339(at)
+        .map(|t| Some(t.with_timezone(&chrono::Utc)))
+        .map_err(|e| format!("{REQUEST_ACCEPTED_AT} {at:?}: {e}"))
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -184,7 +200,7 @@ fn request_config(unit: &str, name: String, filter: String) -> Result<pull::Conf
         description: Some(format!("the requests of {unit}")),
         filter_subject: filter,
         ack_policy: AckPolicy::Explicit,
-        ack_wait: ACK_WAIT,
+        ack_wait: ack_wait::here(),
         max_deliver: -1,
         // A way that answers not yet is put off: it must not hold up the requests after
         // it, one of which may be what it waits for (hgl-ai#4669).
@@ -207,6 +223,28 @@ pub fn reply_subject(unit: &str, nkey: &str, kind: &str, id: &str) -> String {
     format!("{REPLY_PREFIX}.{unit}.{nkey}.{hex}")
 }
 
+/// The characters of a public key.
+pub(crate) const NKEY: usize = 56;
+
+/// Give a request its deadline and its reply subject, for the asker of `nkey`. The deadline
+/// is a whole second, as the envelope carries it: where the wait ends, the unit reads the
+/// request as late.
+pub(crate) fn stamp_request(msg: &mut Message, nkey: &str, until: Time) -> (Time, String) {
+    let until = whole_second_up(until);
+    let (kind, id) = (&msg.env.kind, &msg.env.id);
+    let reply = reply_subject(unit_of(kind).unwrap_or_default(), nkey, kind, id);
+    (msg.env.until, msg.env.reply) = (Some(until), Some(reply.clone()));
+    (until, reply)
+}
+
+pub(crate) fn check_size(subject: &str, bytes: usize, room: usize) -> Result<()> {
+    if bytes <= room {
+        return Ok(());
+    }
+    let why = format!("{subject}: {bytes} bytes encoded; the limit is {MAX_MESSAGE_BYTES}");
+    Err(HubError::Invalid(why))
+}
+
 /// A connection to the hub on NATS, as one identity.
 pub struct NatsHub {
     timing: settings::Timing,
@@ -216,6 +254,8 @@ pub struct NatsHub {
     clock: Arc<dyn Clock>,
     /// API subjects refused on this connection, each reported once.
     fallback: Mutex<BTreeSet<String>>,
+    /// How much a listing of names reads before it asks a reader.
+    names_bytes: Mutex<crate::settings::Count>,
     stores: tokio::sync::Mutex<HashMap<String, kv::Store>>,
     key_listing_bytes: usize,
     #[cfg(feature = "integration")]
@@ -1050,6 +1090,7 @@ impl NatsHub {
             nkey: cred.public_key(),
             clock,
             fallback: Mutex::default(),
+            names_bytes: Mutex::new(direct::names_setting(settings::process_path().ok())),
             stores: tokio::sync::Mutex::default(),
             key_listing_bytes: DEFAULT_KEY_LISTING_BYTES,
             #[cfg(feature = "integration")]
@@ -1067,13 +1108,14 @@ impl NatsHub {
     }
 
     /// Limit the retained names of each key listing, including the listing on
-    /// a consumer fallback of `doc_list`. Exceeding the budget fails the read.
+    /// a consumer fallback of `doc_list`. Exceeding the budget fails the read. Split
+    /// direct reads also count the deleted names that the hub lists.
     pub fn with_key_listing_limit(mut self, bytes: usize) -> Self {
         self.key_listing_bytes = bytes;
         self
     }
 
-    /// Key listing deliveries and how many carried a body.
+    /// Key listing deliveries of a reader and how many carried a body.
     #[cfg(feature = "integration")]
     pub fn key_reads(&self) -> (u64, u64) {
         (
@@ -1354,11 +1396,8 @@ impl NatsHub {
         let bytes = msg.encode();
         // A pass can add one bounded host field to a full-sized ask. The stream
         // already has room for this and the headers.
-        if bytes.len() > MAX_MESSAGE_BYTES + if msg.env.passed { 64 } else { 0 } {
-            let n = bytes.len();
-            let why = format!("{subject}: {n} bytes encoded; the limit is {MAX_MESSAGE_BYTES}");
-            return Err(HubError::Invalid(why));
-        }
+        let room = MAX_MESSAGE_BYTES + if msg.env.passed { 64 } else { 0 };
+        check_size(subject, bytes.len(), room)?;
         let publish = match headers {
             Some(h) => Publish::build().headers(h),
             None => Publish::build(),
@@ -1436,13 +1475,13 @@ impl NatsHub {
 
     /// Some JetStream versions check the expected sequence before looking up the id.
     /// An invalid rollup is rejected after that lookup, so this publish can recover
-    /// a live duplicate receipt without storing an event if the id has expired.
-    async fn duplicate_event_ack(
+    /// a live duplicate receipt without storing anything if the id has expired.
+    async fn probe_duplicate_ack(
         &self,
+        js: &jetstream::Context,
         subject: &str,
         id: &str,
-        expected: u64,
-    ) -> Result<jetstream::publish::PublishAck> {
+    ) -> Result<Option<jetstream::publish::PublishAck>> {
         use std::error::Error as _;
 
         let probe = Publish::build()
@@ -1450,28 +1489,39 @@ impl NatsHub {
             .header("Nats-Rollup", "invalid");
         let conn = &self.conn;
         let what = format!("checking the duplicate receipt for {subject}");
-        let ack = conn
-            .js
+        let ack = js
             .send_publish(subject.to_owned(), probe)
             .await
             .map_err(|e| conn.failed(&what, e))?
             .await;
         match ack {
-            Ok(ack) if ack.duplicate => Ok(ack),
+            Ok(ack) if ack.duplicate => Ok(Some(ack)),
             Err(e)
                 if e.source()
                     .and_then(|source| source.downcast_ref::<jetstream::Error>())
                     .is_some_and(|error| error.error_code() == ErrorCode::STREAM_ROLLUP_FAILED) =>
             {
-                Err(HubError::Conflict {
-                    key: subject.to_owned(),
-                    expected,
-                })
+                Ok(None)
             }
             Err(e) => Err(conn.failed(&what, e)),
             Ok(_) => Err(HubError::Invalid(format!(
                 "{what}: the hub stored the probe"
             ))),
+        }
+    }
+
+    async fn duplicate_event_ack(
+        &self,
+        subject: &str,
+        id: &str,
+        expected: u64,
+    ) -> Result<jetstream::publish::PublishAck> {
+        match self.probe_duplicate_ack(&self.conn.js, subject, id).await? {
+            Some(ack) => Ok(ack),
+            None => Err(HubError::Conflict {
+                key: subject.to_owned(),
+                expected,
+            }),
         }
     }
 
@@ -1524,8 +1574,9 @@ impl NatsHub {
                     None => Some(0),
                     Some(last) => {
                         let at = stored_place(REPLIES, last.sequence, last.time)?.accepted_at;
+                        let bound = last.headers.get(REQUEST_HEADER).map(|v| v.as_str());
                         match request_seq(Some(&last.headers)) {
-                            Ok(seq) if target.answered_by(seq, at) => return Ok(()),
+                            Ok(seq) if target.answered_by(seq, at, bound) => return Ok(()),
                             // No asker takes one whose sequence cannot be read.
                             _ => Some(last.sequence),
                         }
@@ -1631,8 +1682,10 @@ impl NatsHub {
 
     /// Read the reader `reader` of `stream` until the last message says that none is left,
     /// or `visit` says it has what it wants. False where the read is not known to be whole
-    /// ([`Batches`]): the caller asks a new reader, or fails. Each batch is bounded in
-    /// time, so a hub that stops answering does not hold it (`kv_read::read`).
+    /// ([`Batches`]): the caller asks a new reader, or fails. The wait for each message is
+    /// bounded, so a hub that stops answering does not hold it (`kv_read::read`). A batch has
+    /// the whole budget of `backoff` instead: the hub reads the values of large documents to
+    /// give their headers.
     async fn read_to_end(
         &self,
         reader: &PullConsumer,
@@ -1649,6 +1702,7 @@ impl NatsHub {
         };
         let subject = format!("{API_PREFIX}.CONSUMER.MSG.NEXT.{stream}.{}", info.name);
         let conn = &self.conn;
+        let late = |_| conn.away(format!("{what}: no answer in {CONNECT_TIMEOUT:?}"));
         let read = async {
             while let Some(count) = batches.next() {
                 let after = through;
@@ -1656,7 +1710,7 @@ impl NatsHub {
                     // Keep the status and description of a rejected pull. The
                     // fetch iterator turns them into a single error string.
                     let inbox = async_nats::Subject::from(conn.client.new_inbox());
-                    let mut replies = conn
+                    let replies = conn
                         .client
                         .subscribe(inbox.clone())
                         .await
@@ -1670,56 +1724,52 @@ impl NatsHub {
                         .request_batch(request, inbox)
                         .await
                         .map_err(|e| conn.failed(what, e))?;
-                    for index in 0..count {
-                        let Some(message) = replies.next().await else {
-                            break;
-                        };
-                        match message.status.unwrap_or(StatusCode::OK) {
-                            StatusCode::OK => {}
-                            StatusCode::NOT_FOUND | StatusCode::TIMEOUT => break,
-                            status
-                                if index == 0
-                                    && count > 1
-                                    && batch_too_large(status, message.description.as_deref()) =>
-                            {
-                                batches.limit = count / 2;
-                                return Ok(false);
-                            }
-                            status => {
-                                return Err(HubError::Invalid(format!(
-                                    "{what}: {status} {:?}",
-                                    message.description
-                                )));
-                            }
-                        }
-                        let m = jetstream::Message {
-                            message,
-                            context: conn.js.clone(),
-                        };
-                        let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
-                        if !batches.given(info.consumer_sequence, info.pending) {
-                            return Err(conn.away(format!("{what}: a message was lost")));
-                        }
-                        through = info.stream_sequence;
-                        if visit(&m)? {
+                    Ok(replies.take(count).enumerate().map(Ok))
+                };
+                // Whether `visit` has what it wants, and whether the hub refused the size.
+                let (mut wanted, mut too_large) = (false, false);
+                let given = |(index, message): (usize, async_nats::Message)| {
+                    match message.status.unwrap_or(StatusCode::OK) {
+                        StatusCode::OK => {}
+                        StatusCode::NOT_FOUND | StatusCode::TIMEOUT => return Ok(true),
+                        status
+                            if index == 0
+                                && count > 1
+                                && batch_too_large(status, message.description.as_deref()) =>
+                        {
+                            too_large = true;
                             return Ok(true);
                         }
+                        status => {
+                            return Err(HubError::Invalid(format!(
+                                "{what}: {status} {:?}",
+                                message.description
+                            )));
+                        }
                     }
-                    batches.pulled();
-                    Ok(false)
+                    let m = jetstream::Message {
+                        message,
+                        context: conn.js.clone(),
+                    };
+                    let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
+                    if !batches.given(info.consumer_sequence, info.pending) {
+                        return Err(conn.away(format!("{what}: a message was lost")));
+                    }
+                    through = info.stream_sequence;
+                    wanted = visit(&m)?;
+                    Ok(wanted)
                 };
-                let late = |_| conn.away(format!("{what}: no answer in {CONNECT_TIMEOUT:?}"));
-                let batch = async {
-                    tokio::time::timeout(CONNECT_TIMEOUT, batch)
-                        .await
-                        .map_err(late)?
-                };
-                let found = backoff
+                let batch = visit_batch(batch, given, &late);
+                backoff
                     .scan_attempt(&conn.url, what, Some(after), Box::pin(batch))
                     .await?;
                 backoff.progressed(what, through);
-                if found {
+                if wanted {
                     return Ok(true);
+                }
+                match too_large {
+                    true => batches.limit = count / 2,
+                    false => batches.pulled(),
                 }
             }
             Ok(batches.whole())
@@ -2019,11 +2069,13 @@ impl NatsHub {
         };
         // Freeze the compare-and-set before retrying. In particular, never
         // chase a newer purge marker after a create lost its answer.
+        let once = matches!(change, DocWrite::New(_));
         let current = self.entry(&bucket, key, name).await?;
         check_write_line(name, line, connects(conn))?;
         let mut revision = match (expected, current) {
             (None, None) => 0,
-            (None, Some(e)) if e.operation != kv::Operation::Put => e.revision,
+            // For once: a deletion is the key's last message too, so the hub refuses it.
+            (None, Some(e)) if !once && e.operation != kv::Operation::Put => e.revision,
             (Some(r), Some(e)) if e.operation == kv::Operation::Put && e.revision == r.0 => r.0,
             _ => {
                 conn.check_publish(&subject).await?;
@@ -2031,36 +2083,67 @@ impl NatsHub {
             }
         };
         let value = match change {
-            DocWrite::Create(v) | DocWrite::Update(v, _) => {
+            DocWrite::Create(v) | DocWrite::New(v) | DocWrite::Update(v, _) => {
                 Some(serde_json::to_vec(&v).expect("a value is JSON"))
             }
             DocWrite::Delete(_) => None,
         };
+        let js = context(&conn.client, conn.doc_wait);
+        let publish_subject = kv_publish_subject(&store, API_PREFIX, key);
         // Recheck after each pause, before sending the conditional write.
         loop {
+            let candidate = crate::hub::new_id();
+            // Preserve previously valid documents that exactly fill MAX_DOC_BYTES
+            // with only the CAS header: omit Nats-Msg-Id when adding it would
+            // exceed the bucket limit, and do not blindly retry if its reply is lost.
+            let write_id = value
+                .as_ref()
+                .is_none_or(|bytes| {
+                    bytes.len() + doc_put_header_bytes(revision, Some(&candidate)) <= MAX_DOC_BYTES
+                })
+                .then_some(candidate);
+            let mut publish = Publish::build().expected_last_subject_sequence(revision);
+            if let Some(id) = &write_id {
+                publish = publish.message_id(id.as_str());
+            }
+            publish = match &value {
+                Some(bytes) => publish.payload(bytes.clone().into()),
+                None => publish
+                    .header("KV-Operation", "PURGE")
+                    .header("Nats-Rollup", "sub"),
+            };
             let mut attempts = 0;
-            let written = conn
-                .document(&subject, || {
-                    attempts += 1;
-                    async {
-                        if !conn.connected() {
-                            return Err(conn.away(format!("disconnected before writing {name}")));
-                        }
-                        check_write_line(name, line, connects(conn))?;
-                        let written = match &value {
-                            Some(bytes) => store.update(key, bytes.clone().into(), revision).await,
-                            None => store
-                                .purge_expect_revision(key, Some(revision))
-                                .await
-                                .map(|()| 0),
-                        };
-                        written.map(Revision).map_err(|e| match e.kind() {
-                            kv::UpdateErrorKind::WrongLastRevision => conflict(),
+            let mut send_once = || {
+                attempts += 1;
+                let publish = publish.clone();
+                async {
+                    if !conn.connected() {
+                        return Err(conn.away(format!("disconnected before writing {name}")));
+                    }
+                    check_write_line(name, line, connects(conn))?;
+                    let ack = js
+                        .send_publish(publish_subject.clone(), publish)
+                        .await
+                        .map_err(|e| conn.failed(&format!("writing {name}"), e))?
+                        .await;
+                    ack.map(|ack| Revision(if value.is_some() { ack.sequence } else { 0 }))
+                        .map_err(|e| match e.kind() {
+                            PublishErrorKind::WrongLastSequence => conflict(),
                             _ => conn.failed(&format!("writing {name}"), e),
                         })
-                    }
+                }
+            };
+            let written = if write_id.is_some() {
+                conn.document(&subject, send_once).await
+            } else {
+                let wait = conn.doc_wait.unwrap_or(conn.recovery.limit);
+                conn.guarded(&subject, async {
+                    tokio::time::timeout(wait, send_once())
+                        .await
+                        .map_err(|_| conn.away(format!("{subject}: no answer in {wait:?}")))?
                 })
-                .await;
+                .await
+            };
             // A sweep may have removed the deletion marker. Only a definite
             // refusal on the first send permits a new condition. Never follow
             // a newer marker, or change the condition after a lost answer.
@@ -2072,9 +2155,103 @@ impl NatsHub {
                 revision = 0;
                 continue;
             }
-            return written;
+            let Err(err @ HubError::Conflict { .. }) = written else {
+                return written;
+            };
+            if attempts == 1 {
+                return Err(err);
+            }
+            let Some(write_id) = write_id else {
+                return Err(err);
+            };
+            check_write_line(name, line, connects(conn))?;
+            // An earlier send can be what moved the document on. Check the hub's
+            // duplicate index first (recovers this write's exact revision even
+            // after a later overwrite within the window), then the live entry's
+            // message id for an answer lost longer than the duplicate window.
+            let recovered = conn
+                .document(&subject, || async {
+                    if !conn.connected() {
+                        return Err(conn.away(format!("disconnected before checking {name}")));
+                    }
+                    check_write_line(name, line, connects(conn))?;
+                    self.probe_duplicate_ack(&js, &publish_subject, &write_id)
+                        .await
+                })
+                .await?;
+            check_write_line(name, line, connects(conn))?;
+            if let Some(ack) = recovered {
+                tracing::info!(name, "the hub has the write whose answer was lost");
+                return Ok(Revision(if value.is_some() { ack.sequence } else { 0 }));
+            }
+            let live = conn
+                .last_for_subject(&store.stream_name, &format!("$KV.{bucket}.{key}"))
+                .await?;
+            let live = live
+                .as_ref()
+                .map(|m| (Revision(m.sequence), msg_id(&m.headers)));
+            let landed = resolve_readback(
+                name,
+                line,
+                connects(conn),
+                live,
+                Revision(revision),
+                &write_id,
+                err,
+            )?;
+            tracing::info!(name, "the document has the write whose answer was lost");
+            return Ok(if value.is_some() { landed } else { Revision(0) });
         }
     }
+}
+
+/// Header bytes JetStream counts against `MAX_DOC_BYTES` for a conditional
+/// document put with `Nats-Expected-Last-Subject-Sequence` and optional `Nats-Msg-Id`.
+fn doc_put_header_bytes(revision: u64, write_id: Option<&str>) -> usize {
+    let cas = b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: \r\n\r\n".len()
+        + revision.checked_ilog10().unwrap_or(0) as usize
+        + 1;
+    let id = write_id.map_or(0, |id| b"Nats-Msg-Id: \r\n".len() + id.len());
+    cas + id
+}
+
+fn kv_publish_subject(store: &kv::Store, api_prefix: &str, key: &str) -> String {
+    let mut subject = String::new();
+    if store.use_jetstream_prefix {
+        subject.push_str(api_prefix);
+        subject.push('.');
+    }
+    subject.push_str(store.put_prefix.as_ref().unwrap_or(&store.prefix));
+    subject.push_str(key);
+    subject
+}
+
+/// The revision of a write at `after` whose answer was lost, where the document's
+/// latest entry carries this write's unique `Nats-Msg-Id` past `after`.
+fn landed(
+    live: Option<(Revision, Option<&str>)>,
+    after: Revision,
+    write_id: &str,
+) -> Option<Revision> {
+    match live {
+        Some((at, Some(id))) if at > after && id == write_id => Some(at),
+        _ => None,
+    }
+}
+
+/// Verify connection continuity before interpreting a readback, so a reconnect to a
+/// restored bucket never turns an uncertain write into a definite conflict.
+fn resolve_readback(
+    name: &str,
+    line: u64,
+    current_line: u64,
+    live: Option<(Revision, Option<&str>)>,
+    after: Revision,
+    write_id: &str,
+    conflict: HubError,
+) -> Result<Revision> {
+    check_write_line(name, line, current_line)?;
+    landed(live, after, write_id).ok_or(conflict)
 }
 
 fn check_write_line(name: &str, line: u64, current: u64) -> Result<()> {
@@ -2191,7 +2368,7 @@ impl PullFor {
 /// A pull that the hub has not answered.
 ///
 /// One of a durable whose reader stops is not ended: it is heard to its end, and what the
-/// hub gave it goes back. To unsubscribe loses that message until [`ACK_WAIT`] is over. The
+/// hub gave it goes back. To unsubscribe loses that message until its ack wait is over. The
 /// hub gives it to an inbox that is gone, and across accounts it is not told: one on its
 /// way, one picked meanwhile, or the next one of all, for a pull whose inbox went before
 /// the hub had taken it in.
@@ -2251,8 +2428,7 @@ impl Pulling {
         if let Some(reply) = given
             && let Err(e) = self.conn.nak(reply).await
         {
-            let wait = ACK_WAIT.as_secs();
-            tracing::warn!("a message not read may come again only after {wait}s: {e}");
+            tracing::warn!("a message not read may come again only after its ack wait: {e}");
         }
     }
 }
@@ -2649,6 +2825,7 @@ fn delivery(
         .and_then(|mut m| {
             if m.env.passed {
                 m.env.origin = request_seq(msg.headers.as_ref())?;
+                m.env.origin_accepted_at = request_accepted_at(msg.headers.as_ref())?;
             }
             Ok(m)
         })
@@ -2773,6 +2950,18 @@ impl Once {
     fn done(&self) -> bool {
         self.done.load(Ordering::SeqCst)
     }
+
+    /// Send what is no settlement, in its turn: a settlement waits for its end, and it is
+    /// left out where one is made or on its way, as it may not come after that.
+    async fn beside(&self, signal: impl Future<Output = Result<()>>) -> Result<()> {
+        let Ok(_one) = self.one.try_lock() else {
+            return Ok(());
+        };
+        if self.retired() {
+            return Ok(());
+        }
+        signal.await
+    }
 }
 
 /// One delivery's settlement on JetStream.
@@ -2854,28 +3043,27 @@ impl Acker for NatsAck {
 
     /// Not a settlement: bounded, as a hub that does not answer must not hold the caller.
     async fn in_progress(&self) -> Result<()> {
-        if self.settled.retired() {
-            return Ok(());
-        }
         let what = "extending";
-        let reply = self
-            .reply
-            .clone()
-            .ok_or_else(|| self.unsettled(what, "no ack subject"))?;
-        self.conn
-            .recovery
-            .run(&self.conn.url, what, || async {
-                self.conn
-                    .client
-                    .publish(reply.clone(), AckKind::Progress.into())
-                    .await
-                    .map_err(|e| self.unsettled(what, e))?;
-                match tokio::time::timeout(SIGNAL_WAIT, self.conn.client.flush()).await {
-                    Ok(r) => r.map_err(|e| self.unsettled(what, e)),
+        // Each try in its turn beside a settlement, which waits for one try at most.
+        let signal = || {
+            self.settled.beside(async {
+                let reply = self.reply.clone();
+                let reply = reply.ok_or_else(|| self.unsettled(what, "no ack subject"))?;
+                let sent = async {
+                    let progress = AckKind::Progress.into();
+                    let published = self.conn.client.publish(reply, progress).await;
+                    published.map_err(|e| self.unsettled(what, e))?;
+                    let flushed = self.conn.client.flush().await;
+                    flushed.map_err(|e| self.unsettled(what, e))
+                };
+                match tokio::time::timeout(SIGNAL_WAIT, sent).await {
+                    Ok(sent) => sent,
                     Err(_) => Err(self.unsettled(what, format!("no answer in {SIGNAL_WAIT:?}"))),
                 }
             })
-            .await
+        };
+        let policy = self.conn.recovery;
+        policy.run(&self.conn.url, what, signal).await
     }
 
     fn superseded(mut self: Box<Self>) {
@@ -3235,6 +3423,28 @@ fn msg_id(headers: &async_nats::HeaderMap) -> Option<&str> {
     Some(id.as_str())
 }
 
+/// Give each message of the pull `batch` to `visit`, until it ends or `visit` says that it
+/// is done. `late` is the error where the pull does not begin,
+/// or its next message does not come, in [`CONNECT_TIMEOUT`].
+async fn visit_batch<M, S: futures::Stream<Item = Result<M>>>(
+    batch: impl Future<Output = Result<S>>,
+    mut visit: impl FnMut(M) -> Result<bool>,
+    late: impl Fn(tokio::time::error::Elapsed) -> HubError,
+) -> Result<()> {
+    use tokio::time::timeout;
+    let batch = timeout(CONNECT_TIMEOUT, batch).await.map_err(&late)??;
+    tokio::pin!(batch);
+    while let Some(m) = timeout(CONNECT_TIMEOUT, batch.next())
+        .await
+        .map_err(&late)?
+    {
+        if visit(m?)? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 fn batch_too_large(status: StatusCode, description: Option<&str>) -> bool {
     status.as_u16() == 413
         || (status.as_u16() == 409
@@ -3329,7 +3539,7 @@ fn row_of(name: &str, bytes: &[u8], revision: u64, created: time::OffsetDateTime
 }
 
 /// `doc.<unit>.<key>`: the unit a token, and the key a bucket key, `a/b=c` too.
-pub(super) fn check_doc(name: &str) -> Result<(&str, &str)> {
+pub(crate) fn check_doc(name: &str) -> Result<(&str, &str)> {
     let invalid = || HubError::Invalid(format!("{name:?} is not a doc.<unit>.<key>"));
     let rest = name.strip_prefix("doc.").ok_or_else(invalid)?;
     let (unit, key) = rest.split_once('.').ok_or_else(invalid)?;
@@ -3409,13 +3619,7 @@ impl Hub for NatsHub {
         let subject = request.kind.clone();
         let mut msg = self.message(request);
         let id = msg.env.id.clone();
-        let unit = unit_of(&subject).unwrap_or_default();
-        let reply = reply_subject(unit, &self.nkey, &subject, &id);
-        // The deadline as the envelope carries it, a whole second: where this wait ends,
-        // the unit reads the request as late.
-        let until = whole_second_up(until);
-        msg.env.until = Some(until);
-        msg.env.reply = Some(reply.clone());
+        let (until, reply) = stamp_request(&mut msg, &self.nkey, until);
         let bound = binding(&msg);
         let destination = msg.env.request_subject();
         let key = format!("{subject}:{id}");
@@ -3465,6 +3669,9 @@ impl Hub for NatsHub {
         let key = request.pass_id();
         let mut headers = async_nats::HeaderMap::new();
         headers.insert(REQUEST_SEQ, request.place.seq.to_string().as_str());
+        if let Some(at) = request.accepted_at() {
+            headers.insert(REQUEST_ACCEPTED_AT, at.to_rfc3339().as_str());
+        }
         self.put_with(&msg.env.request_subject(), &key, &msg, Some(headers))
             .await
     }
@@ -3952,6 +4159,10 @@ impl Hub for NatsHub {
         self.write(name, DocWrite::Create(value)).await
     }
 
+    async fn doc_create_new(&self, name: &str, value: Value) -> Result<Revision> {
+        self.write(name, DocWrite::New(value)).await
+    }
+
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
         self.write(name, DocWrite::Update(value, revision)).await
     }
@@ -4000,7 +4211,38 @@ impl Hub for NatsHub {
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let query = direct::Prefix::new(prefix)?;
-        self.consumer_keys(prefix, &query).await
+        // A batch brings each value too. A reader brings none, but the hub looks through
+        // the bucket to make it, so a small place is asked for in one batch (hgl-ai#8090).
+        let bytes = direct::names_bytes(&mut self.names_bytes.lock().unwrap());
+        // Of this filter alone: the hub may refuse one reader of a bucket and not another.
+        let (stream, filter) = (&query.stream, &query.filter);
+        let readers = format!("{API_PREFIX}.CONSUMER.CREATE.{stream}.*.{filter}");
+        let refused = self.fallback.lock().unwrap().contains(&readers);
+        let beyond = match refused {
+            true => direct::Beyond::Split,
+            false => direct::Beyond::Leave(bytes),
+        };
+        let budget = self.key_listing_bytes;
+        match self.direct_names(&query, beyond, budget).await {
+            Ok(Some(keys)) => return Ok(keys),
+            Ok(None) => {}
+            Err(e) if refused || e == KeyListing::over() => return Err(e),
+            // The batch only saves a reader: one that fails is no failed listing.
+            Err(e) => tracing::warn!(%prefix, "listing documents from a reader: {e}"),
+        }
+        let denied = match self.consumer_keys(prefix, &query).await {
+            Err(e @ HubError::Denied { .. }) => e,
+            keys => return keys,
+        };
+        // An identity may have the direct reads of a bucket and no reader of it.
+        let split = self
+            .direct_names(&query, direct::Beyond::Split, budget)
+            .await?;
+        let keys = split.ok_or(denied)?;
+        if self.fallback.lock().unwrap().insert(readers.clone()) {
+            tracing::warn!(subject = %readers, "listing documents with their values: no reader");
+        }
+        Ok(keys)
     }
 
     async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<crate::KeyPart> {
@@ -4011,10 +4253,10 @@ impl Hub for NatsHub {
 
     async fn doc_list(&self, prefix: &str, reads: usize) -> Result<Vec<Doc>> {
         let query = direct::Prefix::new(prefix)?;
-        let decode = |name: String, reply| {
+        let decode = |name: &str, reply| {
             let m = StreamMessage::try_from(reply)
                 .map_err(|e| self.conn.failed("reading a document", e))?;
-            doc_of(&name, &m.payload, m.sequence, m.time)
+            doc_of(name, &m.payload, m.sequence, m.time)
         };
         match self.direct(&query, decode).await? {
             Some(docs) => Ok(docs),
@@ -4208,6 +4450,17 @@ impl KeyListing {
         capacity + 4 * size_of::<String>()
     }
 
+    /// What is left of `bytes` once `name` is kept too.
+    fn spend(bytes: usize, name: &String) -> Result<usize> {
+        bytes
+            .checked_sub(Self::charge(name.capacity()))
+            .ok_or_else(Self::over)
+    }
+
+    fn over() -> HubError {
+        HubError::Invalid("document key listing exceeds memory limit".into())
+    }
+
     fn update(&mut self, name: String, put: bool) -> Result<()> {
         if !put {
             if let Some(old) = self.names.take(&name) {
@@ -4222,7 +4475,7 @@ impl KeyListing {
             let charge = Self::charge(name.capacity());
             while self.remaining < charge {
                 if !self.in_parts {
-                    return Err(Self::over_limit());
+                    return Err(Self::over());
                 }
                 // The last name makes room, whatever the order in which the hub gives them.
                 if self.names.last().is_none_or(|last| *last < name) {
@@ -4241,14 +4494,10 @@ impl KeyListing {
         Ok(())
     }
 
-    fn over_limit() -> HubError {
-        HubError::Invalid("document key listing exceeds memory limit".into())
-    }
-
     /// Fails where the first name in range alone is over the budget: no part can have it.
     fn finish(self) -> Result<crate::KeyPart> {
         if self.names.is_empty() && self.too_large {
-            return Err(Self::over_limit());
+            return Err(Self::over());
         }
         Ok(crate::KeyPart {
             names: self.names.into_iter().collect(),
@@ -4820,6 +5069,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_lost_write_landed_only_where_the_document_has_it() {
+        let (r7, r8) = (Revision(7), Revision(8));
+        let conflict = || HubError::Conflict {
+            key: "doc.u.k".into(),
+            expected: 7,
+        };
+        for (live, want) in [
+            (Some((r8, Some("ours"))), Some(r8)),
+            (Some((r8, Some("theirs"))), None),
+            (Some((r8, None)), None),
+            (Some((r7, Some("ours"))), None),
+            (None, None),
+        ] {
+            assert_eq!(landed(live, r7, "ours"), want, "{live:?}");
+            let resolved = resolve_readback("doc.u.k", 1, 1, live, r7, "ours", conflict());
+            assert_eq!(resolved, want.ok_or_else(conflict), "{live:?}");
+            // A reconnect during readback must be Invalid even for a nonmatching entry.
+            let reconnected = resolve_readback("doc.u.k", 1, 2, live, r7, "ours", conflict());
+            assert!(
+                matches!(reconnected, Err(HubError::Invalid(_))),
+                "{live:?}: {reconnected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn doc_put_header_bytes_matches_wire_headers() {
+        let id = crate::hub::new_id();
+        for rev in [0, 1, 9, 10, 999, u64::MAX] {
+            let cas = format!("NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: {rev}\r\n\r\n");
+            let both = format!(
+                "NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: {rev}\r\nNats-Msg-Id: {id}\r\n\r\n"
+            );
+            assert_eq!(doc_put_header_bytes(rev, None), cas.len(), "{rev}");
+            assert_eq!(doc_put_header_bytes(rev, Some(&id)), both.len(), "{rev}");
+            assert_eq!(both.len() - cas.len(), 47, "{rev}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_document_wait_can_exceed_the_outage_limit() {
         let wait = Duration::from_secs(90);
@@ -4877,6 +5166,54 @@ mod tests {
             assert!((12000 + base..12000 + 2 * base).contains(&elapsed));
         }
         assert_eq!(starts[3].elapsed(), Duration::from_secs(12));
+    }
+
+    /// A pull that gives on may take longer than the wait for one message (hgl-ai#8090).
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_pull_is_read_on_and_a_stalled_one_is_late() {
+        let error = || HubError::Invalid("late".into());
+        let late = |_| error();
+        let pause = CONNECT_TIMEOUT - Duration::from_secs(1);
+        let slow = || {
+            futures::stream::iter(0..4).then(move |n| async move {
+                tokio::time::advance(pause).await;
+                Ok(n)
+            })
+        };
+        let started = tokio::time::Instant::now();
+        let mut seen = Vec::new();
+        let mut visit = |n| {
+            seen.push(n);
+            Ok(n == 9)
+        };
+        let whole = visit_batch(async { Ok(slow()) }, &mut visit, late).await;
+        assert_eq!(whole, Ok(()));
+        assert_eq!(started.elapsed(), pause * 4);
+
+        let started = tokio::time::Instant::now();
+        let stalled = slow().chain(futures::stream::pending());
+        let result = visit_batch(async { Ok(stalled) }, &mut visit, late).await;
+        assert_eq!(result, Err(error()));
+        assert_eq!(started.elapsed(), pause * 4 + CONNECT_TIMEOUT);
+        assert_eq!(seen, [0, 1, 2, 3, 0, 1, 2, 3]);
+
+        // Nor does a pull that never begins hold the read.
+        let started = tokio::time::Instant::now();
+        let never = std::future::pending::<Result<BoxStream<Result<u32>>>>();
+        assert_eq!(visit_batch(never, |_| Ok(false), late).await, Err(error()));
+        assert_eq!(started.elapsed(), CONNECT_TIMEOUT);
+    }
+
+    #[test]
+    fn a_bad_bound_of_a_listing_keeps_the_last_good_one() {
+        let dir = crate::testing::hub_process::OwnedDir::new("kit-names").unwrap();
+        let file = dir.path().join("host.toml");
+        let mut setting = direct::names_setting(Some(file.clone()));
+        assert_eq!(direct::names_bytes(&mut setting), 4 * 1024 * 1024);
+        for (text, bytes) in [("2000", 2000), ("0", 2000), ("4194305", 2000), ("1", 1)] {
+            std::fs::write(&file, format!("[kit]\nnames_bytes = {text}\n")).unwrap();
+            assert_eq!(direct::names_bytes(&mut setting), bytes, "{text}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -5915,6 +6252,57 @@ mod tests {
         assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
+    /// The requests of a service have its wait, and those opened without one the default.
+    #[tokio::test]
+    async fn a_service_sets_the_wait_of_its_requests() {
+        let wait = || {
+            let config = request_config("state", "req_state".into(), "req.state.>".into());
+            config.unwrap().ack_wait
+        };
+        let of_service = Duration::from_secs(90);
+        assert_eq!(ack_wait::of(of_service, async { wait() }).await, of_service);
+        assert_eq!(wait(), ACK_WAIT);
+    }
+
+    /// Neither overtakes the other, also where one is held between its check and its send.
+    #[tokio::test]
+    async fn an_extension_and_a_settlement_go_one_after_the_other() {
+        let sent = Mutex::new(Vec::new());
+        let send = |what: &'static str, go: tokio::sync::oneshot::Receiver<()>| {
+            let sent = &sent;
+            async move {
+                go.await.unwrap();
+                sent.lock().unwrap().push(what);
+                Ok(())
+            }
+        };
+        let (extend, extending) = tokio::sync::oneshot::channel();
+        let (settle, settling) = tokio::sync::oneshot::channel();
+        let once = Once::default();
+        let mut first = Box::pin(once.beside(send("extension", extending)));
+        assert!(futures::poll!(&mut first).is_pending());
+        settle.send(()).unwrap();
+        let mut second = Box::pin(once.run(send("settlement", settling)));
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(sent.lock().unwrap().is_empty());
+        extend.send(()).unwrap();
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(*sent.lock().unwrap(), ["extension", "settlement"]);
+        // Beside a settlement, and after it, none is sent.
+        let unsent = || async { panic!("an extension after the settlement") };
+        once.beside(unsent()).await.unwrap();
+        let once = Once::default();
+        let (_settle, settling) = tokio::sync::oneshot::channel();
+        let mut settlement = Box::pin(once.run(send("settlement", settling)));
+        assert!(futures::poll!(&mut settlement).is_pending());
+        once.beside(unsent()).await.unwrap();
+        // Nor after a return that the hub did not confirm.
+        let once = Once::default();
+        once.returning.store(true, Ordering::SeqCst);
+        once.beside(unsent()).await.unwrap();
+    }
+
     /// A violation ends the wait for its own subject, whether it came before the wait or
     /// during it; one for another subject does not.
     #[tokio::test]
@@ -6029,6 +6417,16 @@ mod tests {
         for bad in ["", "x", "-1", "18446744073709551616"] {
             h.insert(REQUEST_SEQ, bad);
             assert!(request_seq(Some(&h)).is_err(), "{bad:?}");
+        }
+        assert_eq!(request_accepted_at(None), Ok(None));
+        let mut h = async_nats::HeaderMap::new();
+        assert_eq!(request_accepted_at(Some(&h)), Ok(None));
+        let at = Time::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+        h.insert(REQUEST_ACCEPTED_AT, at.to_rfc3339().as_str());
+        assert_eq!(request_accepted_at(Some(&h)), Ok(Some(at)));
+        for bad in ["", "not-a-time", "1700000000"] {
+            h.insert(REQUEST_ACCEPTED_AT, bad);
+            assert!(request_accepted_at(Some(&h)).is_err(), "{bad:?}");
         }
     }
 

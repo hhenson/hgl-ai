@@ -579,3 +579,36 @@ fn rule_reports_and_counts_only_the_named_rules() {
         assert!(stdout.is_empty());
     }
 }
+
+#[test]
+fn a_checkout_with_a_library_validates_lib_toml_and_library_rules() {
+    let repo = repo();
+    repo.write(
+        "libs/recipe/lib.toml",
+        "name = \"recipe\"\njob = \"Reads recipes.\"\nplatforms = [\"linux-x86_64\"]\nusers = [\"tree\"]\n",
+    );
+    repo.write(
+        "libs/recipe/recipe.toml",
+        "repo = \"demo\"\nunit = \"recipe\"\n[[step]]\nname = \"build\"\nrun = \"cargo build --locked\"\n",
+    );
+    repo.write(
+        "libs/recipe/tests.toml",
+        "repo = \"demo\"\nunit = \"recipe\"\n[[step]]\nname = \"unit\"\nrun = \"tests/unit\"\n",
+    );
+    repo.write("libs/recipe/Cargo.toml", "[package]\n[workspace]\n");
+    repo.write("libs/recipe/Cargo.lock", &lock());
+    repo.write(
+        "units/tree/Cargo.toml",
+        "[package]\n[workspace]\n[dependencies]\nr = { path = \"../../libs/recipe\" }\n",
+    );
+    repo.commit();
+    assert_output(repo.check("units", &[]), 0, &["units: pass"]);
+
+    repo.write("units/tree/Cargo.toml", "[package]\n[workspace]\n");
+    repo.commit();
+    assert_output(
+        repo.check("units", &["--rule", "library"]),
+        3,
+        &["libs/recipe/lib.toml: library: "],
+    );
+}

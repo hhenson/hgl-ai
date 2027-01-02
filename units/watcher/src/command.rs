@@ -8,6 +8,7 @@ use hgl_ai_kit::command::{self, Command, Ctx, Done, Usage, WithValue};
 use serde_json::{Value, json};
 
 use crate::disk;
+use crate::hub_store::{Absent, Look, Source};
 use crate::readers::{self, Placements};
 use crate::{schema, service, stall};
 
@@ -59,11 +60,16 @@ pub fn grouped_health(cmd: &dyn Command, ctx: &Ctx) -> Result<Done> {
 /// `hgl-ai watcher check`: run every check once and print what a tick would publish,
 /// without publishing anything or touching the ledger.
 pub async fn run_check(hub: &dyn Hub) -> Result<Done> {
-    run_check_with_placements(hub, &Placements::new()).await
+    run_check_with(hub, &Placements::new(), Err(Absent::Unnamed)).await
 }
 
-pub async fn run_check_with_placements(hub: &dyn Hub, fallback: &Placements) -> Result<Done> {
-    let (stalls, picture) = service::check_once_with_placements(hub, fallback).await?;
+/// [`run_check`] with what the host file gives.
+pub async fn run_check_with(
+    hub: &dyn Hub,
+    fallback: &Placements,
+    store: Source<'_>,
+) -> Result<Done> {
+    let (stalls, picture) = service::check_once_with(hub, fallback, store).await?;
     let bodies: Vec<Value> = stalls.iter().map(|s| s.body.clone()).collect();
     for stall in &stalls {
         if !schema::accepts(stall::CONTRACT, &stall.body) {
@@ -77,15 +83,19 @@ pub async fn run_check_with_placements(hub: &dyn Hub, fallback: &Placements) -> 
     } else {
         picture.readers.incomplete()
     };
+    let sizes = picture.buckets.incomplete();
     let mut text = String::new();
     // A row left out of the disk lists makes the check incomplete, and holds no other check.
     let (trees, tree_faults) = picture.tree_sizes();
     let warnings: Vec<_> = picture.warnings().chain(tree_faults).collect();
-    if stalls.is_empty() && incomplete.is_none() && warnings.is_empty() {
+    if stalls.is_empty() && incomplete.is_none() && sizes.is_none() && warnings.is_empty() {
         text.push_str("fleet healthy\n");
     }
     for stall in &stalls {
         writeln!(text, "{}", stall.summary).expect("string write");
+    }
+    if let Look::Off(absent) = picture.hub_store {
+        writeln!(text, "the hub's store is not checked: {}", absent.why()).expect("string write");
     }
     let count = picture.rules.watcher.largest as usize;
     if let Some(budget_gb) = picture.rules.limits().target_budget_gb.filter(|&b| b > 0) {
@@ -111,26 +121,29 @@ pub async fn run_check_with_placements(hub: &dyn Hub, fallback: &Placements) -> 
             .collect();
         writeln!(text, "largest trees: {}", list.join(", ")).expect("string write");
     }
+    // Each part that is not complete, as its name in the JSON, its value and its line.
+    let mut missing = Vec::new();
     if !warnings.is_empty() {
-        let mut value = json!({"stalls": bodies, "state_errors": warnings});
-        if let Some(reason) = incomplete {
-            value["reader_check_error"] = json!(reason);
-            writeln!(text, "reader stall check incomplete: {reason}").expect("string write");
-        }
-        return Err(
-            WithValue::new(anyhow!("incomplete state: {}", warnings.join(", ")), value)
-                .text(text)
-                .into(),
-        );
+        let line = format!("incomplete state: {}", warnings.join(", "));
+        missing.push(("state_errors", json!(warnings), line));
     }
     if let Some(reason) = incomplete {
-        let err = anyhow!("reader stall check incomplete: {reason}");
-        return Err(WithValue::new(
-            err,
-            json!({ "stalls": bodies, "reader_check_error": reason }),
-        )
-        .text(text)
-        .into());
+        let line = format!("reader stall check incomplete: {reason}");
+        missing.push(("reader_check_error", json!(reason), line));
+    }
+    if let Some(reason) = sizes {
+        let line = format!("bucket size check incomplete: {reason}");
+        missing.push(("bucket_check_error", json!(reason), line));
+    }
+    if !missing.is_empty() {
+        let mut value = json!({ "stalls": bodies });
+        let mut lines = Vec::new();
+        for (name, reason, line) in missing {
+            value[name] = reason;
+            lines.push(line);
+        }
+        let err = anyhow!("{}", lines.join("; "));
+        return Err(WithValue::new(err, value).text(text).into());
     }
     if stalls.is_empty() {
         return Ok(Done::new(json!(bodies), text));

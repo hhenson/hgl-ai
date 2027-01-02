@@ -566,6 +566,8 @@ pub struct Spent {
     pub bytes: u64,
     /// Each file has the whole limit of bytes for itself.
     pub each: bool,
+    /// By its place the file that was last copied there.
+    pub sources: std::collections::BTreeMap<PathBuf, PathBuf>,
 }
 
 impl Spent {
@@ -576,7 +578,8 @@ impl Spent {
             ..Self::default()
         }
     }
-    fn add(&mut self, bytes: u64) {
+    fn add(&mut self, bytes: u64, from: &Path, to: &Path) {
+        self.sources.insert(to.into(), from.into());
         self.files += 1;
         if !self.each {
             self.bytes += bytes;
@@ -728,6 +731,14 @@ fn first(files: &[String]) -> Option<String> {
     (!shown.is_empty()).then(|| format!("{}{more}", shown.join("; ")))
 }
 
+/// Whether `file` is one of `files`. Their directory may take two spellings for one name, so
+/// the files are compared and not the names.
+fn is_one_of<'a>(file: &Path, mut files: impl Iterator<Item = &'a PathBuf>) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let id = |p: &Path| std::fs::symlink_metadata(p).map(|m| (m.dev(), m.ino()));
+    id(file).is_ok_and(|file| files.any(|f| id(f).is_ok_and(|f| f == file)))
+}
+
 impl ArtifactTarget<'_> {
     /// Where the files of the directory `from` are saved.
     fn place(&self, from: &str) -> PathBuf {
@@ -768,12 +779,21 @@ impl ArtifactTarget<'_> {
         }
         Ok(room)
     }
-    /// Whether `to` is one of the kept files. `dir` may take two spellings for one name,
-    /// so the files are compared and not the names.
+    /// Whether `to` is one of the kept files.
     fn keeps(&self, to: &Path) -> bool {
-        use std::os::unix::fs::MetadataExt as _;
-        let file = |p: &Path| std::fs::symlink_metadata(p).map(|m| (m.dev(), m.ino()));
-        file(to).is_ok_and(|to| self.kept.iter().any(|k| file(k).is_ok_and(|k| k == to)))
+        is_one_of(to, self.kept.iter())
+    }
+    /// Why `from` cannot be saved at `to`: this attempt has saved another file there, and
+    /// files with their directories are asked for by their paths. Where all are saved by
+    /// their names alone, the later one replaces the first.
+    fn taken(&self, from: &Path, to: &Path) -> Option<String> {
+        let others = self.spent.sources.iter().filter(|(_, of)| *of != from);
+        if self.below.is_empty() || !is_one_of(to, others.map(|(to, _)| to)) {
+            return None;
+        }
+        let path = to.strip_prefix(self.dir).unwrap_or(to).to_string_lossy();
+        let path = crate::redact::single_line(&path, 200);
+        Some(format!("has the path of another artifact, {path}"))
     }
 }
 
@@ -803,11 +823,11 @@ fn merge_args<'a>(start: &'a str, head: &'a str) -> [&'a str; 6] {
     ]
 }
 
-const MERGES: &[&str] = &["--no-replace-objects"];
+pub(crate) const MERGES: &[&str] = &["--no-replace-objects"];
 
 /// The rest of [`MERGES`] for each merge. Git takes the attributes of one commit for a whole
 /// command, so each merge has a command of its own.
-fn merge_lines(merges: &[(&str, &str)]) -> String {
+pub(crate) fn merge_lines(merges: &[(&str, &str)]) -> String {
     let lines = merges.iter().map(|(start, head)| {
         format!("--attr-source={start} merge-tree --write-tree --no-messages {start} {head}\n")
     });
@@ -932,6 +952,12 @@ pub trait Executor: Send + Sync {
     }
     /// Run Git on this executor's host.
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
+    /// Run Git on this executor's host, preserving raw stdout bytes.
+    fn git_bytes(&self, _cwd: &str, _args: &[&str]) -> Result<RawOut, HostError> {
+        Err(HostError::Failed(
+            "this executor gives Git no raw output".into(),
+        ))
+    }
     /// [`Executor::git`] with `lines`, so that one guarded process answers many questions.
     fn git_input(&self, _cwd: &str, _args: &[&str], _lines: Lines<'_>) -> Result<Out, HostError> {
         Err(HostError::Failed("this executor gives Git no input".into()))
@@ -1210,6 +1236,26 @@ pub struct Out {
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// What a finished command printed, with raw stdout bytes.
+#[derive(Debug, Clone, Default)]
+pub struct RawOut {
+    pub ok: bool,
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+impl From<RawOut> for Out {
+    fn from(o: RawOut) -> Self {
+        Self {
+            ok: o.ok,
+            code: o.code,
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: o.stderr,
+        }
+    }
 }
 
 /// Only the objects and a pinned branch enter the workspace. In particular, Git
@@ -1802,5 +1848,14 @@ mod tests {
         });
         assert_eq!(n.load(Ordering::SeqCst), 101);
         drop(h);
+    }
+
+    #[test]
+    fn default_git_bytes_refuses_lossy_fallback() {
+        let exec = crate::selection::tests::FakeExec::default();
+        let err = exec
+            .git_bytes(".", &["cat-file", "blob", "HEAD:pack.sh"])
+            .unwrap_err();
+        assert!(matches!(err, HostError::Failed(_)), "{err:?}");
     }
 }

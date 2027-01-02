@@ -73,7 +73,17 @@ impl Lander {
     }
 
     /// The status, with a minimum tier only where it still stands.
-    pub(super) async fn status_now(
+    #[inline(never)]
+    pub(super) fn status_now<'f>(
+        &'f self,
+        ask: &'f LandAsk,
+        judged: &'f mut Judged,
+        place: (usize, usize),
+    ) -> futures::future::BoxFuture<'f, Result<Report>> {
+        Box::pin(self.build_status(ask, judged, place))
+    }
+
+    async fn build_status(
         &self,
         ask: &LandAsk,
         judged: &mut Judged,
@@ -222,6 +232,14 @@ pub(super) fn rebuilt(lines: &[String]) -> Check {
 }
 
 impl Lane {
+    /// This trouble with the stop of compiling ahead beside it, which hides none.
+    pub(super) fn with_stop(&self, why: Option<String>) -> Option<String> {
+        match (why, self.ahead_stop.clone()) {
+            (Some(why), Some(stop)) => Some(beside(&why, &stop)),
+            (why, stop) => why.or(stop),
+        }
+    }
+
     /// A rejected request, stale receipt or tier shortfall needs a change.
     /// Ordinary waits for a turn, gate or train have no deadline here.
     pub(super) fn stale_evidence(&mut self, now: Time, limit: u32) -> BTreeMap<String, String> {

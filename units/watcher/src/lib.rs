@@ -2,11 +2,13 @@
 //! `evt.watcher.stall`. Public is what the program and the tests outside the crate call, so
 //! that the compiler reports the rest where it has no caller.
 
+mod buckets;
 mod checks;
 pub mod command;
 mod disk;
 mod fleet_health;
 mod heartbeat;
+mod hub_store;
 pub mod ledger;
 mod readers;
 mod rules;
@@ -19,4 +21,5 @@ mod tests;
 mod turns;
 pub mod way;
 
+pub use hub_store::{Absent, Monitor, Port};
 pub use readers::Placements;

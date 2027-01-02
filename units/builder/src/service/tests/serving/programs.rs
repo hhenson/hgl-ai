@@ -8,7 +8,9 @@ const RECIPE: &str = "[[step]]\nname='lint'\nrun='lint'\n\
     artifacts=['out/bin/*','out/lib/*']\n";
 
 async fn site() -> Site {
+    use std::os::unix::fs::PermissionsExt;
     let site = Site::new(RECIPE).await;
+    site.worker.admit();
     let unit = site.root.path().join("task/src/units/demo");
     fs::write(unit.join("tests.toml"), "repo='hgl-ai'\nstep=[]\n").unwrap();
     for file in ["out/bin/democ", "out/bin/other", "out/lib/core"] {
@@ -16,6 +18,8 @@ async fn site() -> Site {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, "bytes").unwrap();
     }
+    let democ = unit.join("out/bin/democ");
+    fs::set_permissions(&democ, fs::Permissions::from_mode(0o755)).unwrap();
     site
 }
 

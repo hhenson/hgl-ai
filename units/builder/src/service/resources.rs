@@ -12,20 +12,25 @@ pub(crate) const IN_FORCE: &str = "doc.builder.resources.";
 
 type Applied = std::result::Result<Vec<String>, String>;
 
-fn test_slots(section: &Value, host: &str) -> std::result::Result<BTreeMap<String, u32>, String> {
-    let Some(hosts) = section.get("test_slots") else {
+/// The places that `name` gives each repository on `host`.
+fn slots_by_repo(
+    section: &Value,
+    name: &str,
+    host: &str,
+) -> std::result::Result<BTreeMap<String, u32>, String> {
+    let Some(hosts) = section.get(name) else {
         return Ok(BTreeMap::new());
     };
     let hosts = hosts
         .as_object()
-        .ok_or("test_slots needs a table by host")?;
+        .ok_or_else(|| format!("{name} needs a table by host"))?;
     let Some(values) = hosts.get(host) else {
         return Ok(BTreeMap::new());
     };
     let limits: BTreeMap<String, u32> =
-        serde_json::from_value(values.clone()).map_err(|e| format!("test_slots.{host}: {e}"))?;
+        serde_json::from_value(values.clone()).map_err(|e| format!("{name}.{host}: {e}"))?;
     if !limits.keys().all(|repo| hgl_ai_kit::hub::is_repo(repo)) {
-        return Err("invalid test_slots repository".into());
+        return Err(format!("invalid {name} repository"));
     }
     Ok(limits)
 }
@@ -265,21 +270,23 @@ impl Following {
             let pool = lane.pool();
             let applied = figures::live(&lane.cfg.resources, &section, &lane.cfg.host).and_then(
                 |(cfg, unknown)| {
-                    let tests = test_slots(&section, &lane.cfg.host)?;
-                    let policy = queue::policy::Policy::read(&section, &lane.cfg.host)?;
+                    let tests = slots_by_repo(&section, "test_slots", &lane.cfg.host)?;
+                    let named = slots_by_repo(&section, "author_step_slots", &lane.cfg.host)?;
+                    let ranks = rank::Order::read(&section, &lane.cfg.host)?;
                     let artifacts = figures::artifacts(&cfg)?;
                     let (mut operating, waits) = crate::operating::Rules::parse(&section, &lane.cfg.host)?;
                     operating.peer_slots.retain(|peer, _| lane.cfg.peers.contains_key(peer));
                     lane.cfg.waits.apply_rules(waits, || {
                         if let Some(pool) = pool {
                             pool.adjust(&cfg)?;
+                            pool.set_order(ranks.clone());
                         } else {
                             let rules = figures::Rules::unpooled(&cfg);
                             *lane.serial_jobs.write().unwrap() = rules;
                         }
                         apply_resource_limit(&lane, figures::resource_store(&cfg));
                         lane.artifact_limit.set(artifacts);
-                        slots.configure(cfg.slots.unwrap_or(cfg.concurrency.max(1)), tests, policy);
+                        slots.configure(cfg.slots.unwrap_or(cfg.concurrency.max(1)), tests, named, ranks);
                         lane.operating.set(operating);
                         Ok(())
                     })?;
@@ -489,6 +496,69 @@ async fn test_slots_follow_rules_by_host_and_repo_without_taking_a_place_while_w
     change(json!(1)).await.unwrap();
     drop(two.await.unwrap());
     assert_eq!(slots.counts(), (3, 0, 0));
+}
+
+/// hgl-ai#8509
+#[tokio::test(start_paused = true)]
+async fn author_limits_are_applied_within_the_test_slots() {
+    let root = tempfile::tempdir().unwrap();
+    let following = Following::new(super::tests::worker(root.path()).await);
+    let slots = &following.worker.slots;
+    let change = async |n: Value| {
+        let mut section = json!({"slots":{"host-a":9},"test_slots":{"host-a":{"demo":3}},
+            "author_steps":{"host-a":{"demo":["fmt"]}}});
+        if !n.is_null() {
+            section["author_step_slots"] = json!({"host-a":{"demo":n},"host-b":{"demo":0}});
+        }
+        following.apply(section).await.unwrap().0
+    };
+    let end = Cancel::default();
+    let job = |id: u64, role: &str, trigger: &str| {
+        json!({"id":id.to_string(),"repo":"demo","issue":id,"purpose":"iterate",
+            "asked":{"request":{"env":{"sender":"bridge.host-a","role":role},
+                "body":{"repo":"demo","purpose":"iterate","steps":["fmt"],
+                    "worktree_trigger":trigger}}}})
+    };
+    // Neither figure is an unknown one.
+    assert!(change(json!(0)).await.unwrap().is_empty());
+    let (first, second) = (
+        job(1, "implementor", "manual"),
+        job(2, "implementor", "manual"),
+    );
+    let mut one = Box::pin(slots.for_build(&first, &end));
+    let mut two = Box::pin(slots.for_build(&second, &end));
+    assert!(futures::poll!(&mut one).is_pending());
+    assert!(futures::poll!(&mut two).is_pending());
+    {
+        let held = slots.changes();
+        let order = held.borrow().order(None);
+        assert!(order.iter().all(|(_, what)| *what == queue::For::NamedSlot));
+    }
+    // Other builds are not limited by it.
+    let plain = job(3, "implementor", "full");
+    let plain = slots.for_build(&plain, &end).await.unwrap();
+    change(json!(1)).await.unwrap();
+    let running = one.await.unwrap();
+    assert!(futures::poll!(&mut two).is_pending());
+    // A smaller number lets the running one finish.
+    change(json!(0)).await.unwrap();
+    drop(running);
+    assert!(futures::poll!(&mut two).is_pending());
+    // Without one the TEST slots alone count.
+    change(Value::Null).await.unwrap();
+    drop((two.await.unwrap(), plain));
+    assert!(change(json!(-1)).await.is_err());
+
+    let barred = |role: &str, trigger: &str, step: &str| {
+        let mut r = job(4, role, trigger);
+        r["asked"]["request"]["body"]["steps"] = json!([step]);
+        following.worker.barred_here(&r["asked"]["request"])
+    };
+    let why = barred("implementor", "manual", "lint").unwrap();
+    assert!(why.contains("step lint") && why.contains("builder.author_steps.host-a.demo"));
+    assert_eq!(barred("implementor", "manual", "fmt"), None);
+    assert_eq!(barred("implementor", "full", "lint"), None);
+    assert_eq!(barred("debugger", "manual", "lint"), None);
 }
 
 #[tokio::test(start_paused = true)]

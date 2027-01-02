@@ -440,14 +440,9 @@ fn wait_sites(code: &str) -> Result<[Vec<usize>; KINDS.len()]> {
     Ok([sleep, polling_loops(code)?, timeout, timer])
 }
 
-/// The unit or the kit that holds a Rust file.
+/// The unit, library, or the kit that holds a Rust file.
 fn target(path: &str) -> Option<&str> {
-    let rest = path.strip_suffix(".rs")?;
-    if rest.starts_with("kit/") {
-        return Some("kit");
-    }
-    let unit = rest.strip_prefix("units/")?.split_once('/')?.0;
-    Some(&path[.."units/".len() + unit.len()])
+    crate::test_code::rust_target(path)
 }
 
 /// Judge the targets whose Rust the change touches: no kind's count of a target rises

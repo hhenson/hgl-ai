@@ -4,13 +4,15 @@
 
 mod state;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use hgl_ai_kit::clock::utc_stamp;
 use hgl_ai_kit::{Check, Ctx, Handled, Hub, HubError, Message, Running, Service, Unit};
 use serde_json::Value;
 
+use crate::buckets::{self, Sizes};
 use crate::checks::{
     self, check_forge_aside, check_not_run_wait, check_ready_stalled, check_restart_and_reboot,
     check_scheduler_stale, check_schedules_missed, check_unread_inbox, check_workers_scoped, idle,
@@ -18,6 +20,7 @@ use crate::checks::{
 use crate::disk::{self, HostTree};
 use crate::fleet_health::{self, HealthLimits};
 use crate::heartbeat::{self, Deadline, HEARTBEAT_KEY};
+use crate::hub_store::{self, Absent, Look, Port, Source};
 use crate::ledger::{self, Ledger};
 use crate::readers::{self, Observations, Placements};
 use crate::rules::{RULES_KEY, Rules};
@@ -52,10 +55,22 @@ pub struct Picture {
     pub(crate) testers: Vec<Value>,
     pub(crate) readers: Observations,
     pub(crate) forge_unit: Option<Value>,
+    pub(crate) hub_store: Look,
+    /// For `watcher check` alone: the service reads the sizes after its other checks.
+    pub(crate) buckets: Sizes,
 }
 
 impl Picture {
+    /// Every input of the last look that could not be read.
     pub(crate) fn warnings(&self) -> impl Iterator<Item = String> + '_ {
+        let store = match &self.hub_store {
+            Look::Failed(why) => Some(format!("the hub's store: {why}")),
+            Look::Off(_) | Look::Read(_) => None,
+        };
+        self.state_warnings().chain(store)
+    }
+
+    fn state_warnings(&self) -> impl Iterator<Item = String> + '_ {
         self.unknown
             .faults
             .iter()
@@ -85,6 +100,7 @@ impl Picture {
 async fn read_picture(
     hub: &dyn Hub,
     fallback: &Placements,
+    store: Source<'_>,
     cache: &mut state::Cache,
     live: bool,
     now: DateTime<Utc>,
@@ -109,6 +125,7 @@ async fn read_picture(
     };
     picture.rules = rules;
     picture.heartbeat = heartbeat;
+    picture.hub_store = Look::take(store).await;
     for warning in picture.warnings() {
         tracing::warn!("incomplete watcher state: {warning}");
     }
@@ -229,24 +246,36 @@ pub(crate) fn evaluate_picture(
         limits.reader_stopped,
         now,
     ));
+    if let Look::Read(reading) = &picture.hub_store {
+        let limits = &limits.hub_store;
+        ledger.hub_store.add(reading, now, limits.growth_over);
+        for alarm in hub_store::evaluate(reading, &ledger.hub_store, limits, now) {
+            let open = ledger.active.get(&alarm.key());
+            let since = open.map_or_else(|| utc_stamp(now), |fault| fault.since.clone());
+            stalls.push(alarm.to_stall(&since));
+        }
+    }
     stalls
 }
 
 /// Read-only evaluation for `hgl-ai watcher check`: publishes nothing and writes no ledger.
 pub async fn check_once(hub: &dyn Hub) -> Result<(Vec<Stall>, Picture), HubError> {
-    check_once_with_placements(hub, &Placements::new()).await
+    check_once_with(hub, &Placements::new(), Err(Absent::Unnamed)).await
 }
 
-pub(crate) async fn check_once_with_placements(
+pub(crate) async fn check_once_with(
     hub: &dyn Hub,
     fallback: &Placements,
+    store: Source<'_>,
 ) -> Result<(Vec<Stall>, Picture), HubError> {
     let now = hub.clock().now();
     let mut cache = state::Cache::default();
-    read_picture(hub, fallback, &mut cache, false, now).await?;
-    let picture = cache.picture;
+    read_picture(hub, fallback, store, &mut cache, false, now).await?;
+    let mut picture = cache.picture;
     let (mut ledger, _) = ledger::load(hub).await?;
-    let stalls = evaluate_picture(&picture, &mut ledger, now);
+    let mut stalls = evaluate_picture(&picture, &mut ledger, now);
+    picture.buckets = buckets::read(hub, &ledger).await;
+    stalls.extend(buckets::evaluate(&picture.buckets, &picture.rules, &ledger));
     Ok((stalls, picture))
 }
 
@@ -257,7 +286,10 @@ pub async fn read_doc(hub: Arc<dyn Hub>, name: String) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("{name} is not there"))?;
-    let ids: &[&str] = if name == RULES_KEY || name.starts_with("doc.rules.") {
+    let ids: &[&str] = if name.split('.').nth(2) == Some("alive") {
+        // Consumed for the right that comes with it: to the state of each unit's bucket.
+        &["alive.v1"]
+    } else if name == RULES_KEY || name.starts_with("doc.rules.") {
         &["doc.rules.v2"]
     } else if name == HEARTBEAT_KEY || name.starts_with("doc.scheduler.heartbeat.") {
         &["doc.scheduler.heartbeat.v1"]
@@ -290,14 +322,22 @@ pub async fn read_doc(hub: Arc<dyn Hub>, name: String) -> Result<(), String> {
 /// The watcher [`Unit`] implementation.
 struct Watcher {
     placements: Placements,
+    store: Option<Arc<dyn Port>>,
     state: tokio::sync::Mutex<state::Cache>,
+    /// The last read of the buckets' sizes, held only to take it out or put it in.
+    sizes: Mutex<Option<Arc<Sizes>>>,
     /// Held for each round on the ledger: a tick's, and the deadline's.
     round: Arc<tokio::sync::Mutex<()>>,
     _deadline: Deadline,
 }
 
 impl Watcher {
-    async fn run_tick(&self, ctx: &Ctx, msg: &Message) -> Result<(), HubError> {
+    fn source(&self) -> Source<'_> {
+        self.store.as_deref().ok_or(Absent::Unnamed)
+    }
+
+    /// One round of every check but the buckets' sizes. Gives whether the tick asked for it.
+    async fn run_tick(&self, ctx: &Ctx, msg: &Message) -> Result<bool, HubError> {
         let _guard = self.round.lock().await;
         let body = &msg.body;
         let hub = ctx.hub.as_ref();
@@ -323,20 +363,27 @@ impl Watcher {
             if meta_changed {
                 let _ = ledger::save(hub, &ledger, revision).await?;
             }
-            return Ok(());
+            return Ok(false);
         }
         let mut cache = self.state.lock().await;
-        read_picture(hub, &self.placements, &mut cache, true, now).await?;
+        let store = self.source();
+        read_picture(hub, &self.placements, store, &mut cache, true, now).await?;
         let picture = &cache.picture;
         let before_meta = (
             ledger.first_seen.clone(),
             ledger.idle.clone(),
             ledger.readers.clone(),
+            ledger.hub_store.clone(),
         );
         let stalls = evaluate_picture(picture, &mut ledger, now);
         let state_changed = ledger.first_seen != before_meta.0
             || ledger.idle != before_meta.1
-            || ledger.readers != before_meta.2;
+            || ledger.readers != before_meta.2
+            || ledger.hub_store != before_meta.3;
+        let store_limits = picture.rules.limits().hub_store;
+        let store_open = picture
+            .hub_store
+            .undecided(&ledger.hub_store, &store_limits, now);
         let force_save = meta_changed || state_changed;
         ledger::publish_scoped(
             hub,
@@ -347,27 +394,75 @@ impl Watcher {
             force_save,
             |key| {
                 !key.starts_with(turns::PREFIX)
+                    && !key.starts_with(buckets::PREFIX)
                     && !test_queue::goes_on(&picture.testers, key)
                     && picture.unknown.reconciles(key)
                     && picture.readers.reconciles(key)
+                    && !store_open.iter().any(|open| open == key)
             },
         )
+        .await?;
+        Ok(true)
+    }
+
+    fn sizes(&self) -> Option<Arc<Sizes>> {
+        let last = self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
+        last.clone()
+    }
+
+    /// Report and clear the sizes of the buckets, where an hour has passed. It comes after
+    /// the other checks, and the hub is asked outside the round on the ledger, so a hub that
+    /// is slow with these requests holds up neither them nor the scheduler's deadline.
+    async fn run_buckets(&self, ctx: &Ctx) -> Result<(), HubError> {
+        let hub = ctx.hub.as_ref();
+        let (ledger, _) = ledger::load(hub).await?;
+        let now = hub.clock().now();
+        if !buckets::due(ledger.buckets_read, now) {
+            return Ok(());
+        }
+        // A round that was not written goes on with what it has read.
+        let sizes = match self.sizes().filter(|s| !buckets::due(Some(s.at), now)) {
+            Some(sizes) => sizes,
+            None => {
+                let sizes = Arc::new(buckets::read(hub, &ledger).await);
+                let mut last = self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
+                last.insert(sizes).clone()
+            }
+        };
+        let _guard = self.round.lock().await;
+        let (mut ledger, revision) = ledger::open(hub).await?;
+        if !buckets::due(ledger.buckets_read, now) {
+            return Ok(());
+        }
+        let cache = self.state.lock().await;
+        let stalls = buckets::evaluate(&sizes, &cache.picture.rules, &ledger);
+        drop(cache);
+        ledger.buckets_read = Some(sizes.at);
+        ledger::publish_scoped(hub, &mut ledger, revision, &stalls, sizes.at, true, |key| {
+            sizes.reconciles(key)
+        })
         .await?;
         Ok(())
     }
 }
 
 /// The watcher's own health checks, of the service and of `hgl-ai watcher health`.
-pub async fn health_checks_with_placements(
+pub async fn health_checks_with(
     hub: &dyn Hub,
     fallback: Option<&Placements>,
+    store: Source<'_>,
 ) -> Vec<Check> {
     let mut cache = state::Cache::default();
     cache.refresh(hub, false).await;
-    health(hub, fallback, &cache.picture).await
+    health(hub, fallback, &cache.picture, &Look::take(store).await).await
 }
 
-async fn health(hub: &dyn Hub, fallback: Option<&Placements>, picture: &Picture) -> Vec<Check> {
+async fn health(
+    hub: &dyn Hub,
+    fallback: Option<&Placements>,
+    picture: &Picture,
+    store: &Look,
+) -> Vec<Check> {
     let mut out = Vec::new();
     match hub.doc_get(RULES_KEY).await {
         Ok(Some(doc)) => match Rules::from_value(&doc.value) {
@@ -422,7 +517,20 @@ async fn health(hub: &dyn Hub, fallback: Option<&Placements>, picture: &Picture)
             "inspect doc.watcher.ledger",
         )),
     }
-    out.extend(picture.warnings().map(|warning| {
+    out.push(match store {
+        Look::Read(reading) => Check::ok("hub-store", reading.to_string()),
+        Look::Failed(why) => Check::warn(
+            "hub-store",
+            why,
+            "check that the hub's monitor port answers at [hub_store] monitor of the host file",
+        ),
+        Look::Off(absent) => Check::warn(
+            "hub-store",
+            format!("not read: {}", absent.why()),
+            absent.fix(),
+        ),
+    });
+    out.extend(picture.state_warnings().map(|warning| {
         Check::warn(
             "state",
             warning,
@@ -435,8 +543,17 @@ async fn health(hub: &dyn Hub, fallback: Option<&Placements>, picture: &Picture)
 #[async_trait]
 impl Unit for Watcher {
     async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
+        // Before the lock, which a tick needs: the port may take seconds.
+        let store = Look::take(self.source()).await;
         let cache = self.state.lock().await;
-        health(ctx.hub.as_ref(), Some(&self.placements), &cache.picture).await
+        let hub = ctx.hub.as_ref();
+        let mut out = health(hub, Some(&self.placements), &cache.picture, &store).await;
+        out.extend(self.sizes().and_then(|s| s.incomplete()).map(|why| {
+            let fix = "see that the hub answers and has the watcher's rights of today; \
+                       it is asked again an hour after the last time";
+            Check::warn("buckets", why, fix)
+        }));
+        out
     }
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
@@ -459,7 +576,10 @@ impl Unit for Watcher {
                 let _guard = self.round.lock().await;
                 turns::record(ctx.hub.as_ref(), msg).await
             } else {
-                self.run_tick(ctx, msg).await
+                match self.run_tick(ctx, msg).await {
+                    Ok(true) => self.run_buckets(ctx).await,
+                    done => done.map(drop),
+                }
             };
             return match result {
                 Ok(()) => Handled::Done,
@@ -473,17 +593,22 @@ impl Unit for Watcher {
 
 /// Start the watcher service on `hub`.
 pub async fn start(hub: Arc<dyn Hub>) -> hgl_ai_kit::hub::Result<Running> {
-    start_with_placements(hub, Placements::new()).await
+    start_with(hub, Placements::new(), None).await
 }
 
-pub async fn start_with_placements(
+/// Start the service with what the host file gives: the placements, and the port of the hub's
+/// store on the hub's host.
+pub async fn start_with(
     hub: Arc<dyn Hub>,
     placements: Placements,
+    store: Option<Arc<dyn Port>>,
 ) -> hgl_ai_kit::hub::Result<Running> {
     let round = Arc::new(tokio::sync::Mutex::new(()));
     let watcher = Watcher {
         placements,
+        store,
         state: Default::default(),
+        sizes: Mutex::default(),
         _deadline: heartbeat::keep(hub.clone(), round.clone()),
         round,
     };

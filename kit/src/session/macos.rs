@@ -1,4 +1,4 @@
-use super::{Entry, darwin};
+use super::{Entry, Listing, darwin};
 use std::{ffi::c_int, io};
 
 // new-copy: exception: cap #7669 will use the kit's libproc listing.
@@ -162,53 +162,50 @@ impl Handle {
 // Observe identity before checking the SID. Matching it after the next
 // proc_listallpids brackets that enumeration. A zombie may no longer have
 // a task, so use its BSD birth record in a separate namespace.
-pub(super) fn lists() -> impl FnMut() -> io::Result<Vec<Entry>> {
-    let mut previous = None;
-    move || {
-        // Only a verification pass needs evidence from before its list.
-        let before = previous.and_then(birth_table);
-        let mut entries = list()?;
-        previous = Some(entries.len());
-        if let Some(births) = before {
-            darwin::mark_before(&mut entries, &births);
+pub(super) fn lists() -> impl FnMut() -> io::Result<Listing<'static>> {
+    // Trust the layout of a single record only if it gives our own birth.
+    let me = std::process::id();
+    let own = bsd(me)
+        .ok()
+        .and_then(|b| darwin::birth(b.pbi_start_tvsec, b.pbi_start_tvusec));
+    let trusted = own.is_some() && row_birth(me).map(|(id, _)| id) == own;
+    darwin::lists(Kernel { trusted })
+}
+
+struct Kernel {
+    trusted: bool,
+}
+
+impl darwin::Host for Kernel {
+    fn pids(&self) -> io::Result<Vec<u32>> {
+        pids()
+    }
+
+    fn identity(&self, pid: u32) -> Option<(u128, bool)> {
+        if let Ok((_, id)) = generation(pid)
+            && id != 0
+        {
+            return Some((id.into(), false));
         }
-        Ok(entries)
+        let b = bsd(pid).ok()?;
+        let birth = darwin::birth(b.pbi_start_tvsec, b.pbi_start_tvusec)?;
+        Some((birth, b.pbi_status == libc::SZOMB))
+    }
+
+    fn birth(&self, pid: u32) -> Option<(u128, bool)> {
+        self.trusted.then(|| row_birth(pid)).flatten()
+    }
+
+    fn births(&self, count: usize) -> Option<darwin::Births> {
+        birth_table(count)
     }
 }
 
-fn list() -> io::Result<Vec<Entry>> {
-    let mut entries: Vec<_> = pids()?
-        .into_iter()
-        .map(|pid| {
-            let mut zombie = false;
-            let identity = generation(pid)
-                .ok()
-                .filter(|(_, id)| *id != 0)
-                .map(|(_, id)| u128::from(id))
-                .or_else(|| {
-                    let b = bsd(pid).ok()?;
-                    zombie = b.pbi_status == libc::SZOMB;
-                    darwin::birth(b.pbi_start_tvsec, b.pbi_start_tvusec)
-                });
-            Entry {
-                pid,
-                identity,
-                zombie,
-                before: None,
-            }
-        })
-        .collect();
-    if entries.iter().any(|e| e.identity.is_none())
-        && let Some(births) = birth_table(entries.len())
-    {
-        darwin::supplement(&mut entries, &births);
-    }
-    Ok(entries)
+fn row_birth(pid: u32) -> Option<(u128, bool)> {
+    let mut row = [0; darwin::RECORD];
+    darwin::row_birth(pid, query(libc::KERN_PROC_PID, pid as c_int, &mut row)?)
 }
 
-// Seatbelt permits listpids and sysctl-read but can restrict pidinfo to
-// the same sandbox. Keep the original PID list even on failure: still
-// signal verified members and leave any missing evidence inconclusive.
 fn birth_table(count: usize) -> Option<darwin::Births> {
     let me = std::process::id();
     let info = bsd(me).ok()?;

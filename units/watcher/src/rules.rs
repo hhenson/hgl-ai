@@ -1,5 +1,6 @@
 //! Reading `doc.rules.v2` for the watcher: every limit comes from here, and none is kept
-//! in code (design/v3/3-contracts.md, watcher card).
+//! in code but the defaults of `hub_store` and of the size of a bucket
+//! (design/v3/3-contracts.md, watcher card).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,7 +8,7 @@ use chrono::TimeDelta;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{readers::Placements, schema};
+use crate::{hub_store, readers::Placements, schema};
 
 /// The single rules document key (`doc.rules.rules`).
 pub const RULES_KEY: &str = "doc.rules.rules";
@@ -117,6 +118,7 @@ impl Rules {
             "idle_intake_controller",
             "idle_intake_owner",
             "disk_alert_every",
+            "bucket_alert_every",
             "scheduler_stale",
             "schedule_missed",
             "restart_hold",
@@ -128,6 +130,8 @@ impl Rules {
             "unbound_work",
             "bound_after_task",
             "round_end_owed",
+            "hub_store_full_within",
+            "hub_store_growth_over",
         ] {
             if value["stall_limits"][name]
                 .as_str()
@@ -172,6 +176,12 @@ impl Rules {
             unbound_work: dur(&s.unbound_work),
             bound_after_task: dur(&s.bound_after_task),
             round_end_owed: dur(&s.round_end_owed),
+            hub_store: hub_store::Limits::of(
+                s.hub_store_percent,
+                s.hub_store_critical_percent,
+                dur(&s.hub_store_full_within),
+                dur(&s.hub_store_growth_over),
+            ),
             priority_idle: self
                 .fleet
                 .priority_idle_minutes
@@ -237,9 +247,62 @@ pub struct StallLimitsRaw {
     pub unbound_work: Option<String>,
     pub bound_after_task: Option<String>,
     pub round_end_owed: Option<String>,
+    pub hub_store_percent: Option<u64>,
+    pub hub_store_critical_percent: Option<u64>,
+    pub hub_store_full_within: Option<String>,
+    pub hub_store_growth_over: Option<String>,
+    #[serde(default)]
+    bucket_keys: PerUnit,
+    #[serde(default)]
+    bucket_gb: PerUnit,
+    bucket_alert_every: Option<String>,
 }
 
-/// Resolved stall limits from `doc.rules.v2`. Absent rows mean no limit is set.
+/// A limit for all units, and the values of named ones.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct PerUnit {
+    #[serde(default, deserialize_with = "optional_positive_u32")]
+    all: Option<u32>,
+    #[serde(default)]
+    units: BTreeMap<String, PositiveU32>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct PositiveU32(#[serde(deserialize_with = "positive_u32")] u32);
+
+impl PerUnit {
+    fn of(&self, unit: &str) -> Option<u32> {
+        self.units.get(unit).map(|n| n.0)
+    }
+}
+
+/// The defaults are those of the contract, `contracts/README.md`, "The size of a bucket".
+impl StallLimitsRaw {
+    /// The most keys that the bucket of `unit` may have.
+    pub fn bucket_keys(&self, unit: &str) -> u64 {
+        let rows = &self.bucket_keys;
+        rows.of(unit).or(rows.all).unwrap_or(150_000).into()
+    }
+
+    /// The most decimal GB that the bucket of `unit` may have. `all` is not for `state`.
+    pub fn bucket_gb(&self, unit: &str) -> u64 {
+        let rows = &self.bucket_gb;
+        let other = match unit {
+            "state" => 40,
+            _ => rows.all.unwrap_or(10),
+        };
+        rows.of(unit).unwrap_or(other).into()
+    }
+
+    pub fn bucket_alert_every(&self) -> TimeDelta {
+        let set = self.bucket_alert_every.as_deref().and_then(parse_duration);
+        set.unwrap_or(TimeDelta::days(1))
+    }
+}
+
+/// Resolved stall limits from `doc.rules.v2`. Absent rows mean no limit is set, but for
+/// those of `hub_store`, which have defaults. The limits of a bucket are
+/// read from [`StallLimitsRaw`], by unit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Limits {
     pub stale_bridge: Option<TimeDelta>,
@@ -269,6 +332,7 @@ pub struct Limits {
     pub unbound_work: Option<TimeDelta>,
     pub bound_after_task: Option<TimeDelta>,
     pub round_end_owed: Option<TimeDelta>,
+    pub hub_store: hub_store::Limits,
     pub priority_idle: Option<TimeDelta>,
     pub idle_intake: Option<TimeDelta>,
 }

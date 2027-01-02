@@ -44,7 +44,8 @@ mod tests {
         let lane = Lane::for_shell(serde_json::from_value(cfg).unwrap());
         let lane = lane.await.unwrap();
         let files = |unit: &str, head: &str| {
-            let files = lane.landed_files(src.to_str().unwrap(), unit, head);
+            let files =
+                lane.landed_files(src.to_str().unwrap(), unit, &crate::unit::dir(unit), head);
             files.map(|files| json!(files))
         };
         assert_eq!(files("demo", &bare).unwrap(), json!({}));

@@ -30,6 +30,31 @@ pub(super) fn answer(h: &dyn Hub, r: &mut Value, reason: &str) {
     r["note_owed"] = true.into();
 }
 
+/// Whether `r` owes a note that is not out, and another host than `here` has the record.
+pub(super) fn owed_elsewhere(r: &Value, here: &str) -> bool {
+    r["note_owed"] == true && r["published"] != true && r["host"] != here
+}
+
+/// Give the record `r`, which owes a note, to the host `here`: the readers of the note take it
+/// only from the host that the record names. The former host stays in `away` and `moved`, so
+/// that its builder frees what it has of the build. `false`: `here` has the record already.
+pub(super) fn takes_note(h: &dyn Hub, r: &mut Value, here: &str) -> bool {
+    if r["note_owed"] != true || r["host"] == here {
+        return false;
+    }
+    let from = r["host"].clone();
+    absent::moves(h, r, &from, false);
+    if r["away"].is_null() || r["away"] == here {
+        r["away"] = from;
+    }
+    r["host"] = here.into();
+    // Both are of the former builder alone.
+    for k in ["taking_tree", "owner"] {
+        r.as_object_mut().unwrap().remove(k);
+    }
+    true
+}
+
 fn since(r: &Value) -> Option<Time> {
     r["started_at"].as_str().and_then(crate::parse_stamp)
 }
@@ -128,22 +153,87 @@ impl Worker {
             }
         }
     }
+}
 
+/// A wish written for an operator's `end` override, kept so a refused override can undo it.
+pub(super) struct Wished {
+    rev: u64,
+    previous: Option<Value>,
+}
+
+impl Worker {
     /// The operator ends the build `id`. Say so in the ask for its end before its job is
-    /// stopped: whoever writes the end reads the reason there, also after a restart. `false`:
+    /// stopped: whoever writes the end reads the reason there, also after a restart. `None`:
     /// the end is no answer, or the build is of another host. The builder of that host would
     /// obey the ask also if the end is refused here, so [`Worker::end_of_gone`] takes the
     /// reason itself.
-    pub(super) async fn wish_end(&self, h: &dyn Hub, id: &str, reason: &str) -> Result<bool> {
+    pub(super) async fn place_wish(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        reason: &str,
+    ) -> Result<Option<Wished>> {
         let row = h.doc_get(&key(id)).await?;
         let wished = row.is_some_and(|d| {
             d.value["host"] == self.lane.cfg.host && pending(&d.value) && self.answers(&d.value)
         });
-        if wished {
-            let ask = json!({"id":id,"reason":reason});
-            owner::replace(h, &handover::end_doc(id), ask).await?;
+        if !wished {
+            return Ok(None);
         }
-        Ok(wished)
+        ensure!(!self.fenced.is_cancelled(), "successor took over");
+        if self.held_beside(id) {
+            ensure!(
+                !self.ending.is_cancelled() && self.follows_beside(),
+                gone::STOPS
+            );
+        }
+        let name = handover::end_doc(id);
+        let ask = json!({"id":id,"reason":reason});
+        loop {
+            let old = h.doc_get(&name).await?;
+            let wrote = match &old {
+                Some(d) => h.doc_update(&name, ask.clone(), d.revision).await,
+                None => h.doc_create(&name, ask.clone()).await,
+            };
+            match wrote {
+                Ok(rev) => {
+                    return Ok(Some(Wished {
+                        rev: rev.0,
+                        previous: old.map(|d| d.value),
+                    }));
+                }
+                Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn wish_end(&self, h: &dyn Hub, id: &str, reason: &str) -> Result<bool> {
+        Ok(self.place_wish(h, id, reason).await?.is_some())
+    }
+
+    /// Undo a wish written by [`Self::place_wish`] when the override fails and is refused.
+    pub(super) async fn unwish_end(&self, h: &dyn Hub, id: &str, wished: Wished) {
+        let name = handover::end_doc(id);
+        let Ok(Some(current)) = h.doc_get(&name).await else {
+            return;
+        };
+        if current.revision.0 != wished.rev {
+            return;
+        }
+        let undone = match wished.previous {
+            Some(previous) => h
+                .doc_update(&name, previous, current.revision)
+                .await
+                .map(drop),
+            None => h.doc_delete(&name, current.revision).await,
+        };
+        if let Err(error) = undone
+            && !matches!(error, HubError::Conflict { .. })
+        {
+            tracing::warn!(%id, %error, "cannot withdraw the wish to end a build");
+        }
     }
 
     /// Whether an end of the build `r` without a result is an answer to its author.
@@ -155,6 +245,7 @@ impl Worker {
     pub(super) fn end_for(&self, h: &dyn Hub, r: &mut Value, reason: &str) {
         if self.answers(r) {
             answer(h, r, &by_operator(reason));
+            takes_note(h, r, &self.lane.cfg.host);
         }
     }
 

@@ -1,5 +1,6 @@
 //! The worker on a scripted hub, checkout, executor and clock.
 mod gates;
+mod listed;
 mod merged;
 mod newer;
 mod programs;
@@ -45,18 +46,73 @@ impl Site {
         ready_base: Option<&'static str>,
         set: impl FnOnce(&mut crate::config::Builder),
     ) -> Self {
-        use crate::unit::HOME;
+        Self::with_repo(
+            crate::unit::HOME,
+            unit,
+            recipe,
+            ready_base,
+            Some(crate::unit::HOME),
+            set,
+        )
+        .await
+    }
 
-        let recipe = format!("repo='{HOME}'\nunit='{unit}'\n{recipe}");
+    async fn with_lib(
+        unit: &'static str,
+        recipe: &str,
+        set: impl FnOnce(&mut crate::config::Builder),
+    ) -> Self {
+        Self::with_repo_target(
+            crate::unit::HOME,
+            unit,
+            true,
+            recipe,
+            None,
+            Some(crate::unit::HOME),
+            set,
+        )
+        .await
+    }
+
+    async fn with_repo(
+        repo: &str,
+        unit: &'static str,
+        recipe: &str,
+        ready_base: Option<&'static str>,
+        judge: Option<&str>,
+        set: impl FnOnce(&mut crate::config::Builder),
+    ) -> Self {
+        Self::with_repo_target(repo, unit, false, recipe, ready_base, judge, set).await
+    }
+
+    async fn with_repo_target(
+        repo: &str,
+        unit: &'static str,
+        is_lib: bool,
+        recipe: &str,
+        ready_base: Option<&'static str>,
+        judge: Option<&str>,
+        set: impl FnOnce(&mut crate::config::Builder),
+    ) -> Self {
+        let recipe = format!("repo='{repo}'\nunit='{unit}'\n{recipe}");
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().canonicalize().unwrap();
         let task = dir.join("task");
-        let tests = task.join("src").join(crate::unit::path(unit, "tests.toml"));
+        let target_dir = if is_lib {
+            crate::unit::lib_dir(unit)
+        } else {
+            crate::unit::dir(unit)
+        };
+        let tests = task
+            .join("src")
+            .join(crate::unit::path_in(&target_dir, "tests.toml"));
         fs::create_dir_all(tests.parent().unwrap()).unwrap();
         fs::write(&tests, "").unwrap();
+        let checks = dir.join("checks");
+        fs::write(&checks, "checks").unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(json!({
-            "host":"host-a", "root":dir.join("service"), "tree":"unused", "checks":"unused",
-            "toolchain":"fixture"
+            "host":"host-a", "root":dir.join("service"), "tree":"unused", "checks":checks,
+            "toolchain":"fixture", "judge_repository":judge
         }))
         .unwrap();
         let file = dir.join("host.toml");
@@ -65,11 +121,12 @@ impl Site {
         let script = Arc::new(Script {
             recipe,
             unit: Some(unit),
+            is_lib,
             ready_base,
             ..Default::default()
         });
         *script.tree.lock().unwrap() = Tree {
-            checkout: json!({"key":PLACE, "dir":task}),
+            checkout: json!({"key":format!("host-a={repo}=12"), "dir":task}),
             list: Some(json!([])),
             ..Default::default()
         };
@@ -1551,7 +1608,8 @@ async fn release_git_runs_as_a_writer_after_the_hub_reads() {
         .prepare(&input, &[], &Default::default())
         .unwrap();
     input["unit"] = "release".into();
-    let resolve = worker.prepare_packages(site.h.as_ref(), &input, job);
+    let (cancel, told) = (Cancel::default(), tokio::sync::mpsc::unbounded_channel().0);
+    let resolve = worker.prepare_packages(site.h.as_ref(), &input, job, &cancel, &told);
     stops_as_a_writer(&site, &site.script.release, resolve).await;
 }
 
@@ -4234,4 +4292,167 @@ async fn only_the_record_of_an_artifact_names_the_kit_of_its_landed_commit() {
         let built = sent.iter().find(|s| s.subject == BUILT).unwrap();
         assert!(built.decode().unwrap().body["kit"].is_null());
     }
+}
+
+/// hgl-ai#8688: `[builder].judge_repository` selects which repository receives generated
+/// checks, checks proof base, landed checks, train merge proof and reviewed first-unit plans.
+#[tokio::test(start_paused = true)]
+async fn judge_repository_configuration_drives_checks_plans_and_train_merges() {
+    use crate::lane::scripted::{MAIN, RESTAGED_TIP, Train};
+    use crate::unit::HOME;
+
+    // Validation refuses invalid repository names and matches exact case.
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    for bad in ["", "a/b", "../demo", "demo repo"] {
+        let mut cfg: crate::lane::Settings = serde_json::from_value(json!({
+            "host":"host-a","root":dir.join("bad"),"tree":"unused","checks":"unused",
+            "toolchain":"fixture","judge_repository":bad
+        }))
+        .unwrap();
+        cfg.script = Some(Arc::new(Script::default()));
+        let err = Lane::new(cfg).await.err().unwrap().to_string();
+        assert!(err.contains("invalid judge_repository"), "{bad}: {err}");
+    }
+
+    // Configure a second repository ("second") as judge_repository.
+    const COMPILE: &str = "[[step]]\nname='compile'\nrun='sh pack.sh'\n";
+
+    // 1. Exact matching, generated checks, checks proof base and ready_key policy.
+    for (repo, expect_judge) in [("second", true), ("Second", false), (HOME, false)] {
+        let site = Site::with_repo(repo, "checks", COMPILE, None, Some("second"), |_| {}).await;
+        let worker = &site.worker;
+        assert_eq!(worker.lane.cfg.is_judge(repo), expect_judge);
+        assert_eq!(
+            worker.lane.installed_checks(repo).unwrap().is_some(),
+            expect_judge
+        );
+
+        let base = "e".repeat(40);
+        let record = json!({
+            "id": FIRST, "repo": repo, "unit": "checks", "head": HEAD, "base": base,
+            "purpose": "gate", "issue": 12,
+            "asked": {"request": {
+                "env": {"about": {"issue": 12}},
+                "body": {"repo": repo, "unit": "checks", "head": HEAD,
+                         "purpose": "gate", "issue": 12}
+            }}
+        });
+        let job = worker
+            .lane
+            .prepare(&record, &[], &Cancel::default())
+            .unwrap();
+        let names: Vec<_> = job.recipe.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(job.opts.judge, expect_judge, "{repo}");
+        assert_eq!(job.opts.main.is_some(), expect_judge, "{repo}");
+        assert_eq!(
+            names.iter().any(|n| n.starts_with("checks-")),
+            expect_judge,
+            "{repo}: {names:?}"
+        );
+        if expect_judge {
+            assert_eq!(
+                names,
+                [
+                    "checks-change",
+                    "checks-contracts",
+                    "checks-units",
+                    "checks-literals",
+                    "compile"
+                ]
+            );
+        } else {
+            assert_eq!(names, ["compile"]);
+        }
+        assert_eq!(
+            crate::driver::checks_proof_base(&job.recipe, &job.ws, &job.opts, job.meta.builder_job),
+            Ok(expect_judge.then_some(base.as_str())),
+            "{repo}"
+        );
+        assert!(worker.lane.free_owned(FIRST).unwrap());
+
+        // Reviewed first-unit plans apply only to the configured judge repository.
+        let src = job.ws.src.as_str();
+        assert_eq!(
+            worker
+                .lane
+                .planned_by_main(src, repo, "brand-new", MAIN)
+                .unwrap(),
+            expect_judge,
+            "planned_by_main for {repo}"
+        );
+
+        // Ready key separates full repository policy for judge vs non-judge.
+        let full_repo = json!({"repo":repo,"unit":crate::unit::REPOSITORY,"head":HEAD,"full":true});
+        let partial_repo = json!({"repo":repo,"unit":crate::unit::REPOSITORY,"head":HEAD});
+        let key_with_judge = worker
+            .lane
+            .ready_key(&full_repo, MAIN, &Value::Null)
+            .unwrap();
+        let unjudged = Site::with_repo(repo, "checks", COMPILE, None, None, |_| {}).await;
+        let key_without_judge = unjudged
+            .worker
+            .lane
+            .ready_key(&full_repo, MAIN, &Value::Null)
+            .unwrap();
+        assert_eq!(key_with_judge != key_without_judge, expect_judge, "{repo}");
+        assert_eq!(
+            worker.lane.ready_key(&partial_repo, MAIN, &Value::Null),
+            unjudged
+                .worker
+                .lane
+                .ready_key(&partial_repo, MAIN, &Value::Null)
+        );
+    }
+
+    // 2. Worker::landed_checks selects landed units/checks artifacts from judge_repository only.
+    let site = Site::with_repo("second", "demo", COMPILE, None, Some("second"), |_| {}).await;
+    let worker = &site.worker;
+    for (id, repo) in [(FIRST, "second"), (SECOND, HOME)] {
+        let bin = worker
+            .lane
+            .cfg
+            .root
+            .join("artifacts")
+            .join(id)
+            .join("pack/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("hgl-ai-checks"), "bin").unwrap();
+        assert_eq!(
+            worker
+                .lane
+                .landed_checks(&json!({"repo":repo,"unit":"checks","version":MAIN}), id)
+                .is_some(),
+            repo == "second"
+        );
+    }
+    let rows = [
+        json!({"id":FIRST,"repo":"second","unit":"checks","purpose":"artifact","status":"pass",
+            "host":"host-a","platform":"linux","arch":worker.lane.arch,"version":MAIN}),
+        json!({"id":SECOND,"repo":HOME,"unit":"checks","purpose":"artifact","status":"pass",
+            "host":"host-a","platform":"linux","arch":worker.lane.arch,"version":MAIN}),
+    ];
+    let found = worker.landed_checks(rows.iter());
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].build, FIRST);
+
+    // 3. Train merge proof passes the configured judge repository to merge_trees.
+    let site = Site::with_repo("second", "demo", COMPILE, None, Some("second"), |_| {}).await;
+    *site.script.train.lock().unwrap() = Train::Staged(12);
+    let record = json!({
+        "id": FIRST, "repo": "second", "unit": "demo", "head": RESTAGED_TIP, "base": MAIN,
+        "purpose": "gate", "issue": 12,
+        "asked": {"request": {
+            "env": {"about": {"repo": "second", "pr": 12, "issue": 12}},
+            "body": {"repo": "second", "unit": "demo", "head": RESTAGED_TIP, "base": MAIN,
+                     "purpose": "gate", "issue": 12, "full": true}
+        }}
+    });
+    let _job = site
+        .worker
+        .lane
+        .prepare(&record, &[], &Cancel::default())
+        .unwrap();
+    assert_eq!(*site.script.merge_repos.lock().unwrap(), ["second"]);
+    assert!(site.worker.lane.free_owned(FIRST).unwrap());
 }

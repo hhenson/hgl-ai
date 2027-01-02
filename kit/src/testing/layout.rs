@@ -956,6 +956,12 @@ pub struct LaidOut {
 impl LaidOut {
     /// Start a server with `layout` for `identities`, and apply it.
     pub async fn start(layout: &Layout, identities: &[&str]) -> Self {
+        Self::start_denying(layout, identities, &[]).await
+    }
+
+    /// As [`Self::start`], where the hub refuses each of `identities` a publish to the
+    /// subjects `denied`, whatever the layout grants.
+    pub async fn start_denying(layout: &Layout, identities: &[&str], denied: &[&str]) -> Self {
         let dir = OwnedDir::new("kit-layout").expect("a scratch directory");
         let admin = Credential::generate("admin").expect("a credential");
         let credentials: BTreeMap<String, Credential> = identities
@@ -974,7 +980,13 @@ impl LaidOut {
         let accounts = layout.render_accounts(&[admin.public_key()], &users);
         let store = dir.path().join("store");
         std::fs::create_dir_all(&store).expect("the store's directory");
-        let conf = render_conf("127.0.0.1", 0, &store, &accounts.expect("the accounts"));
+        let mut accounts = accounts.expect("the accounts");
+        if !denied.is_empty() {
+            let denied: Vec<String> = denied.iter().map(|s| (*s).to_owned()).collect();
+            let publish = format!("publish: {{ deny: {}, allow:", conf_list(&denied));
+            accounts = accounts.replace("publish: { allow:", &publish);
+        }
+        let conf = render_conf("127.0.0.1", 0, &store, &accounts);
         let hub = HubOptions::conf(conf).dir(dir.path()).start();
         let (made, mut connected) = tokio::sync::mpsc::unbounded_channel();
         let admin = async_nats::ConnectOptions::new()

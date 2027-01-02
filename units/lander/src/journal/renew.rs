@@ -869,7 +869,12 @@ fn saved_entry(
 }
 
 impl Sorter<'_> {
-    async fn plan(&self, raw: &Value) -> Result<Plan> {
+    #[inline(never)]
+    fn plan<'f>(&'f self, raw: &'f Value) -> futures::future::BoxFuture<'f, Result<Plan>> {
+        Box::pin(self.plan_inner(raw))
+    }
+
+    async fn plan_inner(&self, raw: &Value) -> Result<Plan> {
         let hub = self.hub.as_ref();
         let public = hub.doc_get(&queue::public_key(self.repo)?).await?;
         let public = public.map(|doc| doc.value).unwrap_or_default();
@@ -955,7 +960,16 @@ impl Sorter<'_> {
     /// State what landed and what is lost, and end the fences of the landing. A repeat finds
     /// what is done. A refusal that cannot be stated, as where its event's ID is taken, stays
     /// owed, and the landing loop tries it again.
-    async fn carry_out(&self, plan: &Plan, raw: &Value) -> Result<()> {
+    #[inline(never)]
+    fn carry_out<'f>(
+        &'f self,
+        plan: &'f Plan,
+        raw: &'f Value,
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
+        Box::pin(self.carry_out_inner(plan, raw))
+    }
+
+    async fn carry_out_inner(&self, plan: &Plan, raw: &Value) -> Result<()> {
         let hub = self.hub.as_ref();
         self.keep_drops(raw).await?;
         plan.publish(hub, self.repo).await?;

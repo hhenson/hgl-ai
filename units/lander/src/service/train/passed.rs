@@ -47,7 +47,10 @@ impl Lander {
                 return Ok(false);
             };
             let different = |first: &Admission| first.targets != judged.targets;
-            if !plan::is_unit(&target.unit) || members.first().is_some_and(different) {
+            if !plan::is_unit(&target.unit)
+                || judged.is_library
+                || members.first().is_some_and(different)
+            {
                 return Ok(false);
             }
             let unit = target.unit.clone();
@@ -118,8 +121,8 @@ impl Lander {
             stack: Some(stack.mirror_refs),
         };
         let mark = lane.mark.take().context("no stack mark")?;
-        let land = self.land_train(s, r, remote, mark, work, &candidates, None);
-        Box::pin(land).await?;
+        self.land_train(s, r, remote, mark, work, &candidates, None)
+            .await?;
         Ok(true)
     }
 }

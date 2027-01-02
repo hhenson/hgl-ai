@@ -10,7 +10,8 @@ struct Reserved<'a> {
     id: String,
 }
 
-const STOPS: &str = "this builder stops, and another process of its host runs the build: ask again";
+pub(super) const STOPS: &str =
+    "this builder stops, and another process of its host runs the build: ask again";
 
 impl Drop for Reserved<'_> {
     fn drop(&mut self) {
@@ -116,7 +117,14 @@ impl Worker {
     }
 
     pub(super) async fn try_publish_ended(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
-        publish(h, &get(h, id).await?.value, &self.lane).await?;
+        let d = get(h, id).await?;
+        // A builder that answers tells of its own end.
+        if authors::owed_elsewhere(&d.value, &self.lane.cfg.host)
+            && !self.acts_for(h, &d.value).await?
+        {
+            return Ok(d);
+        }
+        tell(h, &d.value, &self.lane).await?;
         self.artifact_ended(h, id).await?;
         get(h, id).await
     }
@@ -147,9 +155,13 @@ impl Worker {
         // the build back in the queue, the reservation keeps it from starting here.
         let beside = self.held_beside(id);
         if beside {
+            ensure!(!self.fenced.is_cancelled(), "successor took over");
+            ensure!(!self.ending.is_cancelled() && self.follows_beside(), STOPS);
             tokio::select! {
-                asked = self.insist(h, id, || self.ask_end(h, id, None)) => asked?,
+                biased;
                 () = self.ended_running() => bail!(STOPS),
+                () = cancelled(&self.fenced) => bail!("successor took over"),
+                asked = self.insist(h, id, || self.ask_end(h, id, None)) => asked?,
             }
         }
         while self.held_beside(id) {
@@ -167,6 +179,10 @@ impl Worker {
             ensure!(self.leads(h).await?, "successor took over");
             let mut d = get(h, id).await?;
             if !pending(&d.value) {
+                // Another builder that has taken the end since tells of it.
+                if d.value["host"] != self.lane.cfg.host {
+                    return Ok(());
+                }
                 self.keep(h, &d.value).await;
                 return publish(h, &d.value, &self.lane).await;
             }
@@ -214,8 +230,7 @@ impl Worker {
             let submission = claim.value["submission"].clone();
             if submission.is_null() {
                 let b = asked_body(&asked);
-                let mut r = self.initial(h.as_ref(), id, asked.clone());
-                r["landing"] = issue.into();
+                let mut r = self.of_claim(h.as_ref(), id, &claim.value);
                 for k in ["platform", "arch"] {
                     r[k] = b[k].clone();
                 }

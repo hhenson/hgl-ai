@@ -189,9 +189,13 @@ pub(crate) fn check(head: &dyn Source, paths: &[String], out: &mut Report) -> Re
         let Some(root) = path.strip_suffix("/Cargo.toml") else {
             continue;
         };
-        let Some(unit) = root.strip_prefix("units/").filter(|u| !u.contains('/')) else {
+        let is_pkg = root
+            .strip_prefix("units/")
+            .or_else(|| root.strip_prefix("libs/"))
+            .is_some_and(|name| !name.contains('/'));
+        if !is_pkg {
             continue;
-        };
+        }
         let Some(raw) = head.read(path)? else {
             continue;
         };
@@ -204,7 +208,7 @@ pub(crate) fn check(head: &dyn Source, paths: &[String], out: &mut Report) -> Re
                 .filter(|key| features_from(&table, key).contains("integration"))
                 .cloned()
                 .collect();
-            aliases.insert(unit, names);
+            aliases.insert(root, names);
         }
         manifests.insert(root.to_owned(), raw);
     }
@@ -212,21 +216,32 @@ pub(crate) fn check(head: &dyn Source, paths: &[String], out: &mut Report) -> Re
     let mut packs = Vec::new();
     let mut callers: BTreeMap<String, Vec<Env>> = BTreeMap::new();
     for path in paths {
-        let (unit, rel) = match path.as_str() {
-            "tests.toml" | "recipe.toml" | "pack.sh" => ("repository", path.as_str()),
+        let (pkg_root, rel) = match path.as_str() {
+            "tests.toml" | "recipe.toml" | "pack.sh" => ("repository".to_owned(), path.as_str()),
             _ => {
-                let Some(pair) = path.strip_prefix("units/").and_then(|s| s.split_once('/')) else {
+                let Some((kind, rest)) = path.split_once('/') else {
                     continue;
                 };
-                pair
+                if !matches!(kind, "units" | "libs") {
+                    continue;
+                }
+                let Some((name, rel)) = rest.split_once('/') else {
+                    continue;
+                };
+                (format!("{kind}/{name}"), rel)
             }
         };
         // Reviewed first-unit plans also supply the pack before the unit exists.
-        let (unit, rel) = rel
-            .strip_prefix("plans/hgl-ai/")
-            .and_then(|s| s.split_once('/'))
-            .unwrap_or((unit, rel));
-        let indirect = aliases.get(unit).unwrap_or(&empty);
+        let (pkg_root, rel) = if pkg_root.starts_with("units/")
+            && let Some((target, rel)) = rel
+                .strip_prefix("plans/hgl-ai/")
+                .and_then(|s| s.split_once('/'))
+        {
+            (format!("units/{target}"), rel)
+        } else {
+            (pkg_root, rel)
+        };
+        let indirect = aliases.get(pkg_root.as_str()).unwrap_or(&empty);
         if rel.ends_with(".rs") {
             if let Some(raw) = head.read(path)? {
                 files.insert(path.clone(), raw);
@@ -275,12 +290,17 @@ pub(crate) fn check(head: &dyn Source, paths: &[String], out: &mut Report) -> Re
                 names.insert(name.to_owned());
             }
             if !names.is_empty() {
-                let recipe = format!("units/{unit}/integration.toml");
+                let recipe = format!("{pkg_root}/integration.toml");
                 let plan = head
                     .read(&recipe)?
                     .and_then(|s| Recipe::parse_integration(&s).ok());
+                let descriptor_file = if pkg_root.starts_with("libs/") {
+                    "lib.toml"
+                } else {
+                    "unit.toml"
+                };
                 let descriptor = head
-                    .read(&format!("units/{unit}/unit.toml"))?
+                    .read(&format!("{pkg_root}/{descriptor_file}"))?
                     .unwrap_or_default()
                     .parse::<toml::Table>()
                     .unwrap_or_default();
@@ -348,7 +368,7 @@ pub(crate) fn check(head: &dyn Source, paths: &[String], out: &mut Report) -> Re
                         let pack = path.strip_suffix(rel).unwrap().to_owned() + "pack.sh";
                         callers.entry(pack).or_default().push(env);
                     }
-                    let kit_program = unit == "kit"
+                    let kit_program = pkg_root == "units/kit"
                         && matches!(
                             run.as_str(),
                             "tests/command_main" | "tests/nats" | "tests/proc"
@@ -698,5 +718,56 @@ mod tests {
         let mut out = Report::new("units");
         check(&tree, &tree.paths().unwrap(), &mut out).unwrap();
         assert_eq!(out.findings().len(), 5, "{:?}", out.findings());
+    }
+
+    #[test]
+    fn libraries_enforce_the_same_tier_separation_as_units() {
+        let tree = Mem::new([
+            (
+                "libs/recipe/lib.toml",
+                "name='recipe'\njob='x'\nplatforms=['linux-x86_64']\nusers=[]\n",
+            ),
+            (
+                "libs/recipe/Cargo.toml",
+                "[features]\ndefault=['integration']\nintegration=[]\n\
+                 [[test]]\nname='integration_live'\npath='integration/live.rs'\nrequired-features=['integration']\n",
+            ),
+            (
+                "libs/recipe/src/lib.rs",
+                "#[cfg(test)]\nmod tests {\n    #[test]\n    fn spawn() { std::process::Command::new(\"ls\"); }\n}\n",
+            ),
+            (
+                "libs/recipe/recipe.toml",
+                "[[step]]\nrun='cargo test --all-features'\n",
+            ),
+            ("libs/recipe/pack.sh", "cargo build --features integration"),
+        ]);
+        let mut out = Report::new("units");
+        check(&tree, &tree.paths().unwrap(), &mut out).unwrap();
+        let files: Vec<_> = out
+            .findings()
+            .iter()
+            .map(|f| (f.rule, f.file.as_str()))
+            .collect();
+        assert!(
+            files.contains(&("tests", "libs/recipe/Cargo.toml")),
+            "{files:?}"
+        );
+        assert!(
+            files.contains(&("tests", "libs/recipe/integration.toml")),
+            "{files:?}"
+        );
+        assert!(
+            files.contains(&("tests", "libs/recipe/src/lib.rs")),
+            "{files:?}"
+        );
+        assert!(
+            files.contains(&("tests", "libs/recipe/recipe.toml")),
+            "{files:?}"
+        );
+        assert!(
+            files.contains(&("tests", "libs/recipe/pack.sh")),
+            "{files:?}"
+        );
     }
 }

@@ -143,7 +143,7 @@ impl Record {
             let units: Vec<_> = member
                 .unit
                 .iter()
-                .filter(|u| crate::plan::is_unit(&u.unit))
+                .filter(|u| crate::plan::is_unit(&u.unit) && !member.library)
                 .collect();
             let mut body = json!({"units":units,"mark":"rules"});
             if let Some(saved) = self.train.as_ref().filter(|s| s.remaining) {
@@ -193,11 +193,12 @@ impl Record {
                 && platforms.iter().collect::<BTreeSet<_>>().len() == platforms.len(),
             "invalid gate platforms"
         );
-        // Nothing is deployed from `repository`, the kit or the contracts. The other
-        // targets of the kit's gate are proofs (`Record::proofs`) and did not change.
+        // Nothing is deployed from `repository`, the kit, the contracts or a library.
+        // The other targets of a wide or library gate are proofs (`Record::proofs`) and
+        // did not change.
         let deployed: Vec<_> = [&self.unit]
             .into_iter()
-            .filter(|u| crate::plan::is_unit(&u.unit))
+            .filter(|u| crate::plan::is_unit(&u.unit) && !self.library)
             .collect();
         let mut body = json!({"units":deployed,"mark":"rules"});
         if let Some(review) = review {
@@ -359,6 +360,7 @@ mod tests {
                 unit: "tree".into(),
                 platforms: Vec::new(),
             },
+            library: false,
             proofs: Vec::new(),
             read: None,
             over: None,
@@ -438,6 +440,7 @@ mod tests {
                 unit: "tree".into(),
                 platforms: vec!["linux-x86_64".into(), "macos-arm64".into()],
             },
+            library: false,
             proofs: Vec::new(),
             read: None,
             over: None,
@@ -468,6 +471,12 @@ mod tests {
             record.validate("demo")?;
             assert_eq!(record.landed()?.body["units"], json!([]), "{target}");
         }
+        // A shared library is not deployed either.
+        record.unit.unit = "recipe".into();
+        record.library = true;
+        record.validate("demo")?;
+        assert_eq!(record.landed()?.body["units"], json!([]));
+        record.library = false;
         // The other proofs of the kit's gate are no release artifacts.
         let proof = |unit: &str, platform: &str| Proved {
             unit: unit.into(),

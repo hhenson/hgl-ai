@@ -91,6 +91,11 @@ or for a restart.
 A value is JSON. Use null to remove it. A request file holds the body of
 `req.rules.set.v1`. A stale conditional write exits 3.
 
+Use `roles.author_cargo.HOST.REPO` with true or false and
+`builder.test_slots.HOST.REPO` with a slot count. Each edit affects one
+repository on one host. The command refuses a `HOST.REPO` longer than 100
+characters, including the dot, before sending the request.
+
 An edit or revert whose result equals the current document returns
 `unchanged` at the current revision, with no event or history entry. A revert
 compares after its holds are renumbered, and the order of holds is no change.
@@ -305,9 +310,10 @@ one decision. No v3 document counts decisions, so neither is checked.
 
 ## Urgent events
 
-The first document sends the owner v2's urgent events, and four that v3 adds: the
+The first document sends the owner v2's urgent events, and six that v3 adds: the
 coordinator's escalations, a roll-back, a report of the forge's receiver (#2400,
-#3329) and a release run or GitHub sync that stopped until a person acts (#4748). A hub
+#3329), a release run or GitHub sync that stopped until a person acts (#4748), the
+critical level of the hub's store (#8416) and a bucket past its limit (#8131). A hub
 that has a document keeps its own rows. `rules set urgent` replaces the whole list, so
 send every row.
 

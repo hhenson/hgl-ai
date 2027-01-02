@@ -686,14 +686,16 @@ fn stream_limits(cfg: &Config) -> bool {
         && !cfg.sealed
 }
 
-/// What `provision` may do about a stream or bucket that is not there.
+/// What `provision` may do about a stream or bucket that is not there, or an
+/// un-upgraded `REPLY` stream.
 pub enum Missing<'a> {
     /// The first installation makes all of them.
     Create,
     Refuse,
-    /// The named units are new in the contracts. An apply makes their buckets.
+    /// The named units are new in the contracts, and `REPLY` may still lack direct
+    /// reads before apply. An apply makes their buckets and enables direct reads.
     Allow(&'a BTreeSet<String>),
-    /// Make the buckets of these units alone.
+    /// Make the buckets of these units alone, and enable direct reads on `REPLY`.
     Add(&'a BTreeSet<String>),
 }
 
@@ -790,17 +792,17 @@ pub async fn provision(
     );
     let known = cfg.duplicate_window;
     let reply = js.get_stream(REPLIES).await?;
-    let cfg = &reply.cached_info().config;
+    let mut reply_cfg = reply.cached_info().config.clone();
     ensure!(
-        stream_limits(cfg)
-            && cfg.retention == RetentionPolicy::Limits
-            && cfg.max_messages_per_subject == 1
-            && reply_age_ok(cfg.max_age)
-            && cfg.duplicate_window == cfg.max_age
-            && cfg.subjects == [format!("{}.>", nats::REPLY_PREFIX)],
+        stream_limits(&reply_cfg)
+            && reply_cfg.retention == RetentionPolicy::Limits
+            && reply_cfg.max_messages_per_subject == 1
+            && reply_age_ok(reply_cfg.max_age)
+            && reply_cfg.duplicate_window == reply_cfg.max_age
+            && reply_cfg.subjects == [format!("{}.>", nats::REPLY_PREFIX)],
         "reply stream drift"
     );
-    let kept = cfg.max_age;
+    let kept = reply_cfg.max_age;
     if let ReplyAge::Set(age) | ReplyAge::Is(age) = age {
         ensure!(
             kept == age && known == age,
@@ -809,6 +811,9 @@ pub async fn provision(
             known.as_secs(),
             age.as_secs()
         );
+    }
+    if matches!(missing, Missing::Allow(_)) && !reply_cfg.allow_direct {
+        report!("direct reads on REPLY are disabled now, apply enables them without a restart");
     }
     let mut to_make = vec![];
     for u in layout.units.iter().filter(|u| u.identity.is_some()) {
@@ -827,11 +832,29 @@ pub async fn provision(
         check_bucket(js, &u.unit).await?;
     }
     // Only once everything older is there and as it should be.
+    if matches!(missing, Missing::Add(_)) && !reply_cfg.allow_direct {
+        reply_cfg.allow_direct = true;
+        reply_cfg = js
+            .update_stream(&reply_cfg)
+            .await
+            .context("cannot enable allow_direct on REPLY")?
+            .config;
+        report!("enabled direct reads on REPLY");
+    }
+    if !matches!(missing, Missing::Allow(_)) {
+        ensure!(
+            reply_cfg.allow_direct,
+            "direct reads on REPLY are disabled: run install apply"
+        );
+    }
     if matches!(missing, Missing::Create | Missing::Add(_)) {
         for unit in to_make {
             add_bucket(js, unit).await?;
             check_bucket(js, unit).await?;
         }
+    }
+    if !matches!(missing, Missing::Allow(_)) {
+        report!("direct reads on REPLY enabled");
     }
     report!("stream and bucket layout verified");
     Ok(kept)

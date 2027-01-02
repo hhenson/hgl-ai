@@ -558,6 +558,217 @@ async fn test_slots_edit_one_repository_on_one_host() {
 }
 
 #[tokio::test]
+async fn a_step_map_keeps_its_whole_host_row() {
+    let (_, ctx) = fixture();
+    let row = json!({"compile.lib":2});
+    ok(
+        &ctx,
+        &set("jobs", "builder.jobs_by_step.host-1", row.clone()),
+    )
+    .await;
+    refuse(
+        &ctx,
+        &set("step", "builder.jobs_by_step.host-1.compile.lib", json!(3)),
+    )
+    .await;
+    assert_eq!(
+        current(&ctx).await["builder"]["jobs_by_step"]["host-1"],
+        row
+    );
+}
+
+#[tokio::test]
+async fn rules_set_and_clear_pairs_at_the_v1_limit() {
+    let (bus, ctx) = fixture();
+    bus.only("req.rules.set", &["operator"]);
+    let service = start(Arc::new(bus.connect("rules"))).await.unwrap();
+    let operator = bus.connect("operator");
+    let host = "h".repeat(32);
+    let repo = format!("demo.{}", "r".repeat(62));
+    for (section, field, value) in [
+        ("roles", "author_cargo", json!(false)),
+        ("builder", "test_slots", json!(2)),
+    ] {
+        let key = format!("{section}.{field}.{host}.{repo}");
+        for input in [value, Value::Null] {
+            let args = [
+                "rules",
+                "set",
+                &key,
+                &input.to_string(),
+                "--reason",
+                "adjust",
+            ]
+            .map(String::from);
+            let done = command::run(&operator, &args, None).await.unwrap();
+            assert_eq!(done.value["state"], "changed");
+            let doc = store::current(ctx.hub.as_ref()).await.unwrap();
+            assert_eq!(doc.value[section][field][&host][&repo], input);
+            let id = format!("rules-rev-{}", doc.revision);
+            let event = ctx.hub.fetch(&id).await.unwrap().unwrap();
+            assert_eq!(event.env.v, 1);
+            assert_eq!(event.body["keys"], json!([key]));
+        }
+    }
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_oversized_pair_is_refused_before_sending_the_request() {
+    let (bus, ctx) = fixture();
+    let operator = bus.connect("operator");
+    let host = "h".repeat(32);
+    let repo = "r".repeat(68);
+    for (field, value) in [("roles.author_cargo", "false"), ("builder.test_slots", "2")] {
+        let key = format!("{field}.{host}.{repo}");
+        let expected = format!("{key} has 101 characters in HOST.REPO, limit 100");
+        for input in [value, "null"] {
+            let args = ["rules", "set", &key, input, "--reason", "adjust"].map(String::from);
+            let err = command::run(&operator, &args, None).await.unwrap_err();
+            assert_eq!(err.to_string(), expected);
+        }
+        let request = set("long", &key, Value::Null);
+        let args = ["rules", "set"].map(String::from);
+        let err = command::run(&operator, &args, Some(&request.body))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        let reply = Rules.request(&ctx, &request).await;
+        assert_eq!(reply.state, State::Refused);
+        assert_eq!(reply.reason.as_deref(), Some(expected.as_str()));
+    }
+    assert!(bus.sent_calls().is_empty());
+}
+
+#[tokio::test]
+async fn author_cargo_edits_one_repository_and_keeps_the_other_entries() {
+    let (_, ctx) = fixture();
+    let row = "roles.author_cargo.host-1";
+    let key = "roles.author_cargo.host-1.demo.lib";
+    ok(&ctx, &set("row", row, json!({"demo":true}))).await;
+    ok(&ctx, &set("off", key, json!(false))).await;
+    ok(
+        &ctx,
+        &set("other", "roles.author_cargo.host-2.demo.lib", json!(true)),
+    )
+    .await;
+    refuse(&ctx, &controller(set("denied", key, json!(true)))).await;
+    assert_eq!(
+        current(&ctx).await["roles"]["author_cargo"],
+        json!({"host-1":{"demo":true,"demo.lib":false},"host-2":{"demo.lib":true}})
+    );
+    ok(&ctx, &set("clear", key, Value::Null)).await;
+    assert_eq!(
+        current(&ctx).await["roles"]["author_cargo"],
+        json!({"host-1":{"demo":true},"host-2":{"demo.lib":true}})
+    );
+    ok(
+        &ctx,
+        &set("last", "roles.author_cargo.host-1.demo", Value::Null),
+    )
+    .await;
+    assert_eq!(
+        current(&ctx).await["roles"]["author_cargo"],
+        json!({"host-2":{"demo.lib":true}})
+    );
+    let unchanged = ok(&ctx, &set("again", key, Value::Null)).await;
+    assert_eq!(unchanged["state"], "unchanged");
+}
+
+#[tokio::test]
+async fn a_legacy_repository_can_stay_or_go_but_cannot_change_or_return() {
+    let (_, ctx) = fixture();
+    let row = "roles.author_cargo.host-1";
+    let stored = json!({"roles":{"author_cargo":{"host-1":{"bad/repo":false}}}});
+    ctx.hub.doc_create(RULES, stored).await.unwrap();
+
+    ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    ok(
+        &ctx,
+        &set("sibling", "roles.author_cargo.host-1.demo", json!(true)),
+    )
+    .await;
+    let expected = json!({"bad/repo":false,"demo":true});
+    assert_eq!(
+        current(&ctx).await["roles"]["author_cargo"]["host-1"],
+        expected
+    );
+    refuse(
+        &ctx,
+        &set("change", row, json!({"bad/repo":true,"demo":true})),
+    )
+    .await;
+    ok(&ctx, &set("remove", row, json!({"demo":true}))).await;
+    refuse(&ctx, &set("restore", row, expected)).await;
+}
+
+#[tokio::test]
+async fn host_repository_refusals_name_the_key_and_expected_input() {
+    let (_, ctx) = fixture();
+    for (id, key, value, expected) in [
+        (
+            "missing",
+            "roles.author_cargo.host-1",
+            json!(false),
+            "roles.author_cargo.HOST.REPO",
+        ),
+        (
+            "host",
+            "roles.author_cargo.bad_host.demo",
+            json!(false),
+            "host name",
+        ),
+        (
+            "repo",
+            "roles.author_cargo.host-1.",
+            Value::Null,
+            "repository name",
+        ),
+        (
+            "row",
+            "roles.author_cargo.host-1",
+            json!({"demo":"false"}),
+            "a map of repository names to true or false",
+        ),
+        (
+            "text",
+            "roles.author_cargo.host-1.demo",
+            json!("false"),
+            "true or false",
+        ),
+        (
+            "number",
+            "roles.author_cargo.host-1.demo",
+            json!(0),
+            "true or false",
+        ),
+        (
+            "slots",
+            "builder.test_slots.host-1.demo",
+            json!(-1),
+            "integer from 0 to 4294967295",
+        ),
+    ] {
+        let reply = Rules.request(&ctx, &set(id, key, value)).await;
+        assert_eq!(reply.state, State::Refused);
+        let reason = reply.reason.unwrap();
+        assert!(
+            reason.contains(key) && reason.contains(expected),
+            "{reason}"
+        );
+    }
+    refuse(
+        &ctx,
+        &set(
+            "section",
+            "roles",
+            json!({"author_cargo":{"host-1":{"bad/repo":false}}}),
+        ),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn a_builder_figure_is_set_only_for_a_host_name() {
     let (_, ctx) = fixture();
     let figure = "builder.step_backfill_seconds";
@@ -2349,7 +2560,7 @@ async fn notification_policy() {
         .await
         .unwrap();
     let doc = current(&ctx).await;
-    // v2's rows, then what v3 alone has to tell the owner (#2400, #3329, #4748).
+    // v2's rows, then what v3 alone has to tell the owner (#2400, #3329, #4748, #8131, #8416).
     let mut urgent = fleet()["urgent"].clone();
     urgent.as_array_mut().unwrap().extend([
         json!({"event":"evt.coordinator.decision",
@@ -2357,6 +2568,9 @@ async fn notification_policy() {
         json!({"event":"evt.deploy.rolled_back"}),
         json!({"event":"evt.receiver.report"}),
         json!({"event":"evt.release.stopped"}),
+        json!({"event":"evt.watcher.stall",
+            "when":{"kind":["hub_store"],"level":["critical"]}}),
+        json!({"event":"evt.watcher.stall","when":{"kind":["bucket_size"]}}),
     ]);
     assert_eq!(doc["urgent"], urgent);
     assert_eq!(doc["stall_limits"], fleet()["stall_limits"]);

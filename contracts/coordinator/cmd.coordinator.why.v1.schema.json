@@ -79,7 +79,7 @@
                 "revision": {
                   "type": "integer",
                   "minimum": 1,
-                  "description": "The document's revision, which `unwait --at` names (override.coordinator.v5)."
+                  "description": "The document's revision, which `unwait --at` names (override.coordinator.v6)."
                 }
               },
               "required": [

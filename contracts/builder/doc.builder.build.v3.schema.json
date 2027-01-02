@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the task's. doc.builder.build.<id>, the value. Keep v2's RunRecord. Copy compile_only from the original gate request through placement and retry. Record the same proof, tree and base_sha as the event on success only. The reader checks the copied options and base against the request. An ordinary build keeps v2's meaning.",
+  "description": "Level: the task's. doc.builder.build.<id>, the value. Carries the compile-only builds that are not reserved. Keep v2's RunRecord. Copy compile_only from the original gate request through placement and retry. Record the same proof, tree and base_sha as the event on success only. The reader checks the copied options and base against the request. An ordinary build keeps v2's meaning.",
   "$ref": "doc.builder.build.v2.schema.json",
   "type": "object",
   "properties": {

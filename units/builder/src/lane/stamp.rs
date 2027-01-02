@@ -215,12 +215,12 @@ impl Lane {
     pub(super) fn keeps_stamp<'a>(
         &self,
         src: &str,
-        unit: &str,
+        package_dir: &str,
         recipes: impl IntoIterator<Item = &'a Recipe>,
     ) -> Result<()> {
         let mut pending = Vec::new();
         for step in recipes.into_iter().flat_map(|recipe| &recipe.steps) {
-            let cwd = unit::path(unit::package(unit), &step.cwd);
+            let cwd = unit::path_in(package_dir, &step.cwd);
             for script in step.scripts() {
                 if script.contains(STAMP_ENV) {
                     return Err(refuse(&format!("the script of step {}", step.name)));

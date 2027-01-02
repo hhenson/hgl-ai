@@ -45,6 +45,12 @@ async fn first_place(h: &dyn Hub, env: &Value) -> Result<Option<u64>> {
     Ok(route.and_then(|d| d.value["from"]["seq"].as_u64()))
 }
 
+/// The place of the request `m`, by its first delivery.
+pub(super) async fn asked_at(h: &dyn Hub, m: &Message) -> Result<u64> {
+    let env = json!({"kind":m.env.kind,"id":m.env.id});
+    Ok(first_place(h, &env).await?.unwrap_or(m.place.seq))
+}
+
 /// The order of the ask of `r`. A record from before builders kept it has the place by the
 /// kit's, and the hub by the first build for the ask. `None`: nothing tells, so nothing may
 /// be concluded.
@@ -123,9 +129,7 @@ impl Worker {
         if !by_author(r) {
             return Ok(());
         }
-        let env = json!({"kind":m.env.kind,"id":m.env.id});
-        let first = first_place(h, &env).await?;
-        r["asked_order"] = json!({"evt":r["admitted"]["evt"],"seq":first.unwrap_or(m.place.seq)});
+        r["asked_order"] = json!({"evt":r["admitted"]["evt"],"seq":asked_at(h, m).await?});
         Ok(())
     }
 
@@ -180,10 +184,8 @@ impl Worker {
             let cancel = self.active.lock().unwrap().get(id).cloned();
             if let Some(cancel) = cancel {
                 tracing::info!(%id, %by, "a newer build replaces this one");
-                match landed {
-                    true => cancel.cancel_for(&by),
-                    false => cancel.cancel(),
-                }
+                // Its end can come while the list of builds cannot be read again.
+                cancel.cancel_for(&by);
             } else if self.held_beside(id) && !self.end_asked(h, id).await? {
                 self.ask_end(h, id, landed.then_some(by.as_str())).await?;
             }

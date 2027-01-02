@@ -120,8 +120,16 @@ async fn own(
         let shutdown = async {
             while stops.next().await.is_some() {
                 match handoff(hub.as_ref(), &token, limit).await {
-                    Ok(()) => break,
-                    Err(e) => tracing::warn!(%e, "handoff failed; continuing to serve"),
+                    Ok(accepted) => {
+                        if accepted {
+                            projector.0.reading.handoff_failed(None);
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(%e, "handoff failed; continuing to serve");
+                        projector.0.reading.handoff_failed(Some(&format!("{e:#}")));
+                    }
                 }
             }
         };
@@ -184,7 +192,7 @@ async fn register(hub: &dyn Hub, id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn handoff(hub: &dyn Hub, token: &str, limit: Option<Duration>) -> Result<()> {
+async fn handoff(hub: &dyn Hub, token: &str, limit: Option<Duration>) -> Result<bool> {
     let clock = hub.clock();
     let mut until = clock.now() + limit.unwrap_or(STALLED);
     let request = new_id();
@@ -221,8 +229,9 @@ async fn handoff(hub: &dyn Hub, token: &str, limit: Option<Duration>) -> Result<
                 clock.until(clock.now() + Duration::seconds(1)).await;
             }
         }
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Once the standby has told for `request` that it is further than each time before. A watch

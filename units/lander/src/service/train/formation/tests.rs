@@ -60,6 +60,7 @@ pub(in crate::service::train) fn member(pr: u64, unit: &str) -> (LandAsk, Judged
     let change = Changes {
         unit: unit.into(),
         paths: member.combined(),
+        extra_targets: BTreeSet::new(),
     };
     (
         ask,

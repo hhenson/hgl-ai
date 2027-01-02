@@ -690,6 +690,39 @@ async fn an_implementor_can_name_no_steps_and_keeps_to_the_test_slots() {
     service.stop().await.unwrap();
 }
 
+/// hgl-ai#8509: the rules of the host say which steps an author may name.
+#[tokio::test(start_paused = true)]
+async fn a_step_that_the_rules_do_not_list_is_refused_by_its_name() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    site.control("draining").await;
+    let service = site.serve().await;
+    let bridge = memory.connect("bridge.host-a");
+    let until = bridge.clock().now() + chrono::Duration::seconds(30);
+    let allow = |steps: Value| {
+        let section = json!({"author_steps":{LINUX:{"demo":steps}}});
+        let (rules, _) = crate::operating::Rules::parse(&section, LINUX).unwrap();
+        site.worker.lane.operating.set(rules);
+    };
+    let ask = async |name: &str| {
+        let mut ask = worker_iterate(FIRST, name, "impl", "implementor");
+        ask.body["steps"] = json!(["lint"]);
+        ask.body["worktree_trigger"] = "manual".into();
+        reply(bridge.request(ask, until).await).body
+    };
+    for (name, steps) in [("none", json!([])), ("other", json!(["fmt"]))] {
+        allow(steps);
+        let answer = ask(name).await;
+        assert_eq!(answer["state"], "refused", "{answer}");
+        assert!(answer["reason"].as_str().unwrap().contains("step lint"));
+    }
+    assert!(records(site.h.as_ref()).await.unwrap().is_empty());
+    allow(json!(["lint"]));
+    let answer = ask("listed").await;
+    assert_eq!(answer["state"], "accepted", "{answer}");
+    service.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn operator_iteration_requires_named_build_steps_and_never_hands_off_a_gate() {
     let (memory, _) = fleet();
@@ -786,4 +819,56 @@ async fn a_share_that_outlasts_the_time_between_signs_is_finished() {
         () = worker.beats(h) => unreachable!(),
     }
     assert!(without.len() > 1, "{without:?}");
+}
+
+/// Recipe inventory and default `override recipe` selection remain independent of
+/// `[builder].judge_repository` (hgl-ai#8688).
+#[tokio::test(start_paused = true)]
+async fn recipe_inventory_and_default_activation_are_distinct_from_judge_selection() {
+    struct Record(Arc<std::sync::Mutex<Vec<(String, String)>>>);
+    impl Admin for Record {
+        fn remove_place(&self, key: &str, _: &str, _: Option<u64>) -> Result<Value> {
+            Ok(json!({"key":key,"marked":true}))
+        }
+        fn refresh(&self, repo: &str, unit: &str) -> Result<()> {
+            self.0.lock().unwrap().push((repo.into(), unit.into()));
+            Ok(())
+        }
+    }
+
+    for judge in [None, Some("second")] {
+        let (memory, _) = fleet();
+        let mut site = Site::new(&memory, LINUX).await;
+        site.set_judge(judge).await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let worker = site.worker.with_admin(Arc::new(Record(seen.clone())));
+        let cfg = &worker.lane.cfg;
+        let home = crate::unit::HOME;
+        assert_eq!(cfg.installed_recipes(home), cfg.root.join("placement"));
+        assert_eq!(
+            cfg.installed_recipes("second"),
+            cfg.root.join("placement/repo=second")
+        );
+        for repo in [home, "second"] {
+            let dir = cfg.installed_recipes(repo);
+            fs::create_dir_all(&dir).unwrap();
+            let text = format!("repo='{repo}'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n");
+            fs::write(dir.join("demo"), text).unwrap();
+        }
+        let inventory = worker.lane.buildable_recipes().unwrap();
+        assert!(inventory.contains_key(home), "{inventory:?}");
+        assert!(inventory.contains_key("second"), "{inventory:?}");
+        assert!(inventory.contains_key("demo"), "{inventory:?}");
+
+        let mut ask = placement::gate();
+        ask.env.host = Some(LINUX.into());
+        ask.body = json!({"way":"recipe","reason":"refresh","item":{"id":"demo","host":LINUX}});
+        let ov = serde_json::from_value(ask.body.clone()).unwrap();
+        let done = worker.way(site.h.clone(), &ask, &ov).await.unwrap();
+        assert_eq!(done.after, Some(json!({"repo":home,"unit":"demo"})));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(home.to_owned(), "demo".to_owned())]
+        );
+    }
 }

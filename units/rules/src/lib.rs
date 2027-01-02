@@ -93,10 +93,13 @@ pub struct Rules;
 #[async_trait::async_trait]
 impl Unit for Rules {
     async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
-        if m.env.kind != "req.rules.set"
-            || m.env.v != 1
-            || !schema::accepts("req.rules.set.v1", &m.body)
-        {
+        if m.env.kind != "req.rules.set" || m.env.v != 1 {
+            return Reply::refused("invalid req.rules.set.v1");
+        }
+        if !schema::accepts("req.rules.set.v1", &m.body) {
+            if let Err(err) = edit::check_pair_length(&m.body) {
+                return refusal_reply(&err);
+            }
             return Reply::refused("invalid req.rules.set.v1");
         }
         match store::request(ctx.hub.as_ref(), m).await {

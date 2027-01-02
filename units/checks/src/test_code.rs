@@ -861,7 +861,7 @@ fn test_spans(code: &str, text: &str, predicate: fn(&str) -> bool) -> Vec<Span> 
 
 /// Test programs in both tiers, benches and the kit's shared test support.
 pub(crate) fn test_directory(path: &str) -> bool {
-    re!(r"^(?:units/[^/]+|kit)/(?:tests|integration|benches)/").is_match(path)
+    re!(r"^(?:(?:units|libs)/[^/]+|kit)/(?:tests|integration|benches)/").is_match(path)
         || kit_test_support(path)
 }
 
@@ -977,14 +977,22 @@ fn module_decls(text: &str) -> impl Iterator<Item = Captures<'_>> {
         })
 }
 
-/// The unit or the kit that holds a Rust file.
+/// The unit, library, or the kit that holds a Rust file.
 pub(crate) fn rust_target(path: &str) -> Option<&str> {
     let rest = path.strip_suffix(".rs")?;
     if rest.starts_with("kit/") {
         return Some("kit");
     }
-    let unit = rest.strip_prefix("units/")?.split_once('/')?.0;
-    Some(&path[.."units/".len() + unit.len()])
+    for prefix in ["units/", "libs/"] {
+        if let Some(name) = rest
+            .strip_prefix(prefix)
+            .and_then(|r| r.split_once('/'))
+            .map(|(n, _)| n)
+        {
+            return Some(&path[..prefix.len() + name.len()]);
+        }
+    }
+    None
 }
 
 fn path_attr(line: &str) -> Option<&str> {
@@ -1134,7 +1142,7 @@ pub(crate) fn module_targets(path: &str, raw: &str, is_root: bool) -> Vec<(Strin
 
 /// The files that `text`, a file's test code, declares as modules.
 fn test_modules(path: &str, text: &str, raw: &str) -> impl Iterator<Item = String> {
-    let binary = re!(r"^(?:units/[^/]+|kit)/tests/[^/]+\.rs$").is_match(path);
+    let binary = re!(r"^(?:(?:units|libs)/[^/]+|kit)/tests/[^/]+\.rs$").is_match(path);
     modules(path, text, raw, binary)
         .into_iter()
         .map(|(file, _)| file)

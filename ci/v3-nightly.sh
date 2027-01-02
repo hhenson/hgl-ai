@@ -4,9 +4,14 @@
 # musl, as the release builds them (hgl-ai#7125). It needs no build service and no hub of the
 # fleet: a test starts the servers it uses. ci/v3-nightly.service and .timer start it.
 #
+# On a Mac it runs the integration tier alone, of the units whose unit.toml lists macos-arm64
+# (hgl-ai#8238). ci/v3-nightly.plist starts it there, and ci/v3-nightly-check.plist tells.
+#
 #   sh ci/v3-nightly.sh DIR          the run
 #   sh ci/v3-nightly.sh --tell DIR   tells of a failed run: gives its result to the command in
 #                                    HGL_AI_NIGHTLY_TELL (ci/v3-nightly-failed.service)
+#   sh ci/v3-nightly.sh --check DIR  tells so too, unless a run passed in the last 24 hours: also
+#                                    where none ran or none has ended (ci/v3-nightly-check.plist)
 #
 # DIR is this program's own directory, by a path of letters, digits and / . _ -. It is made if
 # absent, and one that holds anything else is refused. Keep the path short: tests make sockets
@@ -21,8 +26,8 @@
 #   HGL_AI_NIGHTLY_REPO   what to clone (default: `origin` of the checkout with this script)
 #   HGL_AI_NIGHTLY_REF    the branch to test (default: main)
 #   HGL_AI_NIGHTLY_JOBS   compile jobs, and test threads before the gate's share (default: 16)
-#   HGL_AI_NIGHTLY_TELL   for --tell alone: a shell command that reads the text on its stdin
-# The tools of the integration tier must be on PATH, including systemd-run and claude.
+#   HGL_AI_NIGHTLY_TELL   for --tell and --check: a shell command that reads the text on its stdin
+# The tools of the integration tier must be on PATH, on Linux including systemd-run and claude.
 # The musl step needs rustup and musl-gcc (musl-tools), and adds the Rust target itself.
 # Exit 0: every target passed. 1: one failed or did not run. 2: a usage error, or another run
 # has DIR.
@@ -33,8 +38,8 @@ usage() {
   exit 2
 }
 tell=
-[ "${1:-}" != --tell ] || { tell=1; shift; }
-[ "$#" = 1 ] || usage "usage: sh ci/v3-nightly.sh [--tell] DIR"
+case ${1:-} in --tell | --check) tell=$1; shift ;; esac
+[ "$#" = 1 ] || usage "usage: sh ci/v3-nightly.sh [--tell | --check] DIR"
 case $1 in
   '' | -* | *[!A-Za-z0-9/._-]*) usage "DIR: a path of letters, digits and / . _ -" ;;
   /*) dir=$1 ;;
@@ -43,14 +48,28 @@ esac
 # Only a run that ended with 1 wrote the result that is there. Of a run that systemd watched it
 # says how that ended, and a run that did not start has no exit status: the result is an older
 # one. By hand neither is set, and the result that is there is told.
+# launchd says nothing of a run that ended, so --check goes by the age of the result: a run
+# removes the older one when it starts.
 if [ -n "$tell" ]; then
   [ -n "${HGL_AI_NIGHTLY_TELL:-}" ] || usage "set HGL_AI_NIGHTLY_TELL"
+  missing=
+  if [ "$tell" = --check ]; then
+    unset MONITOR_SERVICE_RESULT MONITOR_EXIT_STATUS
+    if [ -z "$(find "$dir/result" -mmin -1440 2>/dev/null)" ]; then
+      missing=1
+    elif [ "$(head -n 1 "$dir/result")" = "v3 nightly: passed" ]; then
+      exit 0
+    fi
+  fi
   {
     echo "The nightly run of v3 failed on $(uname -n)."
     echo
     ended=${MONITOR_EXIT_STATUS:-}
     [ -n "${MONITOR_SERVICE_RESULT:-}$ended" ] || ended=1
-    if [ -s "$dir/result" ] && [ "$ended" = 1 ]; then
+    if [ -n "$missing" ]; then
+      echo "No run came to a result in the last 24 hours."
+      echo "See: $dir.out and $dir/logs"
+    elif [ -s "$dir/result" ] && [ "$ended" = 1 ]; then
       sed 's/^/    /' "$dir/result"
     else
       echo "It came to no result (${MONITOR_SERVICE_RESULT:-unknown}, status ${MONITOR_EXIT_STATUS:-unknown})."
@@ -65,6 +84,14 @@ ref=${HGL_AI_NIGHTLY_REF:-main}
 repo=${HGL_AI_NIGHTLY_REPO:-$(git -C "$(dirname "$0")" remote get-url origin)} ||
   usage "set HGL_AI_NIGHTLY_REPO: this script is in no checkout with an origin"
 
+# The platform by its name in a unit.toml. Linux runs every unit.
+platform=
+case $(uname -s)/$(uname -m) in
+  Linux/*) ;;
+  Darwin/arm64) platform=macos-arm64 ;;
+  *) usage "no nightly run for $(uname -s) on $(uname -m)" ;;
+esac
+
 # The run removes what is in DIR, so only a directory that it made itself will do.
 if [ ! -f "$dir/.v3-nightly" ]; then
   mkdir -p "$dir" || usage "cannot make $dir"
@@ -73,7 +100,8 @@ if [ ! -f "$dir/.v3-nightly" ]; then
   : >"$dir/.v3-nightly" || usage "cannot write in $dir"
 fi
 exec 9>"$dir/.v3-nightly" || usage "cannot write in $dir"
-flock -n 9 || usage "another run has $dir"
+# macOS has no flock, and its lockf takes a descriptor as well.
+if [ -n "$platform" ]; then lockf -s -t 0 9; else flock -n 9; fi || usage "another run has $dir"
 
 began=$(date +%s)
 start=$(date '+%Y-%m-%d %H:%M %z')
@@ -94,11 +122,11 @@ minutes() { echo $((($(date +%s) - $1 + 30) / 60)); }
 finish() {
   trap '' HUP INT TERM
   # Each unit has a release test, and an integration run of one of the two kinds. A step that
-  # named no target, or did not start, leaves a gap here.
-  awk '$1 ~ /^units\// { unit[$1] = 1; ran[$1, $2 == "hub" ? "integration" : $2] = 1 }
+  # named no target, or did not start, leaves a gap here. A Mac runs no release test.
+  awk -v packs="${platform:-all}" '$1 ~ /^units\// { unit[$1] = 1; ran[$1, $2 == "hub" ? "integration" : $2] = 1 }
     END { for (u in unit) {
       if (!((u, "integration") in ran)) print u, "integration", "not-run"
-      if (!((u, "pack") in ran)) print u, "pack", "not-run"
+      if (packs == "all" && !((u, "pack") in ran)) print u, "pack", "not-run"
     } }' "$tmp/targets" >"$tmp/gaps" && cat "$tmp/gaps" >>"$tmp/targets" || bad=1
   verdict=passed
   if [ "$bad" = 1 ] || [ -s "$tmp/failures" ] || [ ! -s "$tmp/targets" ] || grep -qv ' pass$' "$tmp/targets"; then
@@ -107,6 +135,7 @@ finish() {
   {
     echo "v3 nightly: $verdict"
     echo "commit:  $commit ($ref)"
+    echo "host:    $(uname -s) $(uname -m)"
     echo "started: $start"
     echo "minutes: $(minutes "$began")$(cat "$tmp/minutes")"
     echo
@@ -275,7 +304,7 @@ echo "v3-nightly: $commit"
 
 # What a build or a caller's shell set for another tree has no place here.
 unset HGL_AI_BUILD_ID HGL_AI_BUILD_DIR HGL_AI_STRUCTURE_BASE HGL_AI_CI RUSTUP_TOOLCHAIN \
-  CARGO_BUILD_BUILD_DIR
+  CARGO_BUILD_BUILD_DIR HGL_AI_V3_PLATFORM
 # No debug information, as in the units' pack.sh: `install` packs in its integration tests, and
 # `landing` builds programs with the dev profile.
 export TMPDIR="$tmp" CARGO_TARGET_DIR="$dir/target" CARGO_BUILD_JOBS="$jobs" RUST_TEST_THREADS="$jobs" \
@@ -291,6 +320,12 @@ for lock in "$dir"/src/kit/Cargo.lock "$dir"/src/units/*/Cargo.lock "$dir"/src/i
   }
   child=
 done
+if [ -n "$platform" ]; then
+  export HGL_AI_V3_PLATFORM="$platform"
+  run integration gate --integration
+  run hub gate --integration --hub
+  finish
+fi
 run musl musl
 run integration gate --integration
 run hub gate --integration --hub

@@ -1,18 +1,17 @@
 //! How far the first read of the history is, for health, and the gate that
 //! keeps the events and the unit's `up` back until it ends. Requests are
 //! answered meanwhile.
-use crate::{HostVersion, Projector, late, policy::Policy, saved::Fold, usual::Shown};
+use crate::{HostVersion, Projector, late, policy::Policy, redact, saved::Fold, usual::Shown};
 use async_trait::async_trait;
 use chrono::Duration;
 use futures::{StreamExt, stream};
 use hgl_ai_kit::{
-    Answer, Check, Clock, Deliveries, Doc, Draft, EventStep, Hub, Message, NoteInbox, Place,
-    Revision, Revisions, Seat, SendReceipt, StreamState, Time, hub::EVENTS, hub::Result,
+    Answer, Check, Clock, Deliveries, Doc, Draft, EventStep, Hub, KeyPart, Message, NoteInbox,
+    Place, Revision, Revisions, Seat, SendReceipt, StreamState, Time, hub::EVENTS, hub::Result,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    cmp::Reverse,
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -92,8 +91,12 @@ impl Far {
 /// How far a round beside the writer is, for the writer that waits for it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Progress {
-    /// It reads the whole history, and not only what came since the last round.
+    /// It restores a saved picture or reads the whole history, and not only what came since
+    /// the last round.
     whole: bool,
+    /// Which round beside the writer this is. 0 when an older standby sends none.
+    #[serde(default)]
+    round: u64,
     /// How many events it reads.
     size: u64,
     /// How many counted steps of it have begun, and how far the last one is.
@@ -109,12 +112,13 @@ type Steps = BTreeMap<String, Vec<u64>>;
 /// The furthest that the writer was told for one request.
 ///
 /// Of later events, a round of fewer than each before is further, as the standby comes
-/// closer; then a later step is, then a higher count. A read of the whole history can begin
-/// again, when the history has grown. It is further by what no such read did before: a step
-/// that none had, or a higher count in one. Work that is done again is not.
+/// closer; within the same round, a later step is, then a higher count. Another round of
+/// the same size is not. Restoring a saved picture, or reading the whole history, can begin
+/// again. It is further by what no such read did before: a step that none had, or a higher
+/// count in one. Work that is done again is not.
 #[derive(Default)]
 pub(super) struct Furthest {
-    /// The highest counts of all reads of the whole history. None: none was told.
+    /// The highest counts of all restores and reads of the whole history. None: none was told.
     whole: Option<Steps>,
     later: Option<Progress>,
 }
@@ -137,11 +141,14 @@ impl Furthest {
             }
             return further;
         }
-        let key = |p: &Progress| (Reverse(p.size), p.phase, p.done);
-        let further = self
-            .later
-            .as_ref()
-            .is_none_or(|best| key(&told) > key(best));
+        let further = match &self.later {
+            None => true,
+            Some(best) if told.size < best.size => true,
+            Some(best) if told.size == best.size && told.round == best.round => {
+                (told.phase, told.done) > (best.phase, best.done)
+            }
+            Some(_) => false,
+        };
         if further {
             self.later = Some(told);
         }
@@ -165,8 +172,14 @@ struct Now {
     invalid_rules: bool,
     /// The place of the entry for which no picture is saved.
     unsettled: Option<u64>,
+    /// Why the last handoff failed, while the writer serves on.
+    handoff: Option<String>,
     /// The history is read beside the writer.
     beside: bool,
+    /// The round restores a saved picture, and not only what came since the last round.
+    restoring: bool,
+    /// Which round beside the writer this is.
+    round: u64,
     /// The pace of the last rules that were read, which a round in work takes too.
     pace: Option<BesideReads>,
     /// That of the service, from its start on.
@@ -188,7 +201,8 @@ struct Now {
 impl Now {
     /// A round begins, or begins again with the whole history.
     fn anew(&mut self) {
-        (self.far, self.size, self.phase) = (None, None, 0);
+        (self.far, self.size, self.phase, self.restoring) = (None, None, 0, false);
+        self.round += 1;
         self.steps.clear();
         self.step = "the index is listed".into();
     }
@@ -339,6 +353,7 @@ impl Reading {
         now.busy = true;
         now.starting = true;
         now.step = "the index is listed".into();
+        now.handoff = None;
     }
     pub fn end(&self) {
         let mut now = self.now();
@@ -368,12 +383,30 @@ impl Reading {
     pub fn pace(&self, pace: BesideReads) {
         self.now().pace = Some(pace);
     }
-    /// None: no round is in work, or it has not listed its events yet.
+    /// The round begins again, as when a saved picture changed while it was being read.
+    pub fn anew(&self) {
+        self.now().anew();
+    }
+    /// The round restores a saved picture.
+    pub fn restoring(&self) {
+        self.now().restoring = true;
+    }
+    /// None: no round is in work, or it has neither listed its events nor begun to restore a
+    /// saved picture yet.
     pub fn progress(&self) -> Option<Progress> {
         let now = self.now();
-        let size = now.size.filter(|_| now.beside)?;
+        if !now.beside {
+            return None;
+        }
+        let whole = now.whole.is_some() || now.restoring;
+        let size = match now.size {
+            Some(size) => size,
+            None if now.restoring => 0,
+            None => return None,
+        };
         Some(Progress {
-            whole: now.whole.is_some(),
+            whole,
+            round: now.round,
             size,
             phase: now.phase,
             done: now.far.as_ref().map_or(0, |far| far.done as u64),
@@ -407,6 +440,19 @@ impl Reading {
     }
     pub fn unsettled(&self, place: Option<u64>) {
         self.now().unsettled = place;
+    }
+    pub fn handoff_failed(&self, why: Option<&str>) {
+        self.now().handoff = why.map(|why| {
+            let why = why.trim();
+            let text = if why.is_empty() {
+                std::borrow::Cow::Borrowed("handoff failed")
+            } else if why.starts_with("standby: ") {
+                std::borrow::Cow::Owned(format!("handoff failed: {why}"))
+            } else {
+                std::borrow::Cow::Borrowed(why)
+            };
+            redact::single_line(&text, 256)
+        });
     }
     /// `done` of `total` are done. The fold itself waits for nothing, so this
     /// also lets the service answer.
@@ -471,6 +517,14 @@ impl Reading {
                  aside with `hgl-ai state override skip ID --reason TEXT`",
             ));
         }
+        if let Some(why) = &now.handoff {
+            checks.push(Check::warn(
+                "handoff",
+                why,
+                "check the standby's health and logs; start a replacement if needed and send \
+                 SIGTERM again",
+            ));
+        }
         checks
     }
 }
@@ -488,6 +542,7 @@ impl Drop for Beside<'_> {
         let mut now = self.0.now();
         (now.beside, now.far) = (false, None);
         now.whole = None;
+        now.restoring = false;
     }
 }
 
@@ -649,6 +704,9 @@ impl Hub for Gated {
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
         self.hub.answer(request, body).await
     }
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        self.hub.answer_once(request, body).await
+    }
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
         self.hub.note_inbox(durable, seat).await
     }
@@ -705,6 +763,9 @@ impl Hub for Gated {
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
     }
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<KeyPart> {
+        self.hub.doc_keys_from(prefix, from).await
+    }
 }
 
 #[cfg(test)]
@@ -749,25 +810,127 @@ mod tests {
     }
 
     #[test]
+    fn handoff_warning_formats_one_line_without_standby_prefix_and_clears() {
+        let reading = Reading::default();
+        let handoff = || reading.checks().into_iter().find(|c| c.name == "handoff");
+        assert_eq!(handoff(), None);
+
+        reading.handoff_failed(Some("standby did not catch up in time"));
+        let check = handoff().unwrap();
+        assert_eq!(check.level, hgl_ai_kit::Level::Warn);
+        assert_eq!(check.detail, "standby did not catch up in time");
+        assert!(!check.detail.starts_with("standby: "));
+        assert!(check.fix.is_some());
+
+        // Holding and releasing the picture for an event keeps the handoff warning.
+        drop(reading.hold());
+        assert_eq!(
+            handoff().unwrap().detail,
+            "standby did not catch up in time"
+        );
+
+        reading.handoff_failed(Some("first line\nsecond line"));
+        let check = handoff().unwrap();
+        assert!(!check.detail.contains('\n'));
+        assert!(!check.detail.contains('\r'));
+        assert_eq!(check.detail, r"first line\nsecond line");
+
+        reading.handoff_failed(Some("standby: hub refused"));
+        let check = handoff().unwrap();
+        assert!(!check.detail.starts_with("standby: "));
+        assert!(check.detail.contains("standby: hub refused"));
+
+        reading.handoff_failed(Some("   "));
+        assert_eq!(handoff().unwrap().detail, "handoff failed");
+
+        reading.handoff_failed(None);
+        assert_eq!(handoff(), None);
+    }
+
+    #[test]
     fn only_a_standby_that_comes_closer_is_further() {
         let mut furthest = Furthest::default();
-        let mut take = |size, phase, done| {
+        let mut take = |round, size, phase, done| {
             furthest.take(Progress {
                 whole: false,
+                round,
                 size,
                 phase,
                 done,
                 steps: Steps::new(),
             })
         };
-        assert!(take(50, 1, 0));
-        assert!(!take(50, 1, 0));
-        assert!(take(50, 1, 7));
-        assert!(take(50, 2, 0));
-        // Rounds that come no closer, and one that does.
-        assert!(!take(50, 1, 50));
-        assert!(!take(60, 4, 60));
-        assert!(take(49, 1, 0));
+        assert!(take(1, 100, 1, 0));
+        assert!(!take(1, 100, 1, 0));
+        assert!(take(1, 100, 1, 40));
+        // Another round of the same size is not further, even at a higher count or step.
+        assert!(!take(2, 100, 1, 60));
+        assert!(!take(2, 100, 2, 100));
+        // Progress within the same round still counts.
+        assert!(take(1, 100, 2, 0));
+        // Larger rounds do not count; a strictly smaller round does.
+        assert!(!take(3, 120, 4, 120));
+        assert!(take(4, 99, 1, 0));
+        assert!(take(4, 99, 1, 10));
+        assert!(!take(5, 99, 1, 50));
+
+        // An older standby omits `round`, which deserializes as 0.
+        let mut compat = Furthest::default();
+        let old = |size, phase, done| {
+            serde_json::from_value::<Progress>(json!({
+                "whole": false,
+                "size": size,
+                "phase": phase,
+                "done": done,
+                "steps": {},
+            }))
+            .unwrap()
+        };
+        assert!(compat.take(old(50, 1, 0)));
+        assert!(compat.take(old(50, 1, 7)));
+        assert!(!compat.take(old(50, 1, 7)));
+        assert!(compat.take(old(49, 1, 0)));
+    }
+
+    #[tokio::test]
+    async fn restoring_a_saved_picture_counts_as_progress_before_later_events() {
+        let (_, clock) = MemoryHub::scripted();
+        let reading = Reading::default();
+        reading.begin(Arc::new(clock), true);
+        let mut furthest = Furthest::default();
+        let parts = "parts of the saved picture read";
+        {
+            let _beside = reading.beside();
+            assert!(reading.progress().is_none());
+            reading.restoring();
+            reading.step(parts, 0, 10).await;
+            let first = reading.progress().unwrap();
+            assert!(first.whole);
+            assert!(furthest.take(first));
+            reading.step(parts, 4, 10).await;
+            assert!(furthest.take(reading.progress().unwrap()));
+            assert!(!furthest.take(reading.progress().unwrap()));
+            // Retrying after a concurrent save does not count repeated parts.
+            reading.anew();
+            reading.restoring();
+            reading.step(parts, 0, 12).await;
+            assert!(!furthest.take(reading.progress().unwrap()));
+            reading.step(parts, 4, 12).await;
+            assert!(!furthest.take(reading.progress().unwrap()));
+            reading.step(parts, 5, 12).await;
+            assert!(furthest.take(reading.progress().unwrap()));
+            // Later events in the restore round advance without fixing `later` to 0.
+            reading.listed(0);
+            reading.step("later events read", 0, 0).await;
+            assert!(furthest.take(reading.progress().unwrap()));
+        }
+        // Events arriving during the restore start the first later-events round.
+        let _beside = reading.beside();
+        reading.listed(1_000);
+        reading.step("later events read", 10, 1_000).await;
+        let round = reading.progress().unwrap();
+        assert!(!round.whole);
+        assert!(furthest.take(round));
     }
 
     #[tokio::test]
@@ -874,5 +1037,45 @@ mod tests {
         );
         assert_eq!(hub.doc_get(&name).await.unwrap(), Some(newer));
         running.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gated_forwards_doc_keys_from_and_answer_once() {
+        let (bus, _) = MemoryHub::scripted();
+        let part = KeyPart {
+            names: vec!["doc.state.event.00000000000000000002".into()],
+            next: Some("doc.state.event.00000000000000000003".into()),
+        };
+        let spy = crate::forward::ForwardSpy::new(Arc::new(bus.connect("state")), part.clone());
+        let (gated, _gate) = gate(spy.clone(), Projector::default(), false);
+
+        let got = gated
+            .doc_keys_from(
+                "doc.state.event.",
+                Some("doc.state.event.00000000000000000002"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, part);
+        assert_eq!(
+            spy.key_calls(),
+            vec![(
+                "doc.state.event.".into(),
+                Some("doc.state.event.00000000000000000002".into())
+            )]
+        );
+
+        let id = "req-1";
+        let first = hgl_ai_kit::Reply::value(json!("first")).body(id);
+        let second = hgl_ai_kit::Reply::value(json!("second")).body(id);
+        crate::forward::assert_answer_once_keeps_first(
+            &bus,
+            gated.as_ref(),
+            Draft::new("req.state.ping", json!({})).id(id),
+            first,
+            second,
+        )
+        .await;
+        assert_eq!(spy.answer_once_calls(), 2);
     }
 }

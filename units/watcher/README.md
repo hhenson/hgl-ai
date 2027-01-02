@@ -2,13 +2,14 @@
 
 The v3 watcher unit (`hgl-ai#2399`, card **watcher** in `design/v3/3-contracts.md`): looks
 for what is stuck and publishes `evt.watcher.stall`. It never acts on a stall and keeps
-no limit in its code.
+no limit in its code but the defaults of `hub_store` and of the size of a bucket.
 
-- **Provides:** `evt.watcher.stall.v2`, `evt.watcher.stall.v4` and `evt.watcher.stall.v6`.
-  It writes every stall as v6. v2 and v4 stay for the events that the hub still holds.
+- **Provides:** `evt.watcher.stall.v2`, `.v4`, `.v6` and `.v9`.
+  It writes every stall as v9. The others stay for the events that the hub still holds.
 - **Consumes:** `evt.bridge.turn.v2` and `.v3`, `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`, `doc.rules.v2`,
   `doc.state.task.v1`, `doc.state.pr.v1`, `doc.state.seat.v2`, `doc.state.host.v1`,
-  `doc.state.host.v2`, `doc.state.unit.v1`, `doc.deploy.host.v1`, `doc.tester.resources.v1`.
+  `doc.state.host.v2`, `doc.state.unit.v1`, `doc.deploy.host.v1`, `doc.tester.resources.v1`,
+  and `alive.v1` for the right to the state of each unit's bucket.
 - **Commands:** `hgl-ai watcher serve`, `hgl-ai watcher check [--json]`,
   `hgl-ai watcher health`, `hgl-ai watcher override <skip|unskip> ...`.
 
@@ -16,6 +17,8 @@ no limit in its code.
 would publish without publishing any event or writing the ledger.
 
 `hgl-ai watcher health` prints the service's own checks and fails where one does.
+
+Page: [the hub's store](docs/hub-store.md), the alarm before it is full and its figures.
 
 ## Partial state
 
@@ -95,6 +98,28 @@ Advancing the acknowledgement floor, draining the backlog, or recreating the dur
 ends that wait. A stall reports the service, the current count of unsettled events,
 and when the wait was first observed.
 
+## The size of a bucket
+
+A tick of the watcher reads how many keys, messages and bytes each unit's bucket has, where
+an hour has passed since the last read (`src/buckets.rs`, hgl-ai#8073). The units are those
+that a deployment report has as installed, and those with an open incident. A new unit needs
+no change here. The limits, their defaults and the contract are in `contracts/README.md`,
+"The size of a bucket".
+
+It comes after the other checks of the tick. The buckets are read one after another, each
+request with a limit of 2 seconds. A bucket that cannot be read is named by the service's
+health and the log, and gives no stall and ends none. `watcher check` reads the sizes at once, also
+within the hour. Where it cannot read each, as through a relay, it returns an error with
+`bucket_check_error` beside `stalls`.
+
+A command unit has no bucket and is left out. One that the hub's layout does not name, as
+`install`, is asked for, and the hub refuses it: that is no fault, and the log says so. A
+new unit whose rights are not applied yet looks the same.
+
+**Before this version runs:** the rules in force have an `urgent` row for `bucket_size`
+(hgl-ai#8131), without which the alarm goes to the digest alone, and the hub's layout is
+applied with `alive.v1` in this unit's `consumes`.
+
 ## Two instances
 
 Two instances may run at once, as when one takes over from another. A tick goes to one of
@@ -105,12 +130,14 @@ ledger as it is then, and is not stuck. What one leaves owed the other sends, un
 id.
 
 Both instances must support the same ledger and outbox. For the transition to or
-from stall v6, stop every running watcher and confirm each has exited before
+from stall v6 or v9, stop every running watcher and confirm each has exited before
 starting the other version. A pre-v6 instance can discard turn history, clear
-an active crossing or send an owed v6 report as v2. Before going back, drain the
+an active crossing or send an owed v6 report as v2. One from before v9 would send an
+owed report as v6, which has no `hub_store` and no `bucket_size`. Before going back, drain the
 outbox as below. Keep the existing durable and ledger on upgrade.
 The same holds between a version with `test_queue_idle` and one without: the older
-one would clear the incident or send an owed report as v2.
+one would clear the incident or send an owed report as v2. One without `bucket_size`
+clears its incidents, and they are reported again after the upgrade.
 
 ## Turns at the time limit
 
@@ -199,7 +226,7 @@ Copied and adapted from v2 at `main` `96f595fd`:
 
 | v2 path | v3 path | Change |
 | --- | --- | --- |
-| `crates/build-client/src/fleet_health.rs`, `crates/build-client/src/fleet_health/priority.rs` | `src/fleet_health.rs` | Pure evaluator takes `HealthLimits` from `doc.rules.v2` (no constants in code); reads `doc.state.*`; `Finding` converts to `evt.watcher.stall.v6`. |
+| `crates/build-client/src/fleet_health.rs`, `crates/build-client/src/fleet_health/priority.rs` | `src/fleet_health.rs` | Pure evaluator takes `HealthLimits` from `doc.rules.v2` (no constants in code); reads `doc.state.*`; `Finding` converts to `evt.watcher.stall.v9`. |
 | `crates/gh/src/coord/fleet_health.rs` | `src/ledger.rs`, `src/service.rs` | Tick loop and write-before-publish incident ledger (`doc.watcher.ledger`) move; an event that is not confirmed is kept whole (#5959); controller notes go to coordinator. |
 | `crates/gh/src/fleet_priority.rs` | `src/fleet_health.rs` (`priority_join`, `snapshot_from_state`) | Reads open priority tasks and handoff times from `doc.state.task.*` and holds from `doc.rules.v2`. |
 | `crates/gh/src/coord/idle.rs` | `src/checks.rs` (`idle`) | Standing-seat idle tracking moves; notes become `dispatch_idle` stalls; v3 worker stalls (`unbound_work`, `bound_after_task`, `handover_open`, `round_end_owed`) added per `#2445`. |

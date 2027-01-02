@@ -365,10 +365,16 @@ fn no_checks(steps: &[Step<'_>], target: Target<'_>) -> Option<Fault> {
 
 /// Where the builder takes a target's `pack.sh` from, also where its recipe is a reviewed
 /// one. The kit's package is that of the contracts.
+#[cfg(test)]
 fn pack_path(unit: &str) -> String {
+    pack_path_in(unit, false)
+}
+
+fn pack_path_in(unit: &str, is_lib: bool) -> String {
     match unit {
         REPOSITORY => PACK.into(),
         KIT | CONTRACTS => format!("{KIT}/{PACK}"),
+        unit if is_lib => format!("libs/{unit}/{PACK}"),
         unit => format!("units/{unit}/{PACK}"),
     }
 }
@@ -422,12 +428,20 @@ pub(crate) async fn read(
     judge: bool,
 ) -> Result<Plans> {
     let units = ws.unit_manifests(main, "units/ on main", &[]).await?;
+    let libs = ws.lib_manifests(main, "libs/ on main", &[]).await?;
     let mut found = Plans::new();
     for group in targets.chunks(GROUP) {
         let names: Vec<_> = group
             .iter()
             .map(|(unit, _)| {
-                let dir = plan::recipe_dir(repo, unit, units.contains_key(unit));
+                let own = if units.contains_key(unit) {
+                    plan::OwnDir::Unit
+                } else if libs.contains_key(unit) {
+                    plan::OwnDir::Lib
+                } else {
+                    plan::OwnDir::Reviewed
+                };
+                let dir = plan::recipe_dir_in(repo, unit, own);
                 format!("{main}:{dir}recipe.toml")
             })
             .collect();
@@ -452,7 +466,8 @@ pub(crate) async fn read(
         let mut need_pack = Vec::new();
         for (unit, drafts) in pending {
             if drafts.iter().any(|(_, draft)| draft.needs_pack()) {
-                need_pack.push((unit, format!("{main}:{}", pack_path(unit)), drafts));
+                let path = pack_path_in(unit, libs.contains_key(unit));
+                need_pack.push((unit, format!("{main}:{path}"), drafts));
             } else {
                 for (platform, draft) in drafts {
                     found.insert((unit.clone(), platform), draft.finish(None));

@@ -606,7 +606,8 @@ mod tests {
         // In the host file a misspelt one is refused, as in v2.
         assert!(serde_json::from_value::<Builder>(json!({"step_growht_percent":1})).is_err());
         // The start's own values stay where the document names none for this host.
-        let section = json!({"step_later":{"h":1},"concurrency":{"h":9},"step_jobs":{"x":7}});
+        let section = json!({"step_later":{"h":1},"concurrency":{"h":9},"step_jobs":{"x":7},
+            "author_steps":{"h":{"demo":[]}},"author_step_slots":{"h":{"demo":0}}});
         let (cfg, unknown) = live(&start, &section, "h").unwrap();
         assert_eq!(json!(cfg), json!(start));
         assert_eq!(unknown, ["concurrency", "step_later"]);

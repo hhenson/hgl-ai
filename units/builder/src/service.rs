@@ -6,8 +6,8 @@ use crate::{
     build::{BuildStatus, ReuseKind, StepStatus, StepSummary, Summary},
     exec::Cancel,
     lane::{Lane, Prepared, Removal, field, gates::Outcome, task_issue},
+    rank,
     request::{self, asked_body},
-    turn::Turn,
 };
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
@@ -15,7 +15,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use hgl_ai_kit::{
     About, Changed, Ctx, Doc, Draft, Handled, Hub, HubError, Message, Override, Reply, Service,
-    Unit, WayOutcome, clock::utc_stamp, hub::Seat, testing::player::Contracts,
+    Unit, WayOutcome, clock::utc_stamp, hub::Seat, rank::Rank, testing::player::Contracts,
 };
 use serde_json::{Value, json};
 use std::{
@@ -76,6 +76,8 @@ mod inventory;
 mod landing;
 pub(crate) mod left;
 pub(crate) use landing::{CLAIMS, claim_doc};
+mod listed;
+use listed::listed;
 mod owner;
 mod programs;
 pub(crate) use crate::waits::follow_waits;
@@ -307,7 +309,7 @@ pub struct Worker {
     missing_input: Option<Arc<tokio::sync::Barrier>>,
     admin: Arc<dyn Admin>,
     verifying: Arc<Mutex<HashMap<String, fixed::Verification>>>,
-    history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
+    history: Arc<listed::Builds>,
     placement_faults: Arc<Mutex<BTreeMap<&'static str, String>>>,
     retirements: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     tester_runs: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
@@ -451,19 +453,30 @@ impl Worker {
     /// and one that cannot go on in the same bucket, reads them all in one stream. A change
     /// copies the map while a caller still has the last one.
     async fn history(&self, h: &dyn Hub) -> Result<hgl_ai_kit::HeldDocs> {
-        let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
-        Ok(held.newest().await?)
+        let read = self.history.newest(h).await;
+        read.map_err(|error| match listed::Unlisted::of(&error) {
+            Some(unlisted) => anyhow::Error::new(error).context(unlisted),
+            None => error.into(),
+        })
     }
     pub fn with_admin(mut self, admin: Arc<dyn Admin>) -> Self {
         self.admin = admin;
         self
     }
+    /// The record of a build for what was `asked`. Its `rank` is made here, as if asked now.
+    /// [`renewal::date`] gives it the time of its request or landing, a move keeps the rank,
+    /// and the line adds the priority of the task.
     fn initial(&self, h: &dyn Hub, id: &str, asked: Value) -> Value {
         let b = asked_body(&asked);
+        let now = h.clock().now();
+        let rank = Rank {
+            asked: Some(now),
+            ..rank::of(b["purpose"].as_str().unwrap_or_default())
+        };
         let mut r = json!({"v":1,"repo":b["repo"],"id":id,"unit":b["unit"],"purpose":b["purpose"],
             "host":self.lane.cfg.host,"platform":self.lane.exec.platform(),"arch":self.lane.arch,
-            "executor":self.lane.exec.kind(),"builder_job":true,"started_at":utc_stamp(h.clock().now()),
-            "log_dir":"","steps":[],"status":"queued"});
+            "executor":self.lane.exec.kind(),"builder_job":true,"started_at":utc_stamp(now),
+            "rank":rank,"log_dir":"","steps":[],"status":"queued"});
         for k in ["head", "base", "issue", "for", "notify", "requester"] {
             if !b[k].is_null() && b[k] != 0 && b[k] != "" {
                 r[k] = b[k].clone();
@@ -490,6 +503,16 @@ impl Worker {
     async fn stamp(&self, h: &dyn Hub, r: &mut Value) -> Result<()> {
         let evt = h.stream_state(landing::EVT).await?;
         r["admitted"] = json!({"evt":evt.created,"seen":evt.last});
+        Ok(())
+    }
+    /// [`Self::stamp`] of the build that `m` asks for. Two asks can come between the same two
+    /// events, so an author's build, whose last attempt tells the author, also has the place
+    /// of its request.
+    async fn stamp_asked(&self, h: &dyn Hub, m: &Message, r: &mut Value) -> Result<()> {
+        self.stamp(h, r).await?;
+        if superseded::by_author(r) {
+            r["admitted"]["req"] = superseded::asked_at(h, m).await?.into();
+        }
         Ok(())
     }
     /// The successor may already have scanned the queue before a create,
@@ -528,7 +551,6 @@ impl Worker {
             }
         }
     }
-
     async fn submit_once(&self, h: &Bus, r: &mut Value, creation: &mut Creation) -> Result<Reply> {
         let hub = h.as_ref();
         let saved = if *creation == Creation::Uncertain {
@@ -681,7 +703,6 @@ impl Worker {
         }
     }
 }
-
 impl Worker {
     async fn request(&self, h: Bus, m: &Message) -> Result<Reply> {
         self.check_identity(h.as_ref())?;
@@ -705,8 +726,12 @@ impl Worker {
                 if h.doc_get(&key(id)).await?.is_some() {
                     return self.submit(h, r).await;
                 }
+                if let Some(why) = self.barred_here(&r["asked"]["request"]) {
+                    bail!(why);
+                }
                 self.check_deadline(h.as_ref(), &r)?;
-                self.stamp(h.as_ref(), &mut r).await?;
+                date(h.as_ref(), m, &mut r);
+                self.stamp_asked(h.as_ref(), m, &mut r).await?;
                 self.note_order(h.as_ref(), m, &mut r).await?;
                 if h.host().is_some() {
                     self.admit_request(h.as_ref(), m, &mut r).await?;
@@ -748,6 +773,12 @@ impl Worker {
                     if !self.placed_anew(h.as_ref(), old).await? {
                         self.owner_here(h.as_ref(), m).await?;
                     }
+                }
+                // A retry is accepted anew, and one that is there already is not.
+                if let Some(why) = self.barred_here(&doc.value["asked"]["request"])
+                    && h.doc_get(&key(&next_id(m, "again"))).await?.is_none()
+                {
+                    bail!(why);
                 }
                 self.again(h, m, &doc.value, "again").await
             }
@@ -806,8 +837,7 @@ impl Worker {
                         // An ID that is held for another build stays that one's, so another
                         // delivery comes to the same one again.
                         for n in 1.. {
-                            let placed =
-                                self.place_artifact(h.clone(), &id, issue, asked(&id), m.place.seq);
+                            let placed = self.place_artifact(h.clone(), &id, issue, asked(&id), m);
                             match placed.await {
                                 Err(error) if error.is::<IdTaken>() => {
                                     id = next_id(m, &format!("{name}-{platform}-{n}"));
@@ -823,6 +853,7 @@ impl Worker {
                         let mut r = self.initial(h.as_ref(), &id, asked);
                         r["landing"] = issue.into();
                         r["landing_seq"] = m.place.seq.into();
+                        date(h.as_ref(), m, &mut r);
                         // The event service owns retries and must be able to
                         // mark the landing stuck for skip and unskip.
                         let mut created = Creation::New;
@@ -915,10 +946,13 @@ impl Worker {
                 change.before = Some(d.value.clone());
                 if way == "end" {
                     let reason = field(&m.body, "reason")?;
-                    let wished = self.wish_end(h.as_ref(), id, reason).await?;
+                    let wished = self.place_wish(h.as_ref(), id, reason).await?;
                     let ended = self.end(h.as_ref(), id, Some(reason)).await;
-                    if wished {
-                        self.end_obeyed(h.as_ref(), id).await;
+                    if let Some(wished) = wished {
+                        match &ended {
+                            Ok(_) => self.end_obeyed(h.as_ref(), id).await,
+                            Err(_) => self.unwish_end(h.as_ref(), id, wished).await,
+                        }
                     }
                     let ended = ended?;
                     change.revision = Some(ended.revision.0);

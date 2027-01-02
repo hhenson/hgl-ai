@@ -52,7 +52,7 @@ mod intake;
 mod judge;
 mod rounds;
 #[cfg(feature = "integration")]
-pub use rounds::RISK_RETRY;
+pub use rounds::{RISK_RETRY, ROUND_REST};
 mod told;
 mod ways;
 #[allow(unused_imports)]
@@ -209,6 +209,8 @@ struct Lane {
     changes: BTreeMap<String, Changes>,
     /// The asks of this round that a later one can stand on.
     stack: Stack,
+    /// `main` commit for which `stack`'s library user graph was loaded.
+    stack_libs_main: Option<String>,
     /// Per-look train state. Rebuild from the journal on every look.
     train: Option<train::Train>,
     /// The members of the gate that is saved: a label that only delays a start is late.
@@ -225,6 +227,9 @@ struct Lane {
     passed_over: BTreeMap<String, String>,
     train_recheck_at: Option<Time>,
     gate_wait: Option<String>,
+    /// Why nothing is compiled ahead. It holds up no landing, so health shows it beside
+    /// the rest and no retry or lease refresh goes by it.
+    ahead_stop: Option<String>,
     refused_push: bool,
     /// Synthetic gate heads must never be treated as old PR heads.
     train_tip: Option<String>,
@@ -266,6 +271,7 @@ impl Lane {
             gate_records: std::sync::Mutex::new(BTreeMap::new()),
             changes: BTreeMap::new(),
             stack: Stack::default(),
+            stack_libs_main: None,
             train: None,
             started: BTreeSet::new(),
             rereads: None,
@@ -277,6 +283,7 @@ impl Lane {
             passed_over: BTreeMap::new(),
             train_recheck_at: None,
             gate_wait: None,
+            ahead_stop: None,
             refused_push: false,
             train_tip: None,
             kept: None,
@@ -362,6 +369,8 @@ struct Judged {
     blocking_member: Option<train::BlockingMember>,
     /// The paths that the change can have.
     scope: Vec<String>,
+    /// True when the primary target lives under `libs/`.
+    is_library: bool,
     /// The owner's rows that chose the unit.
     rows: Value,
     work: Works,
@@ -1176,7 +1185,9 @@ impl Lander {
             let _ = self.settings.refresh_rules(self.hub.as_ref()).await;
             let current = self.settings.for_repo(&ask.repo);
             ensure!(
-                s.write_v5 == current.write_v5 && !current.train_repositories.contains(&ask.repo),
+                s.write_v5 == current.write_v5
+                    && s.write_scoped == current.write_scoped
+                    && !current.train_repositories.contains(&ask.repo),
                 "landing mode changed"
             );
             let place = self.newest().await?;

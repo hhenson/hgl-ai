@@ -6,7 +6,7 @@ builds no unit and runs in seconds. Its contracts are `contracts/checks/cmd.chec
 a run reads a checkout (`--root DIR`, `--base REV`) or the trees that a request gives,
 and prints findings, each of which names the rule and the file; exit 0 passes, 3 is a
 finding, 1 a run that could not judge. A finding may be advisory (`unprovided`,
-`lock-lag`, `layer-near-cap`, some of `new-copy`): it is reported and does not fail the run, since units land
+`lock-lag`, `layer-near-cap`): it is reported and does not fail the run, since units land
 one at a time and a layer near its cap only calls for a back-test.
 
 `--rule RULE` reports only the findings of that rule, and only they count toward the exit.
@@ -21,7 +21,7 @@ option is refused, as `--root` and `--base` are.
 | --- | --- |
 | `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time`, `new-copy`, `release-workflow` (removal from the base) |
 | `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use`, `own-version` |
-| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow`, `script`, `service-setting`, `version-limit`, `reader-behind` |
+| `units` | `unit-toml`, `lib-toml`, `library`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow`, `script`, `service-setting`, `version-limit`, `reader-behind` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` and the repository's list in `ci/v3-literals.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
 | `skills` | `skill-head`, `skill-size`, `skill-links`, `skill-commands`, `skill-plain`, `skill-keeper`, `skill-mirror` |
@@ -73,6 +73,11 @@ judges the rest. A base that is named and not found is exit 1.
 
 `unit-toml` holds each `unit.toml` to the schema of `file.unit.v1` that the program was built
 with, and its `name` to its directory. A new field of the schema needs no code here.
+
+`lib-toml` holds each `libs/<name>/lib.toml` to the schema of `file.lib.v1` that the program was built with, and checks its reader rules (`name` equals the directory, is no reserved target name and collides with no unit, and `users` lists neither the library itself nor any name twice).
+Each library also keeps a `Cargo.toml`, a `Cargo.lock`, a `recipe.toml` and a `tests.toml`, judged by the same `recipe`, `tests`, `lock-source` and `lock-lag` rules as a unit.
+
+`library` holds each `libs/<name>/lib.toml`'s `users` list and the manifests equal (V4, hgl-ai#8458): every listed user exists under `units/` or `libs/` and depends on `libs/<name>` by path in its `Cargo.toml`, every path dependency on a library is listed in that library's `lib.toml`, library `users` form no cycle, `kit` depends on no library, and a library depends by path only on libraries that list it.
 
 `recipe` also enforces the page 5 platform and release-list rules when `recipe.toml` is
 valid (`design/v3/5-build-and-change.md`):
@@ -135,14 +140,14 @@ refuses such a unit with no platform.
 
 `lock-source` holds a lock file to the root `Cargo.lock` while git tracks one, which is
 v2's. Without it a lock takes any registry's package, a Git source is a finding, and
-`lock-lag` compares the locks of the kit and the units with each other.
+`lock-lag` compares the locks of the kit, the libraries and the units with each other.
 
 `script` refuses a Python, Ruby or Perl file outside `scratch-prototypes/`, a link to that
 directory, and its name in what the farm runs: `.github/`, `.forgejo/`, `.cargo/`, `ci/`,
 `golive/`, `packaging/`, `tooling/` and each `.sh`. There a link to a directory is refused too,
 and a link to a file is judged by that file's text. Links are followed inside the tree alone.
 
-`literals` reads the three v3 directories, where no literal is kept, and what v3 keeps beside
+`literals` reads the four v3 directories (`contracts/`, `kit/`, `libs/`, `units/`), where no literal is kept, and what v3 keeps beside
 them: the root's files, `.github/`, `ci/`, `design/`, `docs/`, `golive/`,
 `integration/`, `packaging/` and `tooling/`. What a file there keeps is a row of
 `ci/v3-literals.tsv`: the path, the literal and the reason. A row that nothing needs is
@@ -166,11 +171,13 @@ in that row. A trailing slash names a directory and all its contents.
 A change to `kit/Cargo.toml` or
 `kit/Cargo.lock` may refresh the locks of the units and of the tests in `integration/`: each
 is a regular file before and after, and
-nothing else changes. No other change crosses areas, also not one that adds this unit's
+nothing else changes.
+A change of a unit or a library may also add or remove its own name in `users` of one or more `libs/<name>/lib.toml` files (regular files before and after, keeping mode, comments and all other text unchanged), and touch nothing else in those libraries (hgl-ai#8559, hgl-ai#8564).
+No other change crosses areas, also not one that adds this unit's
 manifest.
 The pin of a submodule is a path of its area, also where `.gitmodules` says to ignore it.
-`unit-name` refuses the directories `units/kit`, `units/contracts` and
-`units/repository`: those names are targets that are no unit. A change may remove a
+`unit-name` refuses the directories `kit`, `contracts` and
+`repository` under `units/` or `libs/`: those names are targets that are no unit. A change may remove a
 directory with a refused name whole.
 
 ## Service settings
@@ -352,7 +359,7 @@ commands = ["checks", "build"]
 
 ## Waits in tests
 
-`test-sleeps` (hgl-ai#3250, hgl-ai#1941): the test code of a unit or of the kit, in every
+`test-sleeps` (hgl-ai#3250, hgl-ai#1941): the test code of a unit, of a library or of the kit, in every
 tier, gains no sleep, polling loop, time-out or interval timer. v2 counts `crates/` and keeps a baseline
 file; here the base of the change is the baseline, so there is no file to keep. The counts
 are of one target, so a test may move between its files; a new file or unit starts at
@@ -366,7 +373,7 @@ A timer is a call of `interval` or `interval_at`, also by a renamed import; a me
 type's own function of that name is not one. A loop that checks `SystemTime::now()` is a
 polling loop, as with `Instant::now()` (hgl-ai#5350).
 
-`test-time` (hgl-ai#5409, hgl-ai#2389, hgl-ai#1941): the unit-tier test code of a unit or
+`test-time` (hgl-ai#5409, hgl-ai#2389, hgl-ai#1941): the unit-tier test code of a unit, of a library or
 of the kit gains no wall-clock read (`std::time::Instant::now()`, `SystemTime::now()`),
 child process spawn (`Command::new(`) or real hub start (`TestHub::start`/`try_start`,
 `HubOptions` `.start`/`try_start`, `LaidOut::start`/`try_start`), also through grouped or
@@ -398,11 +405,7 @@ finding names both places and the functions there. Not reported are
 - moved code: all of the run comes from runs of 10 lines or more that the change takes away,
   each old line once.
 
-| The copy | Finding |
-| --- | --- |
-| inside one unit or the kit, or between a unit and the kit | fails |
-| the same, where either place is test code | advisory |
-| of another unit's code, or of code outside the units and the kit | advisory |
+Every new copy of 10 lines or more fails, wherever the two places are (hgl-ai#8458).
 
 A copy that has to stay is marked `// new-copy: exception: <why>` on its first line or above
 it, or above the function that it starts in. The mark holds for one source: a copy of another
@@ -417,9 +420,10 @@ holds every area of the diff, a rename by both its paths and a deletion by its o
 
 | Exit | `areas` | Run |
 | --- | --- | --- |
-| 0 | one of `kit`, `contracts` or a served `units/<unit>` | that target |
+| 0 | one of `kit`, `contracts`, a served `units/<unit>` or a served `libs/<lib>` | that target; a library gates its users transitively once hgl-ai#8459 has landed |
+| 0 | a served `units/<unit>` or `libs/<lib>` and one or more served `libs/<provider>` (own-name edit in `lib.toml`) | the user and each touched library, following each library's users transitively (hgl-ai#8559, hgl-ai#8564, hgl-ai#8459) |
 | 0 | `kit` and one or more served `units/<unit>` | `kit`: its dependencies with those units' locks |
-| 0 | none, any with `other`, or a unit that is not served | nothing |
+| 0 | none, any with `other`, or a unit or library that is not served | nothing |
 | 1, 3 or another | whatever it holds | nothing |
 
 - *Served* is the caller's own policy, read from trusted main. A unit that the change

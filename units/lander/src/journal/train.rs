@@ -37,6 +37,8 @@ pub(super) struct Reviewed {
     pub review: Judgement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<GateUnit>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub library: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<crate::contract_read::Read>,
 }
@@ -272,6 +274,15 @@ fn reserves(raw: &Value) -> bool {
         || raw["train_sent"]["train_gate"].is_object()
 }
 
+/// Whether compiles are left to end or to release. A stop of compiling ahead alone is none.
+fn owns_compiles(raw: &Value) -> bool {
+    match part::<crate::ahead::Book>(raw, "compile_ahead") {
+        Ok(None) => false,
+        Ok(Some(book)) => !book.rows.is_empty() || !book.retired.is_empty(),
+        Err(_) => true,
+    }
+}
+
 /// [reserves] of a whole dispatch document. One without a mark has to read, its lease too:
 /// without that a damaged one can pass for an empty journal.
 fn reserved(repo: &str, doc: Doc) -> Result<bool> {
@@ -307,7 +318,7 @@ impl Journal {
         let doc = hub.doc_get(&name).await?;
         Ok(doc.is_some_and(|d| {
             reserves(&d.value)
-                || d.value.get("compile_ahead").is_some()
+                || owns_compiles(&d.value)
                 || part::<bool>(&d.value, "train_place").is_err()
         }))
     }
@@ -955,12 +966,14 @@ impl Journal {
             reviewed.push(Reviewed {
                 unit: if work.passes.is_empty() {
                     let deployed = decision.changed()?;
-                    crate::plan::is_unit(&deployed.unit).then(|| deployed.clone())
+                    (!decision.library && crate::plan::is_unit(&deployed.unit))
+                        .then(|| deployed.clone())
                 } else if work.gate.unit_train() {
                     Some(decision.changed()?.clone())
                 } else {
                     None
                 },
+                library: decision.library,
                 ask: check.ask.clone(),
                 staged: staged.clone(),
                 review: decision.review.clone(),
@@ -1078,6 +1091,7 @@ impl Journal {
             train,
             scoped: None,
             unit: decisions.last().context("missing pass")?.changed()?.clone(),
+            library: final_review.library,
             proofs,
             over: None,
             state: State::Dispatched,

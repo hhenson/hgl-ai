@@ -607,10 +607,11 @@ it has. The writer gives it up after two hours in which that was no further than
 
 - Within a round, a later step is further, and so is a higher count in the same step.
 - A later round is further if it has fewer events to read than each one before.
-- The whole history read again, as after a `skip`, is further in each step once its count is
-  past the highest that such a read had there, in the unit of the step: events, or parts of
-  the picture. So what came since counts, and work done again does not. The first change
-  from the later events to the whole history counts as further.
+- Restoring a saved picture, and reading the whole history again as after a `skip`, is
+  further in each step once its count is past the highest that such a read had there, in
+  the unit of the step: events, or parts of the picture. So what came since counts, and
+  work done again does not. The first change from the later events to the whole history
+  counts as further.
 
 So rounds of later events that never catch up end the wait too. Each `skip`, `unskip` or
 rebuild on a growing history can extend it. It also ends two hours after the stop for a
@@ -623,8 +624,9 @@ its service has a longer `TimeoutStopSec`. A pair that `hgl-ai install pair` wro
 none for state. Check on the host first that the writer serves on after a refused handoff,
 and that the standby serves after one that it took.
 
-If the standby dies or misses the deadline, the writer keeps serving. Start a
-replacement if needed and send SIGTERM again. An earlier reply cannot release the writer. A standby told
+If the standby dies or misses the deadline, the writer keeps serving and adds a
+`handoff` warning to its health with the one-line reason until a later handoff is
+accepted. Start a replacement if needed and send SIGTERM again. An earlier reply cannot release the writer. A standby told
 to stop withdraws until the writer accepts its reply. Once accepted it stays
 through the transfer, even if asked to stop. To stop the new writer, send
 a fresh SIGTERM after takeover. `state health` checks the host settings.

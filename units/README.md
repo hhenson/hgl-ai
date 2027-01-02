@@ -197,6 +197,9 @@ it.
   the fleet.
   `ci/v3-nightly.service` says how to install it. After a failed night
   `ci/v3-nightly-failed.service` gives the result to a command of the host's settings.
+  On a Mac it runs the integration tier alone, of the kit and the units that list `macos-arm64`
+  (hgl-ai#8238). `ci/v3-nightly.plist` says how to install it. `ci/v3-nightly-check.plist` tells
+  of a failed night there, and of one without a result.
   `ci/v3-nightly-test.sh` is its proof.
 - **A failed test's output** comes again at the end of the log, for each target
   (hgl-ai#3753): at most `HGL_AI_V3_FAILED_BYTES` bytes, by default 16384, 0 for none.

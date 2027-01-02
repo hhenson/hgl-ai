@@ -21,9 +21,15 @@ struct Main {
     /// The commits of main, the tip last.
     commits: Mutex<Vec<String>>,
     built: Mutex<Vec<String>>,
+    ids: Mutex<Vec<String>>,
+    /// Its recipe has every step for other platforms alone.
+    elsewhere: AtomicBool,
     fails: Mutex<Option<&'static str>>,
     /// The next build tells the one and waits for the other.
     hold: Mutex<Option<(tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>)>>,
+    stopped: Arc<Notify>,
+    /// The stop that the commands of the last build go by.
+    stop: Mutex<Option<crate::exec::BuildStop>>,
     ended: Notify,
 }
 
@@ -45,9 +51,10 @@ impl Main {
 }
 
 impl Maker for Main {
-    fn look(&self, repo: &str, commits: &[String], _: &[Row]) -> Result<Seen> {
+    fn look(&self, repo: &str, commits: &[String], rows: &[Row]) -> Result<Seen> {
         ensure!(repo != BROKEN, "no such repository");
         let main = self.commits.lock().unwrap();
+        let elsewhere = rows.iter().filter(|_| self.elsewhere.load(SeqCst));
         let behind = |c: &String| {
             let at = main.iter().position(|m| m == c)?;
             Some((c.clone(), (main.len() - 1 - at) as u64))
@@ -55,12 +62,18 @@ impl Maker for Main {
         Ok(Seen {
             tip: main.last().context("no main")?.clone(),
             landed: commits.iter().filter_map(behind).collect(),
-            elsewhere: Default::default(),
+            elsewhere: elsewhere
+                .map(|row| (row.unit.clone(), row.step.clone()))
+                .collect(),
         })
     }
 
     fn build(&self, ask: &Ask, cancel: &Cancel) -> Result<Built> {
         self.built.lock().unwrap().push(ask.main_sha.clone());
+        *self.stop.lock().unwrap() = Some(crate::exec::build_stop());
+        let stopped = self.stopped.clone();
+        let _hook = cancel.hook(move || stopped.notify_one());
+        self.ids.lock().unwrap().push(ask.id.clone());
         let hold = self.hold.lock().unwrap().take();
         if let Some((started, resume)) = hold {
             let _ = started.send(());
@@ -99,6 +112,7 @@ impl Site {
         let (memory, h) = on(memory);
         let root = tempfile::tempdir().unwrap();
         let worker = worker(root.path()).await;
+        worker.admit();
         let main = Arc::new(Main {
             root: worker.lane.cfg.root.clone(),
             ..Default::default()
@@ -265,6 +279,21 @@ fn what_is_due_follows_main_the_row_the_bytes_and_the_age() {
     failed["failed"] = json!({"main_sha":tip});
     assert_eq!(decide(&failed, true, false), Next::Rest);
     assert_eq!(decide(&failed, true, true), Next::Build);
+    // `kept` keeps its four-field comparison even when `max_age_hours` changes, while
+    // `failed.row` compares the effective age too.
+    let mut short = row.clone();
+    short.max_age_hours = 1;
+    assert_eq!(
+        next(("host-a", now), &short, &own, &tip, true, false),
+        Next::Renew
+    );
+    failed["failed"]["row"] = json!({"unit":"demo","step":"build","file":"out/democ",
+        "with":[],"max_age_hours":72});
+    assert_eq!(decide(&failed, true, false), Next::Rest);
+    assert_eq!(
+        next(("host-a", now), &short, &failed, &tip, true, false),
+        Next::Build
+    );
     for (host, until, due) in [
         (PEER, "20270103T000001Z", Next::Rest),
         (PEER, "20270103T000000Z", Next::Build),
@@ -481,20 +510,155 @@ async fn a_build_that_main_or_its_row_has_left_behind_names_no_program() {
 
 #[tokio::test(start_paused = true)]
 async fn a_stop_ends_the_build_and_its_claim_and_says_nothing_of_the_commit() {
-    let mut site = Site::new().await;
+    let site = Site::new().await;
     let (started, go) = site.main.hold();
-    let (worker, main) = (site.worker.clone(), site.main.clone());
-    let stop = async {
-        started.await.unwrap();
-        worker.quiesce();
-    };
-    tokio::join!(stop, site.look());
+    let (worker, h) = (site.worker.clone(), site.h.clone());
+    let mut ownership = tokio::spawn(async move {
+        worker.follow_programs(&h).await;
+        Ok(())
+    });
+    started.await.unwrap();
+    // While the blocking build runs, its live build file is held for any successor to see.
+    let other = crate::live::Live::new(&site.worker.lane.cfg.root);
+    assert_eq!(other.others().unwrap().builds.len(), 1);
+    assert!(!site.doc().await.unwrap()["trying"].is_null());
+
+    // Handover must wait until the blocking build finishes and `end_program` clears `trying`.
+    let mut handing = Box::pin(site.worker.hand_over(site.h.as_ref(), &mut ownership));
+    assert!(futures::poll!(&mut handing).is_pending());
+    // Wait until `run_program` cancels the build on `none_starts()`.
+    site.main.stopped.notified().await;
+    assert!(futures::poll!(&mut handing).is_pending());
+    assert_eq!(other.others().unwrap().builds.len(), 1);
+    assert!(!site.doc().await.unwrap()["trying"].is_null());
+
+    go.send(()).unwrap();
+    site.main.ended.notified().await;
+    assert!(handing.await);
+    assert!(ownership.is_finished());
     let doc = site.doc().await.unwrap();
     assert!(doc["trying"].is_null() && doc["failed"].is_null() && doc["kept"].is_null());
-    // Its thread has the checkout until it is done.
-    go.send(()).unwrap();
-    main.ended.notified().await;
-    assert!(!worker.slots.written().await);
+    assert!(other.others().unwrap().builds.is_empty());
+    assert!(!site.worker.slots.written().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_stop_kills_a_program_build_that_does_not_end() {
+    // Also after its limit, when no stop has come yet.
+    for late in [false, true] {
+        let site = Site::new().await;
+        let (started, go) = site.main.hold();
+        let follow = site.follow();
+        started.await.unwrap();
+        if late {
+            site.clock
+                .advance(chrono::Duration::from_std(LIMIT).unwrap());
+        } else {
+            site.worker.quiesce();
+        }
+        site.main.stopped.notified().await;
+        let kill = site.main.stop.lock().unwrap().clone().unwrap().kill;
+        assert!(!kill.is_cancelled(), "its grace is not over");
+        // What `cli::serve` does at the second stop.
+        follow.abort();
+        let _ = follow.await;
+        assert!(kill.is_cancelled(), "late: {late}");
+        go.send(()).unwrap();
+        site.main.ended.notified().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_builder_resumed_while_it_looks_still_starts_its_programs() {
+    let site = Site::new().await;
+    let control = "doc.builder.control.host-a";
+    let set = |state| owner::replace(site.h.as_ref(), control, json!({"state":state}));
+    set("draining").await.unwrap();
+    // The look has read `draining`, and the state changes before it goes on.
+    let read = site.memory.gate(&format!("get:{control}"));
+    let follow = site.follow();
+    read.reached().await;
+    set("active").await.unwrap();
+    read.open();
+    assert_eq!(site.kept('a').await["kept"]["main_sha"], commit('a'));
+    follow.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drained_or_unadmitted_builder_does_not_claim_or_build_programs() {
+    let site = Site::new().await;
+    let control = "doc.builder.control.host-a";
+    owner::replace(site.h.as_ref(), control, json!({"state":"draining"}))
+        .await
+        .unwrap();
+    let drained_read = site.memory.gate(&format!("get:{control}"));
+    let follow = site.follow();
+    // Wait until `build_programs` reads `draining` from the control document.
+    drained_read.reached().await;
+    drained_read.open();
+    tokio::task::yield_now().await;
+    assert!(site.doc().await.is_none());
+    assert!(site.main.built().is_empty());
+
+    // A landing while drained still neither claims `trying` nor builds.
+    let look_rules = site.memory.gate(&format!("get:{RULES}"));
+    site.main.land('b');
+    site.worker.landed_programs(DEMO);
+    look_rules.reached().await;
+    look_rules.open();
+    tokio::task::yield_now().await;
+    assert!(site.doc().await.is_none());
+    assert!(site.main.built().is_empty());
+
+    // Resuming lets the queued program build start immediately.
+    owner::replace(site.h.as_ref(), control, json!({"state":"active"}))
+        .await
+        .unwrap();
+    let doc = site.kept('b').await;
+    assert_eq!(doc["kept"]["main_sha"], commit('b'));
+    follow.abort();
+
+    // Draining while waiting for a slot cancels the claim once the slot comes free.
+    let site = Site::new().await;
+    let end = Cancel::default();
+    let busy = {
+        let first = json!({"id":"first","repo":DEMO,"purpose":"ready","issue":1});
+        site.worker.slots.for_build(&first, &end).await.unwrap()
+    };
+    let row = rows_of(DEMO, &json!([rule()])).unwrap().remove(0);
+    let program = (DEMO.to_owned(), "democ".to_owned());
+    let due = Due { row, again: false };
+    let mut made = Box::pin(site.worker.make_program(&site.h, program, due));
+    assert!(futures::poll!(&mut made).is_pending());
+    owner::replace(site.h.as_ref(), control, json!({"state":"draining"}))
+        .await
+        .unwrap();
+    drop(busy);
+    assert!(!made.await.unwrap());
+    assert!(site.doc().await.is_none());
+    assert!(site.main.built().is_empty());
+
+    // Before `admit()` (`can_start` false), `make_program` also refuses to claim or build.
+    let (memory, _clock) = MemoryHub::scripted();
+    let (memory, h) = on(memory);
+    let root = tempfile::tempdir().unwrap();
+    let main = Arc::new(Main {
+        root: root.path().join("builder"),
+        ..Default::default()
+    });
+    main.land('a');
+    let worker = worker(root.path()).await.with_programs(main.clone());
+    let rules = memory.connect("rules");
+    owner::replace(&rules, RULES, json!({"turn_programs":{DEMO:[rule()]}}))
+        .await
+        .unwrap();
+    let row = rows_of(DEMO, &json!([rule()])).unwrap().remove(0);
+    let started = worker
+        .make_program(&h, (DEMO.into(), "democ".into()), Due { row, again: false })
+        .await
+        .unwrap();
+    assert!(!started);
+    assert!(main.built().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -780,4 +944,100 @@ async fn a_look_follows_a_build_whose_last_write_lost_its_answer() {
         }
         follow.abort();
     }
+}
+
+/// Another builder made the program after this one had read the rules without its row.
+#[tokio::test(start_paused = true)]
+async fn a_look_by_older_rules_leaves_a_program_whose_row_is_back() {
+    use crate::service::Faulty;
+    let mut site = Site::new().await;
+    site.look().await;
+    site.set(json!({})).await;
+    let (slow, reached, resume) = Faulty::before_get(&site.h, site.name());
+    let mut looks = Looks::default();
+    let publish = async {
+        reached.await.unwrap();
+        site.set(json!({DEMO:[rule()]})).await;
+        site.write(|doc| doc["kept"]["host"] = PEER.into()).await;
+        let made = site.doc().await;
+        resume.send(()).unwrap();
+        made
+    };
+    let look = site.worker.look_at_programs(slow.as_ref(), &mut looks);
+    let (made, looked) = tokio::join!(publish, look);
+    looked.unwrap();
+    assert!(made.is_some());
+    assert_eq!(site.doc().await, made);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_left_the_platform_during_the_wait_is_skipped() {
+    let mut site = Site::new().await;
+    site.worker
+        .look_at_programs(site.h.as_ref(), &mut site.looks)
+        .await
+        .unwrap();
+    let due = site.worker.programs.due.lock().unwrap().pop_front();
+    let (program, due) = due.unwrap();
+    site.main.elsewhere.store(true, SeqCst);
+    *site.main.fails.lock().unwrap() = Some("no step build for this platform");
+    site.worker
+        .make_program(&site.h, program, due)
+        .await
+        .unwrap();
+    assert_eq!(site.doc().await, None);
+    assert!(site.main.built().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_corrected_while_the_builder_was_down_is_built_at_the_failed_tip() {
+    let mut site = Site::new().await;
+    let mut hourly = rule();
+    hourly["max_age_hours"] = 1.into();
+    site.set(json!({DEMO:[hourly]})).await;
+    *site.main.fails.lock().unwrap() = Some("no step build for this platform");
+    site.look().await;
+    let doc = site.doc().await.unwrap();
+    check(&doc);
+    assert_eq!(doc["failed"]["row"]["max_age_hours"], 1);
+    // A start knows no former row, and is no reason to try the same one again.
+    site.looks = Looks::default();
+    site.look().await;
+    assert_eq!(site.main.built().len(), 1);
+
+    // Changing only `max_age_hours` while down retries at the same tip on restart.
+    let mut explicit = rule();
+    explicit["max_age_hours"] = 72.into();
+    site.set(json!({DEMO:[explicit]})).await;
+    site.looks = Looks::default();
+    site.look().await;
+    assert_eq!(site.main.built().len(), 2);
+    assert_eq!(
+        site.doc().await.unwrap()["failed"]["row"]["max_age_hours"],
+        72
+    );
+    // The default age is also 72, so omitting it is the same effective age.
+    site.set(json!({DEMO:[rule()]})).await;
+    site.looks = Looks::default();
+    site.look().await;
+    assert_eq!(site.main.built().len(), 2);
+
+    *site.main.fails.lock().unwrap() = None;
+    let mut row = rule();
+    row["step"] = "compile".into();
+    site.set(json!({DEMO:[row]})).await;
+    site.looks = Looks::default();
+    site.look().await;
+    let doc = site.doc().await.unwrap();
+    assert_eq!(doc["kept"]["step"], "compile", "{doc}");
+    assert!(doc["failed"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_id_of_a_build_has_the_time_of_the_hubs_clock() {
+    let mut site = Site::new().await;
+    site.look().await;
+    let ids = site.main.ids.lock().unwrap().clone();
+    crate::build::check_build_id(&ids[0]).unwrap();
+    assert!(ids[0].starts_with("20261218-000000-"), "{ids:?}");
 }

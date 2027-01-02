@@ -13,7 +13,7 @@ mod sample;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_nats::StatusCode;
@@ -23,9 +23,10 @@ use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use hgl_ai_kit::hub::cred::Credential;
 use hgl_ai_kit::hub::nats::{
-    MAX_MESSAGE_BYTES, NatsHub, bucket, consumer_name, reply_subject, request_consumer,
+    MAX_DOC_BYTES, MAX_MESSAGE_BYTES, NatsHub, bucket, consumer_name, reply_subject,
+    request_consumer,
 };
-use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
+use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError, Revision};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::hub_suite::{self, Fixture};
 use hgl_ai_kit::testing::layout::{LaidOut, Layout, Target, UnitRights};
@@ -179,6 +180,25 @@ impl Fixture for Nats {
         let sent = self.hub.admin().publish(subject.to_owned(), bytes.into());
         let ack = sent.await.unwrap().await.unwrap();
         Place::new(&ack.stream, ack.sequence)
+    }
+
+    async fn inject_request_with_id(
+        &self,
+        subject: &str,
+        id: &str,
+        msg_id: &str,
+        bytes: Vec<u8>,
+    ) -> hgl_ai_kit::SendReceipt {
+        let publish = async_nats::jetstream::context::Publish::build()
+            .message_id(msg_id)
+            .payload(bytes.into());
+        let sent = self.hub.admin().send_publish(subject.to_owned(), publish);
+        let ack = sent.await.unwrap().await.unwrap();
+        hgl_ai_kit::SendReceipt {
+            id: id.to_owned(),
+            place: Place::new(&ack.stream, ack.sequence),
+            duplicate: ack.duplicate,
+        }
     }
 
     async fn inject_reply(&self, subject: &str, binding: &str, reply: &Message) {
@@ -725,13 +745,26 @@ async fn lossy(
 #[derive(Clone)]
 enum Fault {
     Drop,
+    /// Drop each delivery with the mark, not the first alone.
+    DropEach,
     Interrupt(Arc<tokio::sync::Notify>),
     LoseReply(Arc<tokio::sync::Notify>),
+    /// Drop each listed reply once, in order, notifying on each drop.
+    LoseReplies(Vec<(Vec<u8>, Arc<tokio::sync::Notify>)>),
     DropEnd,
     End,
     CorruptGet,
     /// Answer the request after a batch that ends with the mark with 503.
     NoResponder,
+    /// Create this document before the first delivery with the mark goes on. Nothing is lost.
+    Write(Arc<dyn Hub>, &'static str),
+}
+
+#[derive(Clone)]
+struct UpGate {
+    mark: Vec<u8>,
+    hit: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
 }
 
 /// Drop a delivery, end its pull early, or corrupt a matching raw GET response.
@@ -741,21 +774,36 @@ async fn line(
     goes: Option<(Stream, u64, &'static str)>,
     fault: Fault,
 ) -> (String, Arc<AtomicBool>) {
+    line_gated(url, mark, goes, fault, None).await
+}
+
+async fn line_gated(
+    url: &str,
+    mark: &str,
+    goes: Option<(Stream, u64, &'static str)>,
+    fault: Fault,
+    gate: Option<UpGate>,
+) -> (String, Arc<AtomicBool>) {
     let to = url.strip_prefix("nats://").unwrap().to_owned();
     let mark = match fault {
-        Fault::LoseReply(_) | Fault::DropEnd | Fault::CorruptGet | Fault::NoResponder => {
-            mark.as_bytes().to_vec()
-        }
+        Fault::LoseReply(_)
+        | Fault::LoseReplies(_)
+        | Fault::DropEnd
+        | Fault::CorruptGet
+        | Fault::NoResponder => mark.as_bytes().to_vec(),
         _ => format!("{mark}\r\n").into_bytes(),
     };
     let lost = Arc::new(AtomicBool::new(false));
     let seen = lost.clone();
+    let step = Arc::new(AtomicUsize::new(0));
+    let gated = Arc::new(AtomicBool::new(false));
     let goes = Arc::new(tokio::sync::Mutex::new(goes));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
             let (to, mark, seen) = (to.clone(), mark.clone(), seen.clone());
+            let (step, gated, gate) = (step.clone(), gated.clone(), gate.clone());
             let goes = goes.clone();
             let fault = fault.clone();
             tokio::spawn(async move {
@@ -778,7 +826,9 @@ async fn line(
                             frame.resize(end, 0);
                             from_hub.read_exact(&mut frame[start..]).await?;
                         }
-                        let has = |text: &[u8]| frame.windows(text.len()).any(|w| w == text);
+                        let has = |text: &[u8]| {
+                            !text.is_empty() && frame.windows(text.len()).any(|w| w == text)
+                        };
                         if let Some((stream, seq, _)) = goes
                             .lock()
                             .await
@@ -792,6 +842,28 @@ async fn line(
                             if seen.swap(true, Ordering::SeqCst) {
                                 retry.notify_one();
                             }
+                            continue;
+                        }
+                        if let Fault::Write(hub, name) = &fault {
+                            if has(&mark) && !seen.swap(true, Ordering::SeqCst) {
+                                hub.doc_create(name, json!(1)).await.unwrap();
+                            }
+                            to_client.write_all(&frame).await?;
+                            continue;
+                        }
+                        if let Fault::LoseReplies(plan) = &fault {
+                            let at = step.load(Ordering::SeqCst);
+                            if let Some((want, notify)) = plan.get(at)
+                                && has(want)
+                            {
+                                step.store(at + 1, Ordering::SeqCst);
+                                if at + 1 == plan.len() {
+                                    seen.store(true, Ordering::SeqCst);
+                                }
+                                notify.notify_one();
+                                continue;
+                            }
+                            to_client.write_all(&frame).await?;
                             continue;
                         }
                         if matches!(fault, Fault::NoResponder) {
@@ -809,7 +881,10 @@ async fn line(
                             to_client.write_all(&frame).await?;
                             continue;
                         }
-                        if has(&mark) && !seen.swap(true, Ordering::SeqCst) {
+                        if has(&mark)
+                            && (!seen.swap(true, Ordering::SeqCst)
+                                || matches!(fault, Fault::DropEach))
+                        {
                             if let Fault::LoseReply(sent) = &fault {
                                 sent.notify_one();
                             } else if matches!(fault, Fault::CorruptGet) {
@@ -830,16 +905,73 @@ async fn line(
                         to_client.write_all(&frame).await?;
                     }
                 };
-                let up = tokio::io::copy(&mut from_client, &mut to_hub);
+                let up = async {
+                    if let Some(gate) = gate
+                        && !gated.load(Ordering::SeqCst)
+                    {
+                        let mut reader = BufReader::new(&mut from_client);
+                        loop {
+                            let mut line = Vec::new();
+                            if reader.read_until(b'\n', &mut line).await? == 0 {
+                                return Ok(());
+                            }
+                            let hit = line
+                                .windows(gate.mark.len())
+                                .any(|w| w == gate.mark.as_slice())
+                                && !gated.swap(true, Ordering::SeqCst);
+                            if hit {
+                                gate.hit.notify_one();
+                                gate.release.notified().await;
+                                to_hub.write_all(&line).await?;
+                                let buf = reader.buffer().to_vec();
+                                if !buf.is_empty() {
+                                    to_hub.write_all(&buf).await?;
+                                }
+                                break;
+                            }
+                            to_hub.write_all(&line).await?;
+                        }
+                    }
+                    tokio::io::copy(&mut from_client, &mut to_hub)
+                        .await
+                        .map(drop)
+                };
                 // Either end closes both.
                 let _: std::io::Result<()> = tokio::select! {
                     r = down => r,
-                    r = up => r.map(drop),
+                    r = up => r,
                 };
             });
         }
     });
     (format!("nats://{address}"), lost)
+}
+
+/// Connect `id` through a proxy that drops the first reply matching `mark`, and
+/// poll `op` until that reply is lost, returning the hub and the suspended call.
+async fn until_lost_reply<T, F>(
+    f: &Nats,
+    id: &str,
+    mark: &str,
+    op: impl FnOnce(Arc<NatsHub>) -> F,
+) -> (Arc<NatsHub>, std::pin::Pin<Box<F>>)
+where
+    T: std::fmt::Debug,
+    F: Future<Output = T>,
+{
+    let sent = Arc::new(tokio::sync::Notify::new());
+    let (url, _) = line(f.hub.url(), mark, None, Fault::LoseReply(sent.clone())).await;
+    let hub = Arc::new(
+        NatsHub::connect_with(&url, f.hub.credential(id), Arc::new(f.clock.clone()))
+            .await
+            .unwrap(),
+    );
+    let mut running = Box::pin(op(hub.clone()));
+    tokio::select! {
+        _ = sent.notified() => {}
+        result = &mut running => panic!("expected a lost reply matching {mark}, got {result:?}"),
+    }
+    (hub, running)
 }
 
 #[tokio::test]
@@ -1017,8 +1149,54 @@ async fn a_listing_whose_pull_ends_early_is_whole() {
     assert!(lost.load(Ordering::SeqCst));
 }
 
+/// So does one that left its first batch for a reader, as the place is large (hgl-ai#8090).
 #[tokio::test]
-async fn listing_keys_reads_no_bodies_even_with_whole_bucket_rights() {
+async fn a_large_listing_whose_pull_ends_early_is_whole() {
+    let f = Nats::start().await;
+    let direct = f.connect("shelf").await;
+    let keys: Vec<_> = (0..7).map(|i| format!("doc.shelf.big.{i}")).collect();
+    for (i, key) in keys.iter().enumerate() {
+        let size = if i == 6 { 1000 } else { 900_000 };
+        let value = json!("x".repeat(size));
+        direct.doc_create(key, value).await.unwrap();
+    }
+    // Only a reader gives the size in place of the value.
+    let (url, lost) = line(f.hub.url(), "Nats-Msg-Size: 1002", None, Fault::End).await;
+    let key = f.hub.credential("shelf");
+    let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    assert_eq!(hub.doc_keys("doc.shelf.big.").await.unwrap(), keys);
+    assert!(lost.load(Ordering::SeqCst));
+}
+
+/// Where no batch comes whole, a listing of names is the reader's (hgl-ai#8090).
+#[tokio::test]
+async fn a_listing_whose_batch_fails_each_time_comes_from_a_reader() {
+    let f = Nats::start().await;
+    let direct = f.connect("shelf").await;
+    let prefix = "doc.shelf.list.";
+    let keys = ["a", "b", "c"].map(|key| format!("{prefix}{key}"));
+    for key in &keys {
+        direct.doc_create(key, json!(1)).await.unwrap();
+    }
+    // Only a batch names the subject in a header.
+    let mark = "Nats-Subject: $KV.doc_shelf.list.c";
+    let (url, lost) = line(f.hub.url(), mark, None, Fault::DropEach).await;
+    let key = f.hub.credential("shelf");
+    let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    let batch = hub.doc_list(prefix, 4).await;
+    assert!(matches!(batch, Err(HubError::Invalid(_))), "{batch:?}");
+    assert!(lost.load(Ordering::SeqCst));
+    assert_eq!(hub.doc_keys(prefix).await.unwrap(), keys);
+    assert_eq!(hub.key_reads(), (3, 0));
+}
+
+/// A place past the first batch is read as headers. Both ways keep to the same budget.
+#[tokio::test]
+async fn a_large_listing_reads_headers_and_each_way_bounds_its_names() {
     let f = Nats::start().await;
     let hub = f
         .hub
@@ -1027,18 +1205,48 @@ async fn listing_keys_reads_no_bodies_even_with_whole_bucket_rights() {
         .unwrap();
     let prefix = "doc.shelf.list.";
     let keys: Vec<_> = (0..300).map(|i| format!("{prefix}{i:03}")).collect();
-    for key in keys.iter().rev() {
-        hub.doc_create(key, json!("x".repeat(4096))).await.unwrap();
+    for (i, key) in keys.iter().rev().enumerate() {
+        // The size marks the first that a reader gives.
+        let size = if i == 0 { 1000 } else { 16 << 10 };
+        hub.doc_create(key, json!("x".repeat(size))).await.unwrap();
     }
+    let few = "doc.shelf.few.";
+    let one = format!("{few}a");
+    hub.doc_create(&one, json!(1)).await.unwrap();
+    assert_eq!(hub.doc_keys(few).await.unwrap(), [one]);
+    assert_eq!(hub.key_reads(), (0, 0), "a small place needs no reader");
     assert_eq!(hub.doc_keys(prefix).await.unwrap(), keys);
     assert_eq!(hub.key_reads(), (keys.len() as u64, 0));
 
-    let limited = hub.with_key_listing_limit(1);
-    assert!(matches!(
-        limited.doc_keys(prefix).await,
-        Err(HubError::Invalid(_))
-    ));
-    assert_eq!(limited.key_reads(), (keys.len() as u64 + 1, 0));
+    // Another key of the bucket, written between two pulls, does not disturb the reader, as it
+    // does a list at one sequence (hgl-ai#8598).
+    let write = Fault::Write(f.connect("shelf").await, "doc.shelf.sign");
+    let (url, written) = line(f.hub.url(), "Nats-Msg-Size: 1002", None, write).await;
+    let key = f.hub.credential("shelf");
+    let beside = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    assert_eq!(beside.doc_keys(prefix).await.unwrap(), keys);
+    assert!(written.load(Ordering::SeqCst));
+    assert_eq!(beside.key_reads(), (keys.len() as u64, 0), "one reader");
+
+    // Room for more names than the 4 MiB of the first batch bring, and not for all.
+    let name = format!("doc.{}.{}", "shelf", "list.000").capacity();
+    let limited = hub.with_key_listing_limit(280 * (name + 4 * size_of::<String>()));
+    let over = limited.doc_keys(prefix).await;
+    assert!(matches!(over, Err(HubError::Invalid(_))), "{over:?}");
+    let (read, bodies) = limited.key_reads();
+    assert_eq!(bodies, 0);
+    let all = keys.len() as u64;
+    assert!(
+        (all + 1..2 * all).contains(&read),
+        "the reader stops: {read}"
+    );
+    // Without room for one, the batch ends the listing.
+    let limited = limited.with_key_listing_limit(1);
+    assert_eq!(limited.doc_keys(few).await, over);
+    assert_eq!(limited.doc_keys(prefix).await, over);
+    assert_eq!(limited.key_reads(), (read, 0));
     // No part has room for the first name.
     assert!(matches!(
         limited.doc_keys_from(prefix, None).await,
@@ -1075,25 +1283,37 @@ async fn a_document_list_whose_direct_batch_loses_its_last_key_is_whole() {
     for key in keys {
         direct.doc_create(key, json!(1)).await.unwrap();
     }
-    for (mark, fault) in [
-        ("Nats-Subject: $KV.doc_shelf.list.c", Fault::Drop),
-        ("NATS/1.0 204", Fault::DropEnd),
+    let stream = f.hub.admin().get_stream("KV_doc_shelf").await.unwrap();
+    let last = "Nats-Subject: $KV.doc_shelf.list.c";
+    let end = "NATS/1.0 204";
+    // A batch without its end got no answer. Names are then a reader's at once: their batch
+    // is not asked for again until the outage is over (hgl-ai#8090).
+    for (names_only, mark, fault, readers) in [
+        (false, last, Fault::Drop, vec![]),
+        (true, last, Fault::Drop, vec![]),
+        (false, end, Fault::DropEnd, vec![]),
+        (
+            true,
+            end,
+            Fault::DropEnd,
+            vec![DeliverPolicy::LastPerSubject],
+        ),
     ] {
         let (url, lost) = line(f.hub.url(), mark, None, fault).await;
         let key = f.hub.credential("shelf");
         let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
             .await
             .unwrap();
-        let docs = hub.doc_list("doc.shelf.list.", 4).await.unwrap();
-        assert_eq!(
-            docs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
-            keys
-        );
-        let stream = f.hub.admin().get_stream("KV_doc_shelf").await.unwrap();
-        assert!(
-            starts(&stream).await.is_empty(),
-            "retry must stay on direct reads"
-        );
+        let prefix = "doc.shelf.list.";
+        let names = match names_only {
+            true => hub.doc_keys(prefix).await.unwrap(),
+            false => {
+                let docs = hub.doc_list(prefix, 4).await.unwrap();
+                docs.into_iter().map(|d| d.name).collect()
+            }
+        };
+        assert_eq!(names, keys);
+        assert_eq!(starts(&stream).await, readers, "{mark}, {names_only}");
         assert!(lost.load(Ordering::SeqCst));
     }
 }
@@ -1435,17 +1655,10 @@ async fn purge_across_restore(mark: &str, committed: bool) {
     let kept = save_store(&mut f).await;
     assert_eq!(direct.doc_get(name).await.unwrap().unwrap().revision, base);
     let old = direct.doc_update(name, json!(1), base).await.unwrap();
-    let sent = Arc::new(tokio::sync::Notify::new());
-    let (url, _) = line(f.hub.url(), mark, None, Fault::LoseReply(sent.clone())).await;
-    let hub = NatsHub::connect_with(&url, f.hub.credential("watch"), Arc::new(f.clock.clone()))
-        .await
-        .unwrap();
-    let purge = hub.doc_delete(name, old);
-    tokio::pin!(purge);
-    tokio::select! {
-        _ = sent.notified() => {}
-        result = &mut purge => panic!("expected a lost reply matching {mark}, got {result:?}"),
-    }
+    let (hub, purge) = until_lost_reply(&f, "watch", mark, |hub| async move {
+        hub.doc_delete(name, old).await
+    })
+    .await;
     assert_eq!(direct.doc_get(name).await.unwrap().is_none(), committed);
     restore(&mut f, &kept).await;
     assert_eq!(direct.doc_get(name).await.unwrap().unwrap().revision, base);
@@ -2197,6 +2410,241 @@ async fn a_custom_wait_returns_a_lost_revision_reply_to_the_caller() {
         check("probe", r#""subject":"$KV.doc_keeper.shelf.a""#),
         check("reader", r#""doc.keeper.shelf.a""#),
     );
+}
+
+/// The hub stored the write and its answer was lost. The repeat finds the document past the
+/// revision, and that is no conflict with another writer (hgl-ai#8600).
+#[tokio::test]
+async fn a_write_whose_answer_was_lost_is_no_conflict() {
+    let f = Nats::start().await;
+    let docs = f.connect("docs").await;
+    let (known, gone) = ("doc.docs.known", "doc.docs.gone");
+    let at = docs.doc_create(known, json!(1)).await.unwrap();
+    let old = docs.doc_create(gone, json!(1)).await.unwrap();
+    docs.doc_delete(gone, old).await.unwrap();
+    let writer = async || {
+        let mark = r#""stream":"KV_doc_docs""#;
+        let fault = Fault::LoseReply(Arc::default());
+        let (url, lost) = line(f.hub.url(), mark, None, fault).await;
+        let key = f.hub.credential("docs");
+        let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()));
+        (hub.await.unwrap(), lost)
+    };
+
+    // The same value again, as a lease is renewed.
+    let (hub, lost) = writer().await;
+    let renewed = hub.doc_update(known, json!(1), at).await.unwrap();
+    assert!(lost.load(Ordering::SeqCst) && renewed > at);
+    let live = docs.doc_get(known).await.unwrap().unwrap();
+    assert_eq!((live.revision, live.value), (renewed, json!(1)));
+
+    for name in ["doc.docs.new", gone] {
+        let (hub, lost) = writer().await;
+        let made = hub.doc_create(name, json!(2)).await.unwrap();
+        assert!(lost.load(Ordering::SeqCst), "{name}");
+        let live = docs.doc_get(name).await.unwrap().unwrap();
+        assert_eq!((live.revision, live.value), (made, json!(2)), "{name}");
+    }
+
+    let (hub, lost) = writer().await;
+    hub.doc_delete(known, renewed).await.unwrap();
+    assert!(lost.load(Ordering::SeqCst));
+    assert_eq!(docs.doc_get(known).await.unwrap(), None);
+}
+
+/// A committed write whose reply was lost recovers its own revision even if
+/// another writer immediately overwrites it with the identical value.
+#[tokio::test]
+async fn a_lost_write_followed_by_an_identical_update_returns_its_own_revision() {
+    let f = Nats::start().await;
+    let docs = f.connect("docs").await;
+    let name = "doc.docs.known";
+    let at = docs.doc_create(name, json!(1)).await.unwrap();
+    let mark = r#""stream":"KV_doc_docs""#;
+    let (_hub, write) = until_lost_reply(&f, "docs", mark, |hub| async move {
+        hub.doc_update(name, json!(2), at).await
+    })
+    .await;
+    let live = docs.doc_get(name).await.unwrap().unwrap();
+    let next = docs
+        .doc_update(name, json!(2), live.revision)
+        .await
+        .unwrap();
+    assert!(next > live.revision);
+    assert_eq!(write.await.unwrap(), live.revision);
+    // A subsequent conditional update at `live.revision` still conflicts against `next`.
+    let conflict = docs.doc_update(name, json!(3), live.revision).await;
+    assert!(
+        matches!(conflict, Err(HubError::Conflict { expected, .. }) if expected == live.revision.0),
+        "{conflict:?}"
+    );
+}
+
+/// Connect `"docs"` through a proxy that gates the first conditional publish to `key`
+/// and applies `fault`, poll `doc_update` until the gate is hit, and return the hub,
+/// release trigger, fault flag, and suspended write.
+async fn gated_doc_update(
+    f: &Nats,
+    key: &str,
+    value: serde_json::Value,
+    expected: Revision,
+    mark: &str,
+    fault: Fault,
+) -> (
+    Arc<NatsHub>,
+    Arc<tokio::sync::Notify>,
+    Arc<AtomicBool>,
+    std::pin::Pin<Box<impl Future<Output = hgl_ai_kit::hub::Result<Revision>> + use<>>>,
+) {
+    let name = format!("doc.docs.{key}");
+    let hit = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = UpGate {
+        mark: format!("HPUB JS.HUB.API.$KV.doc_docs.{key} ").into_bytes(),
+        hit: hit.clone(),
+        release: release.clone(),
+    };
+    let (url, lost) = line_gated(f.hub.url(), mark, None, fault, Some(gate)).await;
+    let hub = Arc::new(
+        NatsHub::connect_with(&url, f.hub.credential("docs"), Arc::new(f.clock.clone()))
+            .await
+            .unwrap(),
+    );
+    let writer = hub.clone();
+    let mut write = Box::pin(async move { writer.doc_update(&name, value, expected).await });
+    tokio::select! {
+        _ = hit.notified() => {}
+        result = &mut write => panic!("expected first write to hit gate, got {result:?}"),
+    }
+    (hub, release, lost, write)
+}
+
+/// Two conditional writers read the same revision and write the identical value.
+/// B wins; A loses the rejection reply to its first send and still gets Conflict.
+#[tokio::test]
+async fn a_lost_rejection_with_an_identical_competing_value_is_a_conflict() {
+    let f = Nats::start().await;
+    let docs = f.connect("docs").await;
+    let name = "doc.docs.same";
+    let at = docs.doc_create(name, json!(1)).await.unwrap();
+    let (_hub, release, lost, write) = gated_doc_update(
+        &f,
+        "same",
+        json!(2),
+        at,
+        r#""err_code":10071"#,
+        Fault::LoseReply(Arc::default()),
+    )
+    .await;
+    let b_rev = docs.doc_update(name, json!(2), at).await.unwrap();
+    release.notify_one();
+    let result = write.await;
+    assert!(lost.load(Ordering::SeqCst));
+    assert!(
+        matches!(result, Err(HubError::Conflict { expected, .. }) if expected == at.0),
+        "{result:?}"
+    );
+    assert_eq!(docs.doc_get(name).await.unwrap().unwrap().revision, b_rev);
+}
+
+/// A reconnect to a restored bucket during readback must return Invalid rather than
+/// Conflict, even when the restored bucket shows a nonmatching revision and value.
+#[tokio::test]
+async fn a_reconnect_during_readback_with_a_nonmatching_value_is_invalid() {
+    let mut f = Nats::start().await;
+    let docs = f.connect("docs").await;
+    let name = "doc.docs.readback";
+    let base = docs.doc_create(name, json!(1)).await.unwrap();
+    let kept = save_store(&mut f).await;
+    let readback_lost = Arc::new(tokio::sync::Notify::new());
+    let fault = Fault::LoseReplies(vec![
+        (b"\"err_code\":10071".to_vec(), Arc::default()),
+        (
+            b"Nats-Subject: $KV.doc_docs.readback".to_vec(),
+            readback_lost.clone(),
+        ),
+    ]);
+    let (hub, release, lost, mut write) =
+        gated_doc_update(&f, "readback", json!(2), base, "", fault).await;
+    docs.doc_update(name, json!(3), base).await.unwrap();
+    release.notify_one();
+    tokio::select! {
+        _ = readback_lost.notified() => {}
+        result = &mut write => panic!("expected readback reply loss, got {result:?}"),
+    }
+    restore(&mut f, &kept).await;
+    // Proves the writer reconnected to the restored bucket (base revision, value 1).
+    let restored = hub.doc_get(name).await.unwrap().unwrap();
+    assert_eq!((restored.revision, restored.value), (base, json!(1)));
+    let result = write.await;
+    assert!(lost.load(Ordering::SeqCst));
+    assert!(matches!(result, Err(HubError::Invalid(_))), "{result:?}");
+}
+
+/// A document that exactly fills `MAX_DOC_BYTES` with only the CAS header still
+/// renews on a live bucket, and a lost reply on that boundary returns `Unreachable`
+/// (never retrying into a false `Conflict`) while a document with 47 bytes of
+/// headroom keeps `Nats-Msg-Id` recovery.
+#[tokio::test]
+async fn an_old_limit_full_document_renews_and_survives_a_lost_reply() {
+    let f = Nats::start().await;
+    let docs = f.connect("docs").await;
+    let cas_header = |rev: Revision| {
+        format!(
+            "NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: {}\r\n\r\n",
+            rev.0
+        )
+        .len()
+    };
+    let sized = |target: usize| {
+        let overhead = serde_json::to_vec(&json!({ "padding": "" })).unwrap().len();
+        let value = json!({ "padding": "a".repeat(target - overhead) });
+        assert_eq!(serde_json::to_vec(&value).unwrap().len(), target);
+        value
+    };
+
+    let full_name = "doc.docs.full";
+    let rev1 = docs.doc_create(full_name, json!({})).await.unwrap();
+    let full = sized(MAX_DOC_BYTES - cas_header(rev1));
+    let rev2 = docs
+        .doc_update(full_name, full.clone(), rev1)
+        .await
+        .unwrap();
+    assert!(rev2 > rev1);
+    assert_eq!(docs.doc_get(full_name).await.unwrap().unwrap().value, full);
+
+    // On a lost reply at the exact old limit, kit returns Unreachable rather than
+    // retrying into a false Conflict, so callers like the bridge can read back.
+    let mark = r#""stream":"KV_doc_docs""#;
+    let (url, lost) = line(f.hub.url(), mark, None, Fault::LoseReply(Arc::default())).await;
+    let hub = NatsHub::connect_with(&url, f.hub.credential("docs"), Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    let lost_full = sized(MAX_DOC_BYTES - cas_header(rev2));
+    let result = hub.doc_update(full_name, lost_full.clone(), rev2).await;
+    assert!(lost.load(Ordering::SeqCst));
+    assert!(
+        matches!(result, Err(HubError::Unreachable { .. })),
+        "{result:?}"
+    );
+    let live = docs.doc_get(full_name).await.unwrap().unwrap();
+    assert!(live.revision > rev2 && live.value == lost_full);
+
+    // With 47 bytes of headroom, Nats-Msg-Id still fits and recovers the revision directly.
+    let id_name = "doc.docs.with_id";
+    let id_rev = docs.doc_create(id_name, json!({})).await.unwrap();
+    let (url, lost) = line(f.hub.url(), mark, None, Fault::LoseReply(Arc::default())).await;
+    let hub = NatsHub::connect_with(&url, f.hub.credential("docs"), Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    let with_id = sized(MAX_DOC_BYTES - cas_header(id_rev) - 47);
+    let renewed = hub
+        .doc_update(id_name, with_id.clone(), id_rev)
+        .await
+        .unwrap();
+    assert!(lost.load(Ordering::SeqCst) && renewed > id_rev);
+    let live = docs.doc_get(id_name).await.unwrap().unwrap();
+    assert_eq!((live.revision, live.value), (renewed, with_id));
 }
 
 /// A read of a revision that was lost on its way does not say that it is gone, also where a

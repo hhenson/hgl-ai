@@ -533,6 +533,17 @@ impl Place {
     /// place lock: what a release that stopped left is settled first.
     pub fn check_user(&self, expected: Option<&User>) -> Result<bool> {
         self.settle_releases()?;
+        self.held_by(expected)
+    }
+
+    /// [`Place::check_user`] for a request that can still be refused: the same errors, and
+    /// what a release that stopped left stays as it is.
+    pub fn look_user(&self, expected: Option<&User>) -> Result<bool> {
+        self.stopped_releases()?;
+        self.held_by(expected)
+    }
+
+    fn held_by(&self, expected: Option<&User>) -> Result<bool> {
         if let Some(owner) = self.owner()? {
             if Some(&owner) != expected {
                 return Err(owner.busy(&self.key));

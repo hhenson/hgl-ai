@@ -3,7 +3,20 @@ use super::*;
 impl Lander {
     /// Check published main independently of the proposed prefix, before even
     /// the visit sweep asks the receiver. Remove only entries we settled here.
-    pub(in super::super) async fn check_main(
+    #[inline(never)]
+    pub(in super::super) fn check_main<'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        r: &'f Repo,
+        s: &'f Settings,
+        asks: &'f mut Vec<(LandAsk, (usize, usize))>,
+        conflicts: &'f mut BTreeSet<u64>,
+        scope: impl Fn(u64) -> bool + Send + Sync + 'f,
+    ) -> futures::future::BoxFuture<'f, Result<()>> {
+        Box::pin(self.check_main_inner(lane, r, s, asks, conflicts, scope))
+    }
+
+    async fn check_main_inner(
         &self,
         lane: &mut Lane,
         r: &Repo,

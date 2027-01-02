@@ -88,6 +88,24 @@ async fn live_owner(h: &dyn Hub, host: &str, repo: &Value, now: Time) -> Result<
     Ok(s["owner"].as_i64().filter(|_| lives))
 }
 
+/// A pair that can serve a build, and what speaks against it.
+struct Found {
+    active: bool,
+    reserved: bool,
+    /// It starts no build with steps that an author names.
+    shut: bool,
+    /// Why it refuses the steps.
+    bar: Option<String>,
+    pair: Value,
+}
+
+/// Keep those that are `good`, if there are any.
+fn prefer(found: &mut Vec<Found>, good: impl Fn(&Found) -> bool) {
+    if found.iter().any(&good) {
+        found.retain(good);
+    }
+}
+
 /// Whether the Ready `b` is for Windows alone. A tester there cannot read the files of a
 /// placed build yet, so no such pair is offered, and this Ready goes its former way.
 fn only_windows(b: &Value) -> bool {
@@ -130,16 +148,35 @@ impl Worker {
         wanted: For,
         budget: Option<&Budget>,
     ) -> Result<Vec<Value>> {
+        let found = self.candidates_or_bar(h, request, resolved, wanted, budget);
+        Ok(found.await?.0)
+    }
+
+    /// As [`Self::candidates`], and why none of them lets the author name these steps. One
+    /// that does comes first, also if it is draining or has no slot for them now: the build
+    /// waits there. The others stay for a build that was accepted before.
+    pub(in crate::service) async fn candidates_or_bar(
+        &self,
+        h: &dyn Hub,
+        request: &Value,
+        resolved: &Value,
+        wanted: For,
+        budget: Option<&Budget>,
+    ) -> Result<(Vec<Value>, Option<String>)> {
         let b = &request["body"];
         // It decides which steps a named one brings along. The author's own host does not come
         // first by it: each look below names a platform.
-        let sender = request["env"]["sender"].as_str();
+        let by = By::of(request);
         let (rows, _, refusing) = self.inventory(h, &Target::Request(None)).await?;
         let now = alive::hub_now(h, &self.lane.cfg.host).await?;
         let (repo, unit) = (field(b, "repo")?, field(b, "unit")?);
-        let checks = repo == crate::unit::HOME;
+        let checks = self.lane.cfg.is_judge(repo);
         let tests = match b["purpose"] == "iterate" {
-            true => Some(self.tests(h, repo).await?),
+            true => Some(self.tests(h, repo, false).await?),
+            false => None,
+        };
+        let named = match by.author {
+            true => Some(self.tests(h, repo, true).await?),
             false => None,
         };
         // Whether another offered pair has a plan without a reserved name, also where its
@@ -168,7 +205,7 @@ impl Worker {
             narrowed["arch"] = cpu.into();
             let target = Target::Pair(host, resolved, &installed);
             let plan = self
-                .select_plan(h, &narrowed, sender, target, None, b["issue"].as_u64())
+                .select_plan(h, &narrowed, by, target, None, b["issue"].as_u64())
                 .await;
             let plan = match plan {
                 Ok(plan) => plan,
@@ -207,27 +244,49 @@ impl Worker {
                 counts(&builder, host, Some(epoch)),
                 counts(&tester, host, None),
             ) {
-                let build = match &tests {
-                    None => build,
+                let (mut build, mut bar, mut shut) = (build, None, false);
+                if let Some(tests) = &tests {
+                    let Some(limits) = self.limits_of(h, host, epoch, repo).await? else {
+                        continue;
+                    };
+                    let most = limits.named.filter(|_| named.is_some());
                     // Without a TEST slot it would never start there.
-                    Some(tests) => match self.test_slots_of(h, host, epoch, repo).await? {
-                        0 => continue,
-                        slots => tests.tighter(host, slots, build),
-                    },
-                };
+                    if limits.tests == 0 {
+                        continue;
+                    }
+                    build = tests.tighter(host, limits.tests, build);
+                    match (&named, most) {
+                        (Some(_), Some(0)) => shut = true,
+                        (Some(named), Some(most)) => build = named.tighter(host, most, build),
+                        _ => {}
+                    }
+                    bar = own::barred(request, &limits.steps, host);
+                }
                 let pair = json!({"host":host,"platform":os,"build":build,"test":test});
                 let active = row.state == "active" && tester["draining"] != true;
-                found.push((active, reserved, pair));
+                found.push(Found {
+                    active,
+                    reserved,
+                    shut,
+                    bar,
+                    pair,
+                });
             }
         }
-        found.retain(|(_, reserved, _)| !(clean && *reserved));
-        let active = found.iter().any(|(active, ..)| *active);
-        found.retain(|(own, _, pair)| match wanted {
-            For::Ask => *own || !active,
-            For::Recovery => *own,
-            For::Same => pair["host"] == *self.lane.cfg.host,
+        found.retain(|f| !(clean && f.reserved));
+        found.retain(|f| match wanted {
+            For::Ask => true,
+            For::Recovery => f.active,
+            For::Same => f.pair["host"] == *self.lane.cfg.host,
         });
-        Ok(found.into_iter().map(|(.., pair)| pair).collect())
+        prefer(&mut found, |f| f.bar.is_none());
+        let bar = found.first().and_then(|f| f.bar.clone());
+        prefer(&mut found, |f| !f.shut);
+        if wanted == For::Ask {
+            prefer(&mut found, |f| f.active);
+        }
+        let pairs = found.into_iter().map(|f| f.pair).collect();
+        Ok((pairs, bar))
     }
 
     /// Whether there is a pair for the build of `request` now.

@@ -300,6 +300,26 @@ fn implementor(sender: &str, role: Option<&str>) -> bool {
     sender.starts_with("bridge.") && role == Some("implementor")
 }
 
+/// Whether `request` is an implementor's for a build of the steps that it names. Without `manual`
+/// they keep to their `on`, and no rule limits them (hgl-ai#7868).
+pub(crate) fn author_names_steps(request: &Value) -> bool {
+    let (env, b) = (&request["env"], &request["body"]);
+    b["purpose"] == "iterate"
+        && implementor(
+            env["sender"].as_str().unwrap_or_default(),
+            env["role"].as_str(),
+        )
+        && trigger(b) == crate::build::Trigger::Manual
+}
+
+/// The first step of `b` that is not in the list `allowed`. Without a list each one may be named.
+pub(crate) fn unlisted<'a>(b: &'a Value, allowed: &Value) -> Option<&'a str> {
+    let allowed = allowed.as_array()?;
+    let named = b["steps"].as_array()?;
+    let bad = named.iter().find(|step| !allowed.contains(step))?;
+    Some(bad.as_str().unwrap_or_default())
+}
+
 /// The default build steps of the unit run, checks among them, without a tester handoff.
 fn names_nothing(b: &Value) -> bool {
     b["steps"].is_null() && b["test"].is_null()

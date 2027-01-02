@@ -35,8 +35,15 @@ mod train;
 pub(super) use shared::Shared;
 use shared::Targets;
 
-/// The one target of a change, from the exit and the result of `checks change`.
-fn primary(exit: Option<i32>, result: &Value) -> Result<String, WrongTarget> {
+/// The targets of a change, and which of them are shared libraries under `libs/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChangeTargets {
+    units: BTreeSet<String>,
+    libs: BTreeSet<String>,
+}
+
+/// The targets of a change, from the exit and the result of `checks change`.
+fn targets_of(exit: Option<i32>, result: &Value) -> Result<ChangeTargets, WrongTarget> {
     let why = result["findings"][0]["message"].as_str();
     let why = why
         .or(result["error"].as_str())
@@ -49,10 +56,15 @@ fn primary(exit: Option<i32>, result: &Value) -> Result<String, WrongTarget> {
         return Err(WrongTarget("checks change names no areas".into()));
     };
     demand!(!areas.is_empty(), "the change touches no file");
-    let named = |area: &str| {
+    let ok_name =
+        |name: &str| crate::recipe::unit_ok(name) && name != REPOSITORY && !unit::is_area(name);
+    let unit_named = |area: &str| {
         let unit = area.strip_prefix("units/")?;
-        let ok = crate::recipe::unit_ok(unit) && unit != REPOSITORY && !unit::is_area(unit);
-        ok.then(|| unit.to_owned())
+        ok_name(unit).then(|| unit.to_owned())
+    };
+    let lib_named = |area: &str| {
+        let lib = area.strip_prefix("libs/")?;
+        ok_name(lib).then(|| lib.to_owned())
     };
     let all: Vec<_> = areas.iter().copied().collect();
     let all = all.join(", ");
@@ -62,22 +74,60 @@ fn primary(exit: Option<i32>, result: &Value) -> Result<String, WrongTarget> {
             areas.is_empty() || areas.iter().eq([&CONTRACTS]),
             "no target for a change of {all}"
         );
-        return Ok(REPOSITORY.into());
+        return Ok(ChangeTargets {
+            units: BTreeSet::from([REPOSITORY.into()]),
+            libs: BTreeSet::new(),
+        });
     }
-    // The kit's dependencies, with the locks of the units that have them.
+    // The kit's dependencies, with the locks of the units or libraries that have them.
     if areas.remove(KIT) {
         demand!(
-            areas.iter().all(|area| named(area).is_some()),
+            areas
+                .iter()
+                .all(|area| unit_named(area).is_some() || lib_named(area).is_some()),
             "no target for a change of {all}"
         );
-        return Ok(KIT.into());
+        return Ok(ChangeTargets {
+            units: BTreeSet::from([KIT.into()]),
+            libs: BTreeSet::new(),
+        });
     }
-    let one = areas.first().filter(|_| areas.len() == 1);
-    match one {
-        Some(&CONTRACTS) => Ok(CONTRACTS.into()),
-        Some(area) => named(area).ok_or(WrongTarget(format!("no target for a change of {all}"))),
-        None => Err(WrongTarget(format!("no target for a change of {all}"))),
+    if areas.len() == 1 && areas.contains(CONTRACTS) {
+        return Ok(ChangeTargets {
+            units: BTreeSet::from([CONTRACTS.into()]),
+            libs: BTreeSet::new(),
+        });
     }
+    let mut unit_targets = BTreeSet::new();
+    let mut lib_targets = BTreeSet::new();
+    for area in areas {
+        if let Some(u) = unit_named(area) {
+            unit_targets.insert(u);
+        } else if let Some(l) = lib_named(area) {
+            lib_targets.insert(l);
+        } else {
+            return Err(WrongTarget(format!("no target for a change of {all}")));
+        }
+    }
+    demand!(
+        unit_targets.len() <= 1
+            && unit_targets.is_disjoint(&lib_targets)
+            && (!unit_targets.is_empty() || !lib_targets.is_empty()),
+        "no target for a change of {all}"
+    );
+    let mut units = unit_targets;
+    units.extend(lib_targets.iter().cloned());
+    Ok(ChangeTargets {
+        units,
+        libs: lib_targets,
+    })
+}
+
+#[cfg(test)]
+fn primary(exit: Option<i32>, result: &Value) -> Result<String, WrongTarget> {
+    let found = targets_of(exit, result)?;
+    demand!(found.units.len() == 1, "multiple targets");
+    Ok(found.units.into_iter().next().unwrap())
 }
 
 /// Files of a commit below one directory: path, mode and object.
@@ -90,6 +140,8 @@ pub struct Reviewed {
     pub tests: String,
     /// The tree of its directory, an input of the work.
     pub tree: String,
+    /// The directory of the target (`units/<name>`, `libs/<name>`, `kit`, or `contracts`).
+    pub(crate) dir: String,
     files: Files,
 }
 
@@ -114,6 +166,62 @@ fn unreviewed<'a>(steps: &[Step], own: &'a Files, plan: &Files) -> Option<(Strin
             (!plan.contains_key(path)).then(|| (step.name.clone(), path.as_str()))
         })
     })
+}
+
+/// Whether `path` is `libs/<name>/lib.toml`.
+fn is_lib_manifest(path: &str) -> bool {
+    path.strip_prefix("libs/")
+        .and_then(|rest| rest.strip_suffix("/lib.toml"))
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+}
+
+/// Populate real blob contents for `libs/<name>/lib.toml` entries so `checks change`
+/// can validate user-list edits against `base` and `tree`. Keep `"before"`/`"after"`
+/// placeholders when either side is not a readable blob (e.g. a gitlink) or both sides
+/// have identical text (e.g. a mode-only change), so `checks change` keeps the path in
+/// `areas` and refuses invalid changes cleanly.
+fn apply_lib_manifests(
+    base: &str,
+    tree: &str,
+    change: &mut Value,
+    mut read_blob: impl FnMut(&str, &str) -> Result<Option<String>>,
+) -> Result<()> {
+    let mut paths = BTreeSet::new();
+    for side in ["base", "tree"] {
+        for (path, _) in change[side].as_object().into_iter().flatten() {
+            if is_lib_manifest(path) {
+                paths.insert(path.clone());
+            }
+        }
+    }
+    for path in paths {
+        let in_base = change["base"].get(&path).is_some();
+        let in_tree = change["tree"].get(&path).is_some();
+        match (in_base, in_tree) {
+            (true, true) => {
+                let before = read_blob(base, &path)?;
+                let after = read_blob(tree, &path)?;
+                if let (Some(b), Some(t)) = (before, after)
+                    && b != t
+                {
+                    change["base"][&path] = b.into();
+                    change["tree"][&path] = t.into();
+                }
+            }
+            (true, false) => {
+                if let Some(b) = read_blob(base, &path)? {
+                    change["base"][&path] = b.into();
+                }
+            }
+            (false, true) => {
+                if let Some(t) = read_blob(tree, &path)? {
+                    change["tree"][&path] = t.into();
+                }
+            }
+            (false, false) => {}
+        }
+    }
+    Ok(())
 }
 
 const DIFF: [&str; 7] = [
@@ -164,6 +272,14 @@ impl Lane {
         entries.collect()
     }
 
+    /// The raw bytes of a Git blob: [`Lane::git`] cuts the end of a text and decodes UTF-8.
+    pub(super) fn blob_bytes(&self, src: &str, object: &str) -> Result<Vec<u8>> {
+        let out = self.exec.git_bytes(src, &["cat-file", "blob", object]);
+        let out = out.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(out.ok, "cannot read {object}");
+        Ok(out.stdout)
+    }
+
     /// A file as it is: [`Lane::git`] cuts the end of a text.
     pub(super) fn blob(&self, src: &str, object: &str) -> Result<String> {
         let out = self.exec.git(src, &["cat-file", "blob", object]);
@@ -177,7 +293,7 @@ impl Lane {
     pub(super) fn check_target(
         &self,
         ws: &Workspace,
-        (unit, purpose): (&str, &str),
+        (repo, unit, purpose): (&str, &str, &str),
         (main, tree): (&str, &str),
         judge: &Judge,
         tip: Option<(&str, Option<u64>)>,
@@ -187,13 +303,21 @@ impl Lane {
         let alone = || -> Result<Targets> {
             told("prepare: target of the change");
             let change = self.change(&ws.src, &base, tree)?;
+            let mut units = BTreeSet::new();
+            let mut libs = BTreeSet::new();
+            for found in self.targets(ws, judge, &[change])? {
+                units.extend(found.units);
+                libs.extend(found.libs);
+            }
             Ok(Targets {
-                units: self.targets(ws, judge, &[change])?.into_iter().collect(),
+                units,
+                libs,
                 train: false,
             })
         };
         let Targets {
             units: targets,
+            libs,
             train: is_train,
         } = match tip {
             // The tree is that of the tip, so each build of it has these targets.
@@ -206,8 +330,14 @@ impl Lane {
                 };
                 let waits = || told("prepare: waits for the group's check");
                 self.gate_targets.get(&question, cancel, waits, || {
-                    let train = self.train_targets(ws, (&base, tip, pr), judge, told)?;
-                    train.map_or_else(&alone, |units| Ok(Targets { units, train: true }))
+                    let train = self.train_targets(ws, repo, (&base, tip, pr), judge, told)?;
+                    train.map_or_else(&alone, |(units, libs)| {
+                        Ok(Targets {
+                            units,
+                            libs,
+                            train: true,
+                        })
+                    })
                 })?
             }
             None => alone()?,
@@ -216,9 +346,9 @@ impl Lane {
             return Ok(is_train);
         }
         let member = purpose == "gate"
-            && targets.contains(KIT)
             && unit != REPOSITORY
             && !unit::is_area(unit)
+            && (targets.contains(KIT) || self.is_library_user(&ws.src, main, tree, &libs, unit)?)
             && self.on_main(&ws.src, unit, main)?;
         if !member {
             let of = targets.into_iter().collect::<Vec<_>>().join(", ");
@@ -227,8 +357,62 @@ impl Lane {
         Ok(is_train)
     }
 
-    /// The one target of each change, by the program that judges this build.
-    fn targets(&self, ws: &Workspace, judge: &Judge, changes: &[Value]) -> Result<Vec<String>> {
+    /// Whether `unit` is a direct or transitive user of any library in `libs`,
+    /// reading `libs/<name>/lib.toml` at `main` and `tree`.
+    fn is_library_user(
+        &self,
+        src: &str,
+        main: &str,
+        tree: &str,
+        libs: &BTreeSet<String>,
+        unit: &str,
+    ) -> Result<bool> {
+        if libs.is_empty() {
+            return Ok(false);
+        }
+        let mut pending: Vec<String> = libs.iter().cloned().collect();
+        let mut seen = BTreeSet::new();
+        while let Some(lib) = pending.pop() {
+            if !seen.insert(lib.clone()) {
+                continue;
+            }
+            for rev in [main, tree] {
+                let spec = format!("{rev}:libs/{lib}/lib.toml");
+                let out = self
+                    .exec
+                    .git(src, &["cat-file", "blob", &spec])
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                if !out.ok {
+                    continue;
+                }
+                let Ok(manifest) = toml::from_str::<Value>(&out.stdout) else {
+                    continue;
+                };
+                for user in manifest["users"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if user == unit {
+                        return Ok(true);
+                    }
+                    if crate::recipe::unit_ok(user) && !seen.contains(user) {
+                        pending.push(user.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The targets of each change, by the program that judges this build.
+    fn targets(
+        &self,
+        ws: &Workspace,
+        judge: &Judge,
+        changes: &[Value],
+    ) -> Result<Vec<ChangeTargets>> {
         // A member's own change is mostly the one that its merge makes.
         let mut requests: Vec<&Value> = Vec::new();
         let mut of = Vec::new();
@@ -249,21 +433,44 @@ impl Lane {
             anyhow::bail!("{}: {found}", no_verdict(&judge.name, newest));
         }
         let units = answers.iter().map(|(exit, result)| {
-            primary(*exit, result)
+            targets_of(*exit, result)
                 .map_err(|WrongTarget(why)| WrongTarget(format!("{why} (by {})", judge.name)))
         });
         let units = units.collect::<Result<Vec<_>, _>>()?;
         Ok(of.into_iter().map(|at| units[at].clone()).collect())
     }
 
+    /// Read a blob tolerantly: `Ok(None)` when the path is not a readable blob (e.g. a
+    /// gitlink/submodule), propagating host/transport errors.
+    fn try_blob(&self, src: &str, object: &str) -> Result<Option<String>> {
+        let out = self
+            .exec
+            .git(src, &["cat-file", "blob", object])
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        Ok(out.ok.then_some(out.stdout))
+    }
+
+    fn fill_lib_manifests(
+        &self,
+        src: &str,
+        base: &str,
+        tree: &str,
+        change: &mut Value,
+    ) -> Result<()> {
+        apply_lib_manifests(base, tree, change, |rev, path| {
+            self.try_blob(src, &format!("{rev}:{path}"))
+        })
+    }
+
     /// The change between two trees as `cmd.checks.change.v1` takes it. Git names every
-    /// changed path, a renamed one twice. The rule reads no text, so each text here only
-    /// says which side has the file and that the two differ.
+    /// changed path, a renamed one twice. For `libs/*/lib.toml`, include the real text so
+    /// user-list edits can be checked; other paths only say which side has the file.
     pub(super) fn change(&self, src: &str, base: &str, tree: &str) -> Result<Value> {
         let list = self.git(src, &[&DIFF[..], &[base, tree]].concat())?;
         let mut fields = list.split_terminator('\0').peekable();
-        let change = sides(&mut fields)?;
+        let mut change = sides(&mut fields)?;
         ensure!(fields.next().is_none(), "invalid Git diff");
+        self.fill_lib_manifests(src, base, tree, &mut change)?;
         Ok(change)
     }
 
@@ -278,9 +485,11 @@ impl Lane {
         let list = self.git_lines(src, &args, Lines::Read(&lines.join("\n")))?;
         let mut fields = list.split_terminator('\0').peekable();
         let mut changes = Vec::new();
-        for [to, _] in commits {
+        for [to, from] in commits {
             ensure!(fields.next() == Some(to), "invalid Git diff");
-            changes.push(sides(&mut fields)?);
+            let mut change = sides(&mut fields)?;
+            self.fill_lib_manifests(src, from, to, &mut change)?;
+            changes.push(change);
         }
         ensure!(fields.next().is_none(), "invalid Git diff");
         Ok(changes)
@@ -295,24 +504,51 @@ impl Lane {
         Ok(out.stdout)
     }
 
+    /// The directory of `unit` at `rev` (`units/<unit>`, `libs/<unit>`, `kit`, `contracts`,
+    /// or `.`), or `None` if neither `units/<unit>` nor `libs/<unit>` exists there.
+    pub(crate) fn dir_at(&self, src: &str, rev: &str, unit: &str) -> Result<Option<String>> {
+        if unit == REPOSITORY || unit::is_area(unit) {
+            return Ok(Some(unit::dir(unit)));
+        }
+        let unit_dir = unit::dir(unit);
+        let lib_dir = unit::lib_dir(unit);
+        let args = [
+            "--literal-pathspecs",
+            "ls-tree",
+            rev,
+            "--",
+            &unit_dir,
+            &lib_dir,
+        ];
+        unit::from_ls_tree(unit, &self.git(src, &args)?)
+    }
+
     fn on_main(&self, src: &str, unit: &str, main: &str) -> Result<bool> {
-        let dir = unit::dir(unit);
-        let args = ["--literal-pathspecs", "ls-tree", main, "--", &dir];
-        Ok(!self.git(src, &args)?.is_empty())
+        Ok(self.dir_at(src, main, unit)?.is_some())
+    }
+
+    /// Whether `unit` needs a reviewed plan, given whether `main` already has its directory.
+    pub(super) fn planned_by_main_with(
+        &self,
+        repo: &str,
+        unit: &str,
+        on_main: bool,
+    ) -> Result<bool> {
+        ensure!(crate::recipe::name_ok(unit), "bad unit");
+        Ok(unit::is_area(unit) || self.cfg.is_judge(repo) && unit != REPOSITORY && !on_main)
     }
 
     /// Whether `unit` needs a reviewed plan. A unit whose recipe is missing on main is
     /// there all the same, and is no first unit.
-    pub(super) fn planned_by_main(
+    #[cfg(test)]
+    pub(crate) fn planned_by_main(
         &self,
         src: &str,
         repo: &str,
         unit: &str,
         main: &str,
     ) -> Result<bool> {
-        ensure!(crate::recipe::name_ok(unit), "bad unit");
-        Ok(unit::is_area(unit)
-            || repo == unit::HOME && unit != REPOSITORY && !self.on_main(src, unit, main)?)
+        self.planned_by_main_with(repo, unit, self.on_main(src, unit, main)?)
     }
 
     /// The plan that `main` holds for `unit`, once it is one that proves the whole unit.
@@ -363,31 +599,49 @@ impl Lane {
             files.values().all(|(mode, _)| mode.starts_with("100")),
             "{dir} holds a link or a submodule"
         );
-        if unit::is_area(unit) {
+        let target_dir = if unit::is_area(unit) {
             ensure!(files.len() == 2, "{dir} holds more than its two recipes");
+            unit::dir(unit)
         } else {
-            let (_, object) = files
-                .get("unit.toml")
-                .with_context(|| format!("no {dir}/unit.toml"))?;
+            ensure!(
+                !(files.contains_key("unit.toml") && files.contains_key("lib.toml")),
+                "{dir} holds both unit.toml and lib.toml"
+            );
+            let (manifest_file, target_dir, (_, object)) =
+                if let Some(entry) = files.get("unit.toml") {
+                    ("unit.toml", unit::dir(unit), entry)
+                } else if let Some(entry) = files.get("lib.toml") {
+                    ("lib.toml", unit::lib_dir(unit), entry)
+                } else {
+                    anyhow::bail!("no {dir}/unit.toml");
+                };
             let manifest = self.blob(src, object)?;
             let manifest: Value = toml::from_str(&manifest)?;
             ensure!(
                 manifest["name"] == unit,
-                "{dir}/unit.toml names another unit"
+                "{dir}/{manifest_file} names another unit"
             );
             let listed = manifest["platforms"].as_array();
             if for_host {
                 ensure!(
                     listed.is_some_and(|all| all.iter().any(|p| *p == self.platform())),
-                    "{dir}/unit.toml does not list {}",
+                    "{dir}/{manifest_file} does not list {}",
                     self.platform()
                 );
             } else {
                 let any = listed.is_some_and(|all| !all.is_empty());
                 let strings = listed.is_some_and(|all| all.iter().all(Value::is_string));
-                ensure!(any && strings, "{dir}/unit.toml lists no platforms");
+                ensure!(any && strings, "{dir}/{manifest_file} lists no platforms");
             }
-        }
+            if manifest_file == "lib.toml" {
+                let users = manifest["users"].as_array();
+                ensure!(
+                    users.is_some_and(|all| all.iter().all(Value::is_string)),
+                    "{dir}/{manifest_file} has no users list"
+                );
+            }
+            target_dir
+        };
         let (_, recipe) = read("recipe.toml")?;
         let (tests, release) = read("tests.toml")?;
         if for_host {
@@ -407,27 +661,28 @@ impl Lane {
             recipe,
             tests,
             tree: self.git(src, &["rev-parse", &format!("{main}:{dir}")])?,
+            dir: target_dir,
             files,
         })
     }
 
-    /// The candidate takes nothing of its own into what its plan decides: a first unit has
-    /// each file of the plan as it was reviewed, and no step names another file.
+    /// The candidate takes nothing of its own into what its plan decides: a first unit or
+    /// library has each file of the plan as it was reviewed, and no step names another file.
     pub(super) fn follows(&self, src: &str, unit: &str, plan: &Reviewed) -> Result<()> {
-        let package = unit::package(unit);
-        let own = self.commit_files(src, "HEAD", &unit::dir(package))?;
+        let dir = unit::package_dir(unit, &plan.dir);
+        let own = self.commit_files(src, "HEAD", &dir)?;
         if !unit::is_area(unit) {
             for (path, file) in &plan.files {
                 ensure!(
                     own.get(path) == Some(file),
-                    "units/{unit}/{path} is not the reviewed one"
+                    "{dir}/{path} is not the reviewed one"
                 );
             }
             if let Some(path) = own
                 .keys()
                 .find(|path| packaging(path) && !plan.files.contains_key(*path))
             {
-                anyhow::bail!("units/{unit}/{path} is not in its reviewed plan");
+                anyhow::bail!("{dir}/{path} is not in its reviewed plan");
             }
         }
         let tests = Recipe::test_plan(&plan.tests)?;

@@ -1,10 +1,21 @@
 use super::*;
+use crate::journal::TrainGate;
 
 #[cfg(feature = "integration")]
 tokio::task_local! {
     /// Set while the timer of [Lander::recheck_risk] waits. It runs beside the rounds, so a
     /// scripted clock must not take its wait for the end of one.
     pub static RISK_RETRY: ();
+    /// Set while a landing loop rests between two rounds, however long.
+    pub static ROUND_REST: ();
+}
+
+struct Prepared {
+    asks: Vec<(LandAsk, (usize, usize))>,
+    refusing: Option<LandAsk>,
+    pinned_gate: Option<TrainGate>,
+    trouble: Option<String>,
+    behind: Option<String>,
 }
 
 impl Lander {
@@ -187,9 +198,12 @@ impl Lander {
                 continue;
             };
             let clock = self.hub.clock();
+            let rest = clock.until(next);
+            #[cfg(feature = "integration")]
+            let rest = ROUND_REST.scope((), rest);
             tokio::select! {
                 changed = news.changed() => if changed.is_err() { return; },
-                () = clock.until(next) => {}
+                () = rest => {}
             }
         }
     }
@@ -242,7 +256,7 @@ impl Lander {
             (Some(wait), Some(other)) => Some(beside(&wait, &other)),
             (wait, other) => wait.or(other),
         };
-        self.note(&lane.repo, why);
+        self.note(&lane.repo, lane.with_stop(why));
         let next = self.now() + seconds(wait);
         Some(lane.train_recheck_at.map_or(next, |due| next.min(due)))
     }
@@ -272,7 +286,6 @@ impl Lander {
         remotes
             .ws
             .set_timeout(std::time::Duration::from_secs(s.figures.git_seconds.into()));
-        let remotes = &*remotes;
         let file = landing_file(&s);
         // Unreadable settings do not say whose `main` it is. A repository that was
         // served stays so: no push gets past them, and an earlier one is settled.
@@ -281,194 +294,22 @@ impl Lander {
             Err(_) => !lane.served,
         };
         if followed {
+            lane.ahead_stop = None;
             let file = file?;
-            lane.served = false;
-            // Held during the look, so that no merge event is set aside in the middle of it.
-            let mut slot = r.slot.lock().await;
-            let hub = self.hub.as_ref();
-            // A switch can interrupt either roster write. Drain under
-            // lease, without asking the receiver or moving any ref.
-            // Its error waits, as the merges of the other lander do not.
-            let drain = self.drain_followed(&mut slot, &lane.repo, &s.figures).await;
-            if slot.journal.is_some() {
-                self.let_go(&lane.repo, &mut slot).await;
-            }
-            // No question to the receiver and no mark either: both are pushes.
-            let by = follow::By::Followed;
-            let look = follow::look(hub, remotes, &file, &lane.repo, by, &self.mended);
-            Box::pin(look).await?;
-            drain?;
-            return Ok((false, None));
+            return self.round_followed(lane, &r, &s, &file).await;
         }
         if !lane.served {
             follow::end(self.hub.as_ref(), &lane.repo).await?;
             lane.served = true;
         }
         (lane.batch, lane.flow_destination) = Batch::for_repo(rules, &lane.repo, &s)?;
-        let mut trouble = None;
-        lane.stuck = None;
-        lane.unread = false;
-        lane.gate_records.lock().expect("recorded").clear();
-        let (mut asks, refusing, stated, pinned_gate) = {
-            {
-                let mut slot = r.slot.lock().await;
-                // A changed lease length needs another lease.
-                if slot.journal.is_some() && slot.lease_seconds != s.figures.lease_seconds {
-                    self.let_go(&lane.repo, &mut slot).await;
-                }
-            }
-            let mut slot = match self.free_slot(&r, &lane.repo, &s.figures).await {
-                Ok(slot) => slot,
-                Err(e) => {
-                    return Err(
-                        renewable(&lane.repo, remotes, e, s.figures.receiver_error_chars).await,
-                    );
-                }
-            };
-            let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
-            let show = |j: &Journal| self.show_count(&lane.repo, j);
-            let settled = self.settle(journal, remotes, show).await;
-            self.show_count(&lane.repo, journal);
-            let unsettled = settled.is_err();
-            let stated = match settled {
-                Ok(()) => match journal.state_owed().await {
-                    Ok(owed) => {
-                        trouble = owed;
-                        journal.state_refusal().await
-                    }
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            };
-            if !unsettled
-                && (!journal.ahead().rows.is_empty() || !journal.ahead().retired.is_empty())
-            {
-                let discard =
-                    journal.queue().asks().is_empty() || !s.compile_ahead.contains_key(&lane.repo);
-                self.clean_ahead(journal, &s.figures, discard).await?;
-            }
-            let queue = journal.queue();
-            let word = |a: &LandAsk| Some((a.request.clone(), queue.word(&a.request)?));
-            lane.words = queue.asks().iter().filter_map(word).collect();
-            let life = |a: &LandAsk| Some((a.request.clone(), queue.life(&a.request)?));
-            lane.lives = queue.asks().iter().filter_map(life).collect();
-            lane.gates = journal.gates().to_vec();
-            lane.sent = journal.sent().to_vec();
-            lane.train_tip = journal.train_gate().map(|g| g.tip().merge.clone());
-            // Each with its place, which one that is over still counts for.
-            let of = queue.asks().len();
-            let all = queue.asks().iter().cloned().enumerate();
-            let mut asks: Vec<_> = all.map(|(i, ask)| (ask, (i + 1, of))).collect();
-            let refusing = journal.refusing().cloned();
-            match stated {
-                Ok(()) => {}
-                // Its event cannot be stated. It is over all the same, and
-                // holds up no other ask. A push that is not settled does.
-                Err(e) if refusing.is_some() && !unsettled && !lease_lost(&e) => {
-                    let said = refusing.as_ref().map(|ask| unstated(ask, &e));
-                    let e = said.unwrap_or(e);
-                    let is_over = |a: &mut (LandAsk, _)| Some(&a.0) == refusing.as_ref();
-                    let over: Vec<_> = asks.extract_if(.., is_over).collect();
-                    let told = self.tell_all(&mut lane.told, &lane.words, lane.batch, &over, &e);
-                    if let Err(untold) = told.await {
-                        let why = redact(&untold.to_string());
-                        tracing::warn!(repo = lane.repo, %why, "status not sent");
-                    }
-                    trouble = Some(format!("{e:#}"));
-                }
-                Err(mut e) => {
-                    // A push that is not settled holds up every ask.
-                    let waits = journal.outstanding() && !lease_lost(&e);
-                    if waits {
-                        if let Ok(now) = remotes.identity().await {
-                            e = journal.stuck(&e, &now).into();
-                        }
-                        let told =
-                            self.tell_all(&mut lane.told, &lane.words, lane.batch, &asks, &e);
-                        if let Err(untold) = told.await {
-                            let why = redact(&untold.to_string());
-                            tracing::warn!(repo = lane.repo, %why, "status not sent");
-                        }
-                    }
-                    self.let_go(&lane.repo, &mut slot).await;
-                    drop(slot);
-                    let own = Own {
-                        train_tip: lane.train_tip.as_deref(),
-                        sent: &lane.sent,
-                    };
-                    // It can take long. A head pushed meanwhile is noted all the
-                    // same, or its evidence would not count afterwards.
-                    if waits
-                        && let Err(unseen) = self
-                            .see(
-                                &mut lane.visits,
-                                &lane.repo,
-                                remotes,
-                                &asks,
-                                own,
-                                &mut BTreeSet::new(),
-                                &BTreeSet::new(),
-                                None,
-                            )
-                            .await
-                    {
-                        let why = redact(&format!("{unseen:#}"));
-                        tracing::warn!(repo = lane.repo, %why, "visits not known");
-                    }
-                    // A person can land by hand because of this very push.
-                    if waits && let Err(unread) = self.by_hand(&lane.repo, remotes, &file).await {
-                        let merge = format!("{UNRECORDED}: {unread:#}");
-                        e = anyhow::Error::msg(beside(&format!("{e:#}"), &merge));
-                    }
-                    return Err(e);
-                }
-            }
-            // Before any new attempt: no push of an earlier holder can still
-            // arrive. A forge without a receiver keeps its refs.
-            if !asks.is_empty() && !(slot.fenced && lane.mark.is_some()) {
-                // Known before a mark and a status of each round are spent on it.
-                let stuck = match &slot.journal {
-                    Some(journal) => journal.blocks(remotes).await,
-                    None => None,
-                };
-                lane.stuck = stuck.as_ref().map(Stuck::to_string);
-                let mark = match stuck {
-                    Some(stuck) => Err(stuck.into()),
-                    None => remotes.advance_mark().await,
-                };
-                match mark {
-                    Ok(mark) => {
-                        lane.mark = Some(mark);
-                        slot.fenced = true;
-                    }
-                    // No attempt without a fence: see `consider`.
-                    Err(e) => {
-                        lane.mark = None;
-                        trouble.get_or_insert(match &lane.stuck {
-                            Some(stuck) => stuck.clone(),
-                            None => format!("no new mark on the forge: {e:#}"),
-                        });
-                    }
-                }
-            }
-            let stated = slot.journal.as_ref().and_then(Journal::stated);
-            let pinned_gate = slot.journal.as_ref().and_then(Journal::train_gate).cloned();
-            (asks, refusing, stated, pinned_gate)
-        };
-        // The landing is stated by now, and a drop can be taken meanwhile.
-        if let Some(done) = stated.filter(|(merge, _)| lane.mirrored.as_ref() != Some(merge)) {
-            lane.owed = Some(done);
-        }
-        let mut behind = None;
-        if let Some((merge, primary)) = lane.owed.clone() {
-            let brought = remotes.mirror_main(&merge, &primary).await;
-            match brought {
-                Ok(()) => (lane.owed, lane.mirrored) = (None, Some(merge)),
-                Err(e) => {
-                    behind = Some(format!("the second host lacks the last landing: {e:#}"));
-                }
-            }
-        }
+        let Prepared {
+            mut asks,
+            refusing,
+            pinned_gate,
+            mut trouble,
+            behind,
+        } = self.round_prepare(lane, &r, &s, &file).await?;
         let open = asks.iter().map(|(ask, _)| ask).chain(&refusing);
         let open: BTreeSet<_> = open.map(|a| a.request.clone()).collect();
         let open = |request: &String| open.contains(request);
@@ -509,6 +350,7 @@ impl Lander {
             pulls
         });
         // Before any landing of this round, so that the events keep the order of `main`.
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         let (more, unrecorded) = match self.by_hand(&lane.repo, remotes, &file).await {
             Ok(more) => (more, None),
             Err(e) => {
@@ -523,7 +365,8 @@ impl Lander {
             && file.is_ok()
         {
             let scope = |pr| pinned_pulls.as_ref().is_none_or(|set| set.contains(&pr));
-            Box::pin(self.check_main(lane, &r, &s, &mut asks, &mut conflicts, scope)).await?;
+            self.check_main(lane, &r, &s, &mut asks, &mut conflicts, scope)
+                .await?;
         }
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         let mut refused_visits = BTreeSet::new();
@@ -612,78 +455,416 @@ impl Lander {
                 trouble.is_none() && unrecorded.is_none(),
                 "cannot form a train while settlement or merge recording is incomplete"
             );
-            // Set the deletion fence before a train can reuse a staged ref.
-            self.bases(lane, &r, 1).await?;
-            if live {
-                lane.train = Some(train::Train::live(lane.batch));
-            }
-            let formation = pinned_gate
-                .filter(|_| !lane.flow_destination)
-                .map_or(train::Formation::All, train::Formation::Pinned);
-            let form = self.form_train(lane, &r, &s, &asks, &refused_visits, formation);
-            let mut result = form.await;
-            // Once the pinned gate has had its decision, waiting work can
-            // receive its usual visit checks and train statuses.
-            if result.is_ok()
-                && let Some(pinned) = &pinned_pulls
-                && lane
-                    .train
-                    .as_ref()
-                    .is_some_and(train::Train::can_judge_later)
-            {
-                let scope = |pr| !pinned.contains(&pr);
-                result =
-                    Box::pin(self.check_main(lane, &r, &s, &mut asks, &mut conflicts, scope)).await;
-                let remotes = lane.remotes.as_ref().context("no Git remotes")?;
-                let own = Own {
-                    train_tip: lane.train_tip.as_deref(),
-                    sent: &lane.sent,
-                };
-                if result.is_ok() {
-                    result = self
-                        .see(
-                            &mut lane.visits,
-                            &lane.repo,
-                            remotes,
-                            &asks,
-                            own,
-                            &mut refused_visits,
-                            &conflicts,
-                            None,
-                        )
-                        .await;
-                }
-                if result.is_ok() && asks.iter().any(|(ask, _)| !pinned.contains(&ask.pr)) {
-                    lane.train.as_mut().expect("train").start_formation();
-                    let form = self.form_train(
-                        lane,
-                        &r,
-                        &s,
-                        &asks,
-                        &refused_visits,
-                        train::Formation::Later,
-                    );
-                    result = form.await;
-                }
-            }
-            let alarm = lane.train.as_mut().and_then(|t| t.alarm.take());
-            let held = lane.train.as_mut().and_then(|t| t.held.take());
-            let again = live && lane.train.take().is_some_and(|t| t.passed || t.again);
-            result?;
-            if live && !again {
-                self.save_held(&lane.repo, &r, &s, held).await?;
-            }
-            let trouble = match (alarm, behind) {
-                (Some(why), Some(behind)) => Some(beside(&why, &behind)),
-                (why, behind) => why.or(behind),
-            };
-            return Ok((again || more || lane.unread, trouble));
+            return self
+                .round_train(
+                    lane,
+                    &r,
+                    &s,
+                    &mut asks,
+                    &mut conflicts,
+                    &mut refused_visits,
+                    pinned_gate,
+                    pinned_pulls.as_ref(),
+                    live,
+                    more,
+                    behind,
+                )
+                .await;
         }
         ensure!(lane.train_tip.is_none(), "a train still owns the gate");
-        self.bases(lane, &r, s.figures.stack_ahead).await?;
-        self.flush_pending_gates(lane, &r, &s).await?;
-        let asks = self.in_order(lane, &r, &s, asks).await?;
+        self.round_individual(
+            lane, &r, &s, asks, more, trouble, unseen, behind, unrecorded,
+        )
+        .await
+    }
+
+    #[inline(never)]
+    fn round_followed<'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        r: &'f Repo,
+        s: &'f Settings,
+        file: &'f Value,
+    ) -> futures::future::BoxFuture<'f, Result<(bool, Option<String>)>> {
+        Box::pin(self.round_followed_inner(lane, r, s, file))
+    }
+
+    async fn round_followed_inner(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        file: &Value,
+    ) -> Result<(bool, Option<String>)> {
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        lane.served = false;
+        // Held during the look, so that no merge event is set aside in the middle of it.
+        let mut slot = r.slot.lock().await;
+        let hub = self.hub.as_ref();
+        // A switch can interrupt either roster write. Drain under
+        // lease, without asking the receiver or moving any ref.
+        // Its error waits, as the merges of the other lander do not.
+        let drain = self.drain_followed(&mut slot, &lane.repo, &s.figures).await;
+        if slot.journal.is_some() {
+            self.let_go(&lane.repo, &mut slot).await;
+        }
+        // No question to the receiver and no mark either: both are pushes.
+        let by = follow::By::Followed;
+        let look = follow::look(hub, remotes, file, &lane.repo, by, &self.mended);
+        Box::pin(look).await?;
+        drain?;
+        Ok((false, None))
+    }
+
+    #[inline(never)]
+    fn round_prepare<'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        r: &'f Repo,
+        s: &'f Settings,
+        file: &'f Result<Value>,
+    ) -> futures::future::BoxFuture<'f, Result<Prepared>> {
+        Box::pin(self.round_prepare_inner(lane, r, s, file))
+    }
+
+    async fn round_prepare_inner(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        file: &Result<Value>,
+    ) -> Result<Prepared> {
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        let mut trouble = None;
+        lane.stuck = None;
+        lane.unread = false;
+        lane.gate_records.lock().expect("recorded").clear();
+        let (asks, refusing, stated, pinned_gate, stop) = {
+            {
+                let mut slot = r.slot.lock().await;
+                // A changed lease length needs another lease.
+                if slot.journal.is_some() && slot.lease_seconds != s.figures.lease_seconds {
+                    self.let_go(&lane.repo, &mut slot).await;
+                }
+            }
+            let mut slot = match self.free_slot(r, &lane.repo, &s.figures).await {
+                Ok(slot) => slot,
+                Err(e) => {
+                    return Err(
+                        renewable(&lane.repo, remotes, e, s.figures.receiver_error_chars).await,
+                    );
+                }
+            };
+            let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+            let show = |j: &Journal| self.show_count(&lane.repo, j);
+            let settled = self.settle(journal, remotes, show).await;
+            self.show_count(&lane.repo, journal);
+            let unsettled = settled.is_err();
+            let stated = match settled {
+                Ok(()) => match journal.state_owed().await {
+                    Ok(owed) => {
+                        trouble = owed;
+                        journal.state_refusal().await
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
+            let entry = s.compile_ahead.get(&lane.repo);
+            let stop = journal
+                .ahead()
+                .stop(entry)
+                .map(crate::ahead::Stopped::alarm);
+            if !unsettled {
+                if stop.is_none() && journal.ahead().stopped.is_some() {
+                    let mut book = journal.ahead().clone();
+                    book.stopped = None;
+                    journal.save_ahead(&book).await?;
+                }
+                if !journal.ahead().rows.is_empty() || !journal.ahead().retired.is_empty() {
+                    let discard =
+                        journal.queue().asks().is_empty() || entry.is_none() || stop.is_some();
+                    self.clean_ahead(journal, &s.figures, discard).await?;
+                }
+            }
+            let queue = journal.queue();
+            let word = |a: &LandAsk| Some((a.request.clone(), queue.word(&a.request)?));
+            lane.words = queue.asks().iter().filter_map(word).collect();
+            let life = |a: &LandAsk| Some((a.request.clone(), queue.life(&a.request)?));
+            lane.lives = queue.asks().iter().filter_map(life).collect();
+            lane.gates = journal.gates().to_vec();
+            lane.sent = journal.sent().to_vec();
+            lane.train_tip = journal.train_gate().map(|g| g.tip().merge.clone());
+            // Each with its place, which one that is over still counts for.
+            let of = queue.asks().len();
+            let all = queue.asks().iter().cloned().enumerate();
+            let mut asks: Vec<_> = all.map(|(i, ask)| (ask, (i + 1, of))).collect();
+            let refusing = journal.refusing().cloned();
+            match stated {
+                Ok(()) => {}
+                // Its event cannot be stated. It is over all the same, and
+                // holds up no other ask. A push that is not settled does.
+                Err(e) if refusing.is_some() && !unsettled && !lease_lost(&e) => {
+                    let said = refusing.as_ref().map(|ask| unstated(ask, &e));
+                    let e = said.unwrap_or(e);
+                    let is_over = |a: &mut (LandAsk, _)| Some(&a.0) == refusing.as_ref();
+                    let over: Vec<_> = asks.extract_if(.., is_over).collect();
+                    let told = self.tell_all(&mut lane.told, &lane.words, lane.batch, &over, &e);
+                    if let Err(untold) = told.await {
+                        let why = redact(&untold.to_string());
+                        tracing::warn!(repo = lane.repo, %why, "status not sent");
+                    }
+                    trouble = Some(format!("{e:#}"));
+                }
+                Err(mut e) => {
+                    // A push that is not settled holds up every ask.
+                    let waits = journal.outstanding() && !lease_lost(&e);
+                    if waits {
+                        if let Ok(now) = remotes.identity().await {
+                            e = journal.stuck(&e, &now).into();
+                        }
+                        let told =
+                            self.tell_all(&mut lane.told, &lane.words, lane.batch, &asks, &e);
+                        if let Err(untold) = told.await {
+                            let why = redact(&untold.to_string());
+                            tracing::warn!(repo = lane.repo, %why, "status not sent");
+                        }
+                    }
+                    self.let_go(&lane.repo, &mut slot).await;
+                    drop(slot);
+                    let own = Own {
+                        train_tip: lane.train_tip.as_deref(),
+                        sent: &lane.sent,
+                    };
+                    // It can take long. A head pushed meanwhile is noted all the
+                    // same, or its evidence would not count afterwards.
+                    if waits
+                        && let Err(unseen) = self
+                            .see(
+                                &mut lane.visits,
+                                &lane.repo,
+                                remotes,
+                                &asks,
+                                own,
+                                &mut BTreeSet::new(),
+                                &BTreeSet::new(),
+                                None,
+                            )
+                            .await
+                    {
+                        let why = redact(&format!("{unseen:#}"));
+                        tracing::warn!(repo = lane.repo, %why, "visits not known");
+                    }
+                    // A person can land by hand because of this very push.
+                    if waits && let Err(unread) = self.by_hand(&lane.repo, remotes, file).await {
+                        let merge = format!("{UNRECORDED}: {unread:#}");
+                        e = anyhow::Error::msg(beside(&format!("{e:#}"), &merge));
+                    }
+                    return Err(e);
+                }
+            }
+            // Before any new attempt: no push of an earlier holder can still
+            // arrive. A forge without a receiver keeps its refs.
+            if !asks.is_empty() && !(slot.fenced && lane.mark.is_some()) {
+                // Known before a mark and a status of each round are spent on it.
+                let stuck = match &slot.journal {
+                    Some(journal) => journal.blocks(remotes).await,
+                    None => None,
+                };
+                lane.stuck = stuck.as_ref().map(Stuck::to_string);
+                let mark = match stuck {
+                    Some(stuck) => Err(stuck.into()),
+                    None => remotes.advance_mark().await,
+                };
+                match mark {
+                    Ok(mark) => {
+                        lane.mark = Some(mark);
+                        slot.fenced = true;
+                    }
+                    // No attempt without a fence: see `consider`.
+                    Err(e) => {
+                        lane.mark = None;
+                        trouble.get_or_insert(match &lane.stuck {
+                            Some(stuck) => stuck.clone(),
+                            None => format!("no new mark on the forge: {e:#}"),
+                        });
+                    }
+                }
+            }
+            let stated = slot.journal.as_ref().and_then(Journal::stated);
+            let pinned_gate = slot.journal.as_ref().and_then(Journal::train_gate).cloned();
+            (asks, refusing, stated, pinned_gate, stop)
+        };
+        // The landing is stated by now, and a drop can be taken meanwhile.
+        if let Some(done) = stated.filter(|(merge, _)| lane.mirrored.as_ref() != Some(merge)) {
+            lane.owed = Some(done);
+        }
+        let mut behind = None;
+        if let Some((merge, primary)) = lane.owed.clone() {
+            let brought = remotes.mirror_main(&merge, &primary).await;
+            match brought {
+                Ok(()) => (lane.owed, lane.mirrored) = (None, Some(merge)),
+                Err(e) => {
+                    behind = Some(format!("the second host lacks the last landing: {e:#}"));
+                }
+            }
+        }
+        lane.ahead_stop = stop;
+        Ok(Prepared {
+            asks,
+            refusing,
+            pinned_gate,
+            trouble,
+            behind,
+        })
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn round_train<'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        r: &'f Repo,
+        s: &'f Settings,
+        asks: &'f mut Vec<(LandAsk, (usize, usize))>,
+        conflicts: &'f mut BTreeSet<u64>,
+        refused_visits: &'f mut BTreeSet<u64>,
+        pinned_gate: Option<&'f TrainGate>,
+        pinned_pulls: Option<&'f BTreeSet<u64>>,
+        live: bool,
+        more: bool,
+        behind: Option<String>,
+    ) -> futures::future::BoxFuture<'f, Result<(bool, Option<String>)>> {
+        Box::pin(self.round_train_inner(
+            lane,
+            r,
+            s,
+            asks,
+            conflicts,
+            refused_visits,
+            pinned_gate,
+            pinned_pulls,
+            live,
+            more,
+            behind,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn round_train_inner(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        asks: &mut Vec<(LandAsk, (usize, usize))>,
+        conflicts: &mut BTreeSet<u64>,
+        refused_visits: &mut BTreeSet<u64>,
+        pinned_gate: Option<&TrainGate>,
+        pinned_pulls: Option<&BTreeSet<u64>>,
+        live: bool,
+        more: bool,
+        behind: Option<String>,
+    ) -> Result<(bool, Option<String>)> {
+        // Set the deletion fence before a train can reuse a staged ref.
+        self.bases(lane, r, 1).await?;
+        if live {
+            lane.train = Some(train::Train::live(lane.batch));
+        }
+        let formation = pinned_gate
+            .filter(|_| !lane.flow_destination)
+            .map_or(train::Formation::All, train::Formation::Pinned);
+        let form = self.form_train(lane, r, s, asks, refused_visits, formation);
+        let mut result = form.await;
+        // Once the pinned gate has had its decision, waiting work can
+        // receive its usual visit checks and train statuses.
+        if result.is_ok()
+            && let Some(pinned) = pinned_pulls
+            && lane
+                .train
+                .as_ref()
+                .is_some_and(train::Train::can_judge_later)
+        {
+            let scope = |pr| !pinned.contains(&pr);
+            result = self.check_main(lane, r, s, asks, conflicts, scope).await;
+            let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+            let own = Own {
+                train_tip: lane.train_tip.as_deref(),
+                sent: &lane.sent,
+            };
+            if result.is_ok() {
+                result = self
+                    .see(
+                        &mut lane.visits,
+                        &lane.repo,
+                        remotes,
+                        asks,
+                        own,
+                        refused_visits,
+                        conflicts,
+                        None,
+                    )
+                    .await;
+            }
+            if result.is_ok() && asks.iter().any(|(ask, _)| !pinned.contains(&ask.pr)) {
+                lane.train.as_mut().expect("train").start_formation();
+                let form =
+                    self.form_train(lane, r, s, asks, refused_visits, train::Formation::Later);
+                result = form.await;
+            }
+        }
+        let alarm = lane.train.as_mut().and_then(|t| t.alarm.take());
+        let held = lane.train.as_mut().and_then(|t| t.held.take());
+        let again = live && lane.train.take().is_some_and(|t| t.passed || t.again);
+        result?;
+        if live && !again {
+            self.save_held(&lane.repo, r, s, held).await?;
+        }
+        let trouble = match (alarm, behind) {
+            (Some(why), Some(behind)) => Some(beside(&why, &behind)),
+            (why, behind) => why.or(behind),
+        };
+        Ok((again || more || lane.unread, trouble))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn round_individual<'f>(
+        &'f self,
+        lane: &'f mut Lane,
+        r: &'f Repo,
+        s: &'f Settings,
+        asks: Vec<(LandAsk, (usize, usize))>,
+        more: bool,
+        trouble: Option<String>,
+        unseen: Result<()>,
+        behind: Option<String>,
+        unrecorded: Option<String>,
+    ) -> futures::future::BoxFuture<'f, Result<(bool, Option<String>)>> {
+        Box::pin(
+            self.round_individual_inner(
+                lane, r, s, asks, more, trouble, unseen, behind, unrecorded,
+            ),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn round_individual_inner(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        asks: Vec<(LandAsk, (usize, usize))>,
+        more: bool,
+        mut trouble: Option<String>,
+        unseen: Result<()>,
+        behind: Option<String>,
+        unrecorded: Option<String>,
+    ) -> Result<(bool, Option<String>)> {
+        self.bases(lane, r, s.figures.stack_ahead).await?;
+        self.flush_pending_gates(lane, r, s).await?;
+        let asks = self.in_order(lane, r, s, asks).await?;
         lane.stack = Stack::new(s.figures.stack_ahead);
+        lane.stack_libs_main = None;
         let prs = asks
             .iter()
             .map(|(ask, _)| (ask.request.clone(), ask.pr))
@@ -700,8 +881,8 @@ impl Lander {
             open: Vec::new(),
         };
         for (ask, place) in &asks {
-            self.keep_lease(&lane.repo, &r, &s).await?;
-            match Box::pin(self.consider(lane, &r, &s, ask, *place, &mut ahead)).await {
+            self.keep_lease(&lane.repo, r, s).await?;
+            match Box::pin(self.consider(lane, r, s, ask, *place, &mut ahead)).await {
                 Ok(Next::Waits) => {}
                 Ok(Next::Again) => return Ok((true, None)),
                 Err(e) => {
@@ -711,7 +892,7 @@ impl Lander {
             }
         }
         let wide_begun = ahead.wide_begun.len();
-        match Box::pin(self.ask_gates(lane, &r, &s, ahead.open, wide_begun)).await {
+        match Box::pin(self.ask_gates(lane, r, s, ahead.open, wide_begun)).await {
             // Each status is to name the build that was asked for.
             Ok(true) => return Ok((true, None)),
             Ok(false) => {}
@@ -750,14 +931,14 @@ impl Lander {
         };
         // The asks wait for it, whatever else is wrong. Each round reads on, so this ends.
         if again || lane.unread {
-            self.note(&lane.repo, trouble.clone());
+            self.note(&lane.repo, lane.with_stop(trouble.clone()));
             return (true, trouble);
         }
         // After an error the rest is read at the next look.
         let more = more && trouble.is_none();
         if more {
             // `keep` runs the next round at once and does not say that this one was well.
-            self.note(&lane.repo, None);
+            self.note(&lane.repo, lane.with_stop(None));
         }
         (more, trouble)
     }
@@ -971,7 +1152,8 @@ impl Lander {
                 live.insert((*request).to_owned());
             }
         }
-        let order = stack::order(&requests, &lane.gates, &live, &lane.changes);
+        let lib_users = crate::libs::read_users_for_past(ws, &[&main]).await;
+        let order = stack::order_with(&requests, &lane.gates, &live, &lane.changes, &lib_users);
         Ok(order.into_iter().map(|at| asks[at].clone()).collect())
     }
 

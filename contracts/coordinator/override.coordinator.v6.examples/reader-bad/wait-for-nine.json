@@ -1,0 +1,50 @@
+{
+  "env": {
+    "id": "ov-20270101-8001-v6",
+    "kind": "req.coordinator.override",
+    "v": 6,
+    "time": "20270101T140000Z",
+    "sender": "operator",
+    "until": "20270101T140500Z",
+    "reply": "_INBOX.operator.ov-20270101-8001-v6"
+  },
+  "body": {
+    "way": "wait",
+    "item": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "value": {
+      "waits_for": [
+        {
+          "thread": "q-00000001"
+        },
+        {
+          "thread": "q-00000002"
+        },
+        {
+          "thread": "q-00000003"
+        },
+        {
+          "thread": "q-00000004"
+        },
+        {
+          "thread": "q-00000005"
+        },
+        {
+          "thread": "q-00000006"
+        },
+        {
+          "thread": "q-00000007"
+        },
+        {
+          "thread": "q-00000008"
+        },
+        {
+          "thread": "q-00000009"
+        }
+      ]
+    },
+    "reason": "The build account has to be signed in first"
+  }
+}

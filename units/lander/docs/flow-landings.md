@@ -109,7 +109,8 @@ push and report refusals on line 9 of each active train member.
 
 ## Scoped landing marks
 
-With `[lander] write_scoped = true` a landing by the default rules names the
+With `[lander] write_scoped = true`, or the rule `lander.write_scoped`, which goes
+before it, a landing by the default rules names the
 task of each member, so that the receiver can tell later events of other tasks
 (#6850, "Scoped landing marks" in `contracts/README.md`):
 
@@ -155,7 +156,8 @@ Order of the rollout, as the lander cannot check the first two steps:
 2. Both slots of the lander run this reader. Keep `write_scoped` off until a run
    against the real receiver under turn traffic has passed and its result is
    recorded on #7138.
-3. Set `write_scoped = true` on every holder. It counts from the next look.
+3. Set the rule `lander.write_scoped` to true, or `write_scoped = true` on every
+   holder. It counts from the next look.
 4. For v9 deploy the receiver (#7776), the access window (#7811) and this lander in
    both slots. `write_scoped` can stay on. Keep the repository out of
    `write_v9_repositories` until a run of v9 against the real receiver has passed
@@ -167,6 +169,6 @@ Where the rules set `lander.group_proof` of a listed repository to `compile`, or
 `lander.train_repositories` to false, a group of one keeps v1, as the receiver would
 refuse its v9 mark.
 
-To roll back set `write_scoped` to false first, or empty `write_v9_repositories` for
+To roll back set the rule `lander.write_scoped` to false first, or empty `write_v9_repositories` for
 v9 alone. Keep the readers while a saved attempt or a reachable mark can name v6, v7
 or v9: an older lander cannot settle one.

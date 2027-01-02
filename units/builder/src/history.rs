@@ -4,9 +4,9 @@ use anyhow::Result;
 /// A log of the commits whose change of a path counts on main.
 const LOG: [&str; 3] = ["log", "--first-parent", "-m"];
 
-/// The last commit of `rev`'s first parents that changed `dir`. For a unit, a commit
-/// of the kit that only refreshed the unit's lock does not count: its landing builds
-/// no artifact, so a release would wait for one for good (hgl-ai#2689).
+/// The last commit of `rev`'s first parents that changed `dir`. For a unit or shared
+/// library, a commit of the kit that only refreshed its lock does not count: its landing
+/// builds no artifact, so a release would wait for one for good (hgl-ai#2689).
 pub(crate) fn version_at(
     dir: &str,
     rev: &str,
@@ -15,7 +15,7 @@ pub(crate) fn version_at(
     let last = |of: &[&str]| git(&[&LOG[..], &["--format=%H", "-1", rev, "--"], of].concat());
     let version = last(&[dir])?;
     crate::check_head(&version)?;
-    if !dir.starts_with("units/") {
+    if !dir.starts_with("units/") && !crate::unit::is_lib_dir(dir) {
         return Ok(version);
     }
     let lock = format!("{dir}/Cargo.lock");
@@ -92,6 +92,28 @@ mod tests {
 
     const KIT: &str = "9b2e47d05c8f13a6e4d7b0925f6c1a38e07d4b52";
 
+    fn log_commits(commits: &[&[&str]], args: &[&str]) -> Result<String> {
+        let split = args.iter().position(|a| *a == "--").unwrap();
+        let (options, paths) = args.split_at(split);
+        let until = options.last().unwrap().strip_suffix("..main");
+        let hits = commits.iter().enumerate().filter(|(_, files)| {
+            files.iter().any(|file| {
+                let under = |p: &&str| file.starts_with(*p);
+                let out = |p: &&str| p.strip_prefix(":(exclude)") == Some(*file);
+                paths[1..].iter().any(under) && !paths[1..].iter().any(out)
+            })
+        });
+        let hits = hits
+            .map(|(at, _)| format!("{at:040x}"))
+            .take_while(|hit| Some(hit.as_str()) != until);
+        let most = if options.contains(&"-1") {
+            1
+        } else {
+            usize::MAX
+        };
+        Ok(hits.take(most).collect::<Vec<_>>().join("\n"))
+    }
+
     /// hgl-ai#8350: a landing of the kit that only refreshed the unit's lock has no artifact.
     #[test]
     fn the_versions_of_a_unit_are_the_commits_that_build_an_artifact() {
@@ -107,35 +129,26 @@ mod tests {
             (&[&["kit/a"]], &[]),
         ];
         for (commits, versions_of) in cases {
-            let id = |at: usize| format!("{at:040x}");
-            let git = |args: &[&str]| {
-                let split = args.iter().position(|a| *a == "--").unwrap();
-                let (options, paths) = args.split_at(split);
-                let until = options.last().unwrap().strip_suffix("..main");
-                let hits = commits.iter().enumerate().filter(|(_, files)| {
-                    files.iter().any(|file| {
-                        let under = |p: &&str| file.starts_with(*p);
-                        let out = |p: &&str| p.strip_prefix(":(exclude)") == Some(*file);
-                        paths[1..].iter().any(under) && !paths[1..].iter().any(out)
-                    })
-                });
-                let hits = hits.map(|(at, _)| id(at));
-                let hits = hits.take_while(|hit| Some(hit.as_str()) != until);
-                let most = if options.contains(&"-1") {
-                    1
-                } else {
-                    usize::MAX
-                };
-                Ok(hits.take(most).collect::<Vec<_>>().join("\n"))
-            };
+            let git = |args: &[&str]| log_commits(commits, args);
             let found = versions("units/checks", "main", git).unwrap();
-            let wanted: Vec<_> = versions_of.iter().map(|at| id(*at)).collect();
+            let wanted: Vec<_> = versions_of.iter().map(|at| format!("{at:040x}")).collect();
             assert_eq!(found, wanted, "{commits:?}");
             if let Some(newest) = found.first() {
                 let at = version_at("units/checks", "main", git).unwrap();
                 assert_eq!(&at, newest, "{commits:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_library_version_skips_kit_only_lock_refreshes() {
+        const LOCK: &str = "libs/recipe/Cargo.lock";
+        const OWN: &str = "libs/recipe/src/lib.rs";
+        let commits: [&[&str]; 3] = [&["kit/a", LOCK], &["kit/a"], &[OWN]];
+        let git = |args: &[&str]| log_commits(&commits, args);
+        let expected = format!("{:040x}", 2);
+        assert_eq!(version_at("libs/recipe", "main", git).unwrap(), expected);
+        assert_eq!(versions("libs/recipe", "main", git).unwrap(), [expected]);
     }
 
     #[test]

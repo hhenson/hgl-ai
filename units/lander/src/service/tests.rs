@@ -623,6 +623,39 @@ async fn following_clears_stale_health_before_waiting_for_a_held_train() -> Resu
     Ok(())
 }
 
+/// A stop of compiling ahead can last for long, while ordinary gates run.
+#[tokio::test(start_paused = true)]
+async fn a_stop_of_compiling_ahead_is_shown_and_changes_no_wait() -> Result<()> {
+    let roll = Roll::begin().await?;
+    let demo = roll.new.repo("demo");
+    let mut news = demo.news.subscribe();
+    let mut warned = BTreeSet::new();
+    let mut lane = Lane::new("demo".into());
+    let shown = || roll.new.trouble.lock().unwrap().get("demo").cloned();
+    let mut waits = Vec::new();
+    for stop in [None, Some("compiling ahead has stopped")] {
+        lane.ahead_stop = stop.map(String::from);
+        for why in [None, Some("no new mark")] {
+            let round = Ok((false, why.map(String::from)));
+            let next = roll
+                .new
+                .after_round(&mut lane, &mut warned, &mut news, round)
+                .await;
+            waits.push(next.unwrap());
+            let all = shown().unwrap_or_default();
+            assert!([stop, why].into_iter().flatten().all(|w| all.contains(w)));
+        }
+        // More to read at once: the stop is neither a trouble of the round nor forgotten.
+        let round = roll
+            .new
+            .finish_round(&lane, false, true, None, Ok(()), None, None);
+        assert_eq!((round, shown()), ((true, None), stop.map(String::from)));
+    }
+    assert_ne!(waits[0], waits[1]);
+    assert_eq!(waits[..2], waits[2..]);
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failure_during_the_stop_is_told_after_the_release() -> Result<()> {
     let roll = Roll::begin().await?;
