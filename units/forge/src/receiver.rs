@@ -23,6 +23,7 @@ mod facts;
 mod flow;
 mod hold;
 pub mod hub;
+mod index;
 mod record;
 mod report;
 mod train;
@@ -72,6 +73,14 @@ pub struct Config {
     /// The repositories where a rules landing requires a v4 proof.
     #[serde(default)]
     unit_train_repositories: Vec<String>,
+    /// Protected lander defaults for compile trains. Live rules take precedence.
+    /// setting: empty | file | receiver: independent push verification
+    #[serde(default)]
+    train_repositories: Vec<String>,
+    /// Protected proof for the groups of a repository: `compile` or `full`.
+    /// setting: empty | file | receiver: independent push verification
+    #[serde(default)]
+    group_proof: std::collections::BTreeMap<String, String>,
     /// The repositories where a repository train of one may land with a v9 mark.
     #[serde(default)]
     repository_train_repositories: Vec<String>,
@@ -140,6 +149,22 @@ impl Config {
             &cfg.answer_wait,
         ] {
             wait(figure)?;
+        }
+        let mut named = std::collections::BTreeSet::new();
+        for name in &cfg.train_repositories {
+            ensure!(
+                hgl_ai_kit::hub::is_repo(name) && named.insert(name.to_ascii_lowercase()),
+                "invalid or repeated train repository"
+            );
+        }
+        named.clear();
+        for (name, proof) in &cfg.group_proof {
+            ensure!(
+                hgl_ai_kit::hub::is_repo(name)
+                    && named.insert(name.to_ascii_lowercase())
+                    && matches!(proof.as_str(), "compile" | "full"),
+                "invalid group proof default"
+            );
         }
         for (kind, names) in [
             ("unit", &cfg.unit_train_repositories),

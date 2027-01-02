@@ -3959,7 +3959,7 @@ mod relay_tests {
         let (p, handler) = relay("designer");
         let name = handler.doc.lock().await.name.clone();
         p.hub.cut(&name, 0);
-        let (examples, _) = p.contracts.examples("cmd.roles.turn.v2").unwrap();
+        let (examples, _) = p.contracts.examples("cmd.roles.turn.v3").unwrap();
         let send = &examples
             .iter()
             .find(|e| e.file.ends_with("assign.json"))
@@ -5760,7 +5760,7 @@ mod relay_tests {
             if cut {
                 p.hub.cut(&name, 1);
             }
-            let (examples, _) = p.contracts.examples("cmd.roles.turn.v2").unwrap();
+            let (examples, _) = p.contracts.examples("cmd.roles.turn.v3").unwrap();
             let send = &examples
                 .iter()
                 .find(|e| e.file.ends_with("assign.json"))
@@ -5787,7 +5787,7 @@ mod relay_tests {
     #[tokio::test(start_paused = true)]
     async fn a_builder_must_accept_the_requested_build_id_or_refuse() {
         let (p, handler) = relay("designer");
-        let (examples, _) = p.contracts.examples("cmd.roles.turn.v2").unwrap();
+        let (examples, _) = p.contracts.examples("cmd.roles.turn.v3").unwrap();
         let send = &examples
             .iter()
             .find(|e| e.file.ends_with("assign.json"))

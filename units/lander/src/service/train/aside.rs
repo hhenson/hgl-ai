@@ -15,7 +15,11 @@ fn key_of(repo: &str, pr: u64, visit: &str) -> Result<String> {
 
 /// Whether the author or the operator asked for this head again after this place. EVT can have
 /// an event once more at a later place, and that is no new word: the first one counts.
-fn asked_anew(ask: &LandAsk, events: &[Message], after: u64) -> Result<bool> {
+fn asked_anew<M: std::borrow::Borrow<Message>>(
+    ask: &LandAsk,
+    events: &[M],
+    after: u64,
+) -> Result<bool> {
     let target = Target {
         repo: &ask.repo,
         issue: ask.task(),
