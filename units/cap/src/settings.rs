@@ -175,6 +175,7 @@ struct RawCapSettings {
     recheck: String,
     report_every: String,
     slice_wait: String,
+    /// setting: 64 | file | move: host share held-memory publish step #7615
     held_step_mib: u32,
     socket_calls: Option<NonZeroU32>,
     census_limit: Option<String>,
