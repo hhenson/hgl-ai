@@ -1,0 +1,67 @@
+{
+  "repo": "demo",
+  "pr": 40,
+  "issue": 12,
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "serial": 8,
+  "judged": {
+    "through": 102,
+    "rules": 17,
+    "settings": "[github.gate.demo]\nowner_bar = true\nbar = \"architect\"\n",
+    "main": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "answer": "waits",
+  "ask": null,
+  "wrote": ["claude", "gpt"],
+  "minimum_tier": 3,
+  "lines": [
+    {
+      "name": "pull request",
+      "status": "missing",
+      "needed": {"join": true, "land": true},
+      "record": "the designer's read and the head are still needed",
+      "exception": "waived: pull-request by owner",
+      "needs": [
+        "read",
+        {"head": {"why": {"unknown": {"fact": "head", "why": "the forge has not read it"}}}}
+      ]
+    },
+    {
+      "name": "receipt",
+      "status": "missing",
+      "needed": {"join": true, "land": true},
+      "record": "no clean receipt",
+      "needs": [
+        {
+          "review": {
+            "rule": "default",
+            "path": "only",
+            "stage": "first",
+            "role": "review",
+            "last": true,
+            "accepts": {
+              "who": {"family": ["gpt"]},
+              "proof": ["bridge"],
+              "writers_count": false,
+              "wrote": {"known": ["claude", "gpt"]},
+              "family_not": [{"by": "authors", "names": {"known": ["claude", "gpt"]}}],
+              "seat_not": [],
+              "main": "current",
+              "carry": [],
+              "after": [],
+              "after_finding": {"known": null},
+              "early": []
+            },
+            "refused": []
+          }
+        }
+      ]
+    },
+    {"name": "sign-off", "status": "missing", "needed": {"join": true, "land": true}, "record": "architect sign-off is missing", "needs": [{"signoff": {"bar": "architect"}}]},
+    {"name": "findings", "status": "missing", "needed": {"join": true, "land": true}, "record": "a finding is open", "needs": [{"findings": {"seq": 99}}]},
+    {"name": "gate", "status": "missing", "needed": {"join": false, "land": true}, "record": "the gate has not been asked", "needs": [{"gate": {"unit": "contracts", "platform": "linux-x86_64", "state": "open"}}]},
+    {"name": "merges", "status": "unjudged", "needed": {"join": true, "land": true}, "record": "not judged: an earlier prerequisite is unmet", "needs": []},
+    {"name": "holds", "status": "missing", "needed": {"join": true, "land": true}, "record": "an owner question is open", "needs": [{"owner": {"thread": "q-0a1b2c3d"}}]},
+    {"name": "batch", "status": "missing", "needed": {"join": true, "land": false}, "record": "cannot join: no landing ask is in force", "needs": ["ask"]}
+  ]
+}
