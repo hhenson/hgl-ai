@@ -35,12 +35,12 @@ pub(super) fn owed_elsewhere(r: &Value, here: &str) -> bool {
     r["note_owed"] == true && r["published"] != true && r["host"] != here
 }
 
-/// Give the record `r`, which owes a note, to the host `here`: the readers of the note take it
-/// only from the host that the record names. The former host stays in `away` and `moved`, so
-/// that its builder frees what it has of the build. `false`: `here` has the record already.
-pub(super) fn takes_note(h: &dyn Hub, r: &mut Value, here: &str) -> bool {
+/// Give the pending record `r`, which now ends with a note owed, to the host `here`, so its
+/// event, note and record name the builder that ended it. The former host stays in `away` and
+/// `moved`, so that its builder frees what it has of the build.
+pub(super) fn takes_note(h: &dyn Hub, r: &mut Value, here: &str) {
     if r["note_owed"] != true || r["host"] == here {
-        return false;
+        return;
     }
     let from = r["host"].clone();
     absent::moves(h, r, &from, false);
@@ -52,7 +52,6 @@ pub(super) fn takes_note(h: &dyn Hub, r: &mut Value, here: &str) -> bool {
     for k in ["taking_tree", "owner"] {
         r.as_object_mut().unwrap().remove(k);
     }
-    true
 }
 
 fn since(r: &Value) -> Option<Time> {

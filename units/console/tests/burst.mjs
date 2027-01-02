@@ -96,6 +96,27 @@ export const deputy = (more = {}) => ({
   }) },
 });
 
+/** Triage rules, seat status and 16 days of triage passes. The figures are invented. */
+export const triage = (seat = {}) => ({
+  "doc.rules.rules": {
+    repos: ["hgl-ai"],
+    triage: { repos: ["hgl-ai"], new_issues: 50, schedule: "triage" },
+  },
+  "doc.state.seat.control.triage_5f1": {
+    role: "triage",
+    state: "idle",
+    activity: { observed_since: "20261201T000000Z", last_turn_ended_at: "20261223T100000Z" },
+    ...seat,
+  },
+  "doc.usage.seat.control.triage_5f1": { days: range(1, 16).map((n) => ({
+    day: `2026-12-${String(24 - n).padStart(2, "0")}`,
+    for: "triage",
+    model: "model-a",
+    turns: 2,
+    cost: { input_tokens: 80_000, output_tokens: 2_400, cost: 0.6, currency: "USD" },
+  })) },
+});
+
 /** A conversation with one proposal of the deputy, to change a rule. */
 export const proposal = (id, minutes, more = {}) => ({
   [`doc.owner.thread.${id}`]: {

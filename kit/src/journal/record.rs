@@ -45,6 +45,9 @@ pub struct Record {
     pub handed: BTreeMap<String, (String, u64)>,
     /// The work is over: the document goes once its last entry has.
     pub closed: bool,
+    /// The last override `skip` request that popped a held entry, and any aside id it wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<(String, Option<String>)>,
 }
 
 impl Record {

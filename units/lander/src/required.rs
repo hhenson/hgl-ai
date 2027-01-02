@@ -102,8 +102,9 @@ fn passed(code: Option<i32>, said: &Value) -> Result<BTreeSet<String>> {
     }
 }
 
-/// The units of a tree, which have to be those of the owner's rows. A set with
-/// one missing would prove less than the change needs.
+/// Every unit of a tree needs the owner's row: without one the kit's gate would
+/// prove less than the change needs. A row for a unit or library that is not in
+/// the tree only reserves its platforms for later and adds no target.
 #[cfg(test)]
 fn whole(there: &BTreeMap<String, BTreeSet<String>>, rows: &Value) -> Result<()> {
     whole_with_libs(there, &BTreeSet::new(), rows)
@@ -140,17 +141,6 @@ fn whole_with_libs(
     if !unlisted.is_empty() {
         let units = listed(&unlisted);
         return bad(format!("the landing settings have no row for {units}"));
-    }
-    let gone: BTreeSet<_> = rows
-        .difference(&there)
-        .filter(|name| !libs.contains(*name))
-        .cloned()
-        .collect();
-    if !gone.is_empty() {
-        let units = listed(&gone);
-        return bad(format!(
-            "the landing settings have rows for units that are not in the tree: {units}"
-        ));
     }
     Ok(())
 }
@@ -880,10 +870,13 @@ mod tests {
                 .map(|(unit, names)| (unit.to_string(), files(names)))
                 .collect()
         };
-        whole(&tree(&[("cap", &MANIFESTS), ("tree", &MANIFESTS)]), &rows).unwrap();
+        let present = tree(&[("cap", &MANIFESTS), ("tree", &MANIFESTS)]);
+        whole(&present, &rows).unwrap();
+        let mut spare = rows.clone();
+        spare["future"] = row;
+        whole(&present, &spare).unwrap();
         for (units, why) in [
             (tree(&[]), "the tree has none"),
-            (tree(&[("cap", &MANIFESTS)]), "not in the tree: tree"),
             (
                 tree(&[("cap", &MANIFESTS), ("tree", &["unit.toml", "recipe.toml"])]),
                 "units/tree/ has no tests.toml",
@@ -1047,8 +1040,8 @@ mod tests {
             ("tree".into(), set(&MANIFESTS)),
         ]);
         whole_with_libs(&tree, &set(&["recipe"]), &rows).unwrap();
-        // Without `recipe` in `libs/`, it is still flagged as a stale row.
-        assert!(whole_with_libs(&tree, &BTreeSet::new(), &rows).is_err());
+        // A row may also reserve the platforms of a library not in the tree yet.
+        whole_with_libs(&tree, &BTreeSet::new(), &rows).unwrap();
         // Name collision between `units/` and `libs/` is refused.
         let e = whole_with_libs(&tree, &set(&["cap"]), &rows).unwrap_err();
         assert!(e.to_string().contains("share a name"), "{e}");

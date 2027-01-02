@@ -561,8 +561,8 @@ async fn an_overdue_retry_leaves_the_answer_to_another_build() {
     }
 }
 
-/// hgl-ai#8629: the bridge takes a note only from the host that the record and the note name.
-/// So a builder that tells of the end of another one's build has the record first.
+/// hgl-ai#8629, hgl-ai#8792: ending another host's pending build takes the record; telling of
+/// an end that another host already wrote keeps its recorded `host` in both record and note.
 #[tokio::test(start_paused = true)]
 async fn whoever_tells_of_an_end_has_the_record() {
     let wait = std::time::Duration::from_secs(1200);
@@ -606,17 +606,20 @@ async fn whoever_tells_of_an_end_has_the_record() {
         }
         let row = get(h, FIRST).await.unwrap().value;
         assert_eq!(row["note_owed"], true, "{case}: {row}");
-        assert_eq!(row["host"], MAC, "{case}: {row}");
-        assert_eq!(row["away"], LINUX, "{case}: {row}");
-        assert!(had(&row, LINUX), "{case}: {row}");
-        assert!(row["taking_tree"].is_null(), "{case}: {row}");
+        let expected_host = if case == "left untold" { LINUX } else { MAC };
+        assert_eq!(row["host"], expected_host, "{case}: {row}");
+        if case != "left untold" {
+            assert_eq!(row["away"], LINUX, "{case}: {row}");
+            assert!(had(&row, LINUX), "{case}: {row}");
+            assert!(row["taking_tree"].is_null(), "{case}: {row}");
+        }
         assert_eq!(row["published"], true, "{case}: {row}");
         let stored = memory.stored().into_iter().map(|m| m.decode().unwrap());
         let told: Vec<_> = stored.filter(|m| m.env.kind == "note.build").collect();
         assert_eq!(told.len(), 1, "{case}");
         assert_eq!(told[0].env.id, format!("build-{FIRST}"), "{case}");
         assert_eq!(told[0].env.sender, format!("builder.{MAC}"), "{case}");
-        assert_eq!(told[0].body["host"], MAC, "{case}");
+        assert_eq!(told[0].body["host"], expected_host, "{case}");
         // The same ask, given to the former builder again, is still this build.
         assert_eq!(accept(&a, &ask).await.unwrap(), FIRST, "{case}");
     }
@@ -647,9 +650,9 @@ async fn dies_at(memory: &MemoryHub, point: &str, tell: impl Future) {
     }
 }
 
-/// The record names the one whose note the hub has, and there is one note, whose ID tells
-/// the state which build it is of (hgl-ai#8306).
-async fn told_by(memory: &MemoryHub, host: &str, case: &str) {
+/// The record and the sole note agree on `host`, the note comes from `sender`, and its ID
+/// tells the state which build it is of (hgl-ai#8306).
+async fn told_by(memory: &MemoryHub, host: &str, sender: &str, case: &str) {
     let hub = memory.connect("builder.host-b");
     let row = get(&hub, FIRST).await.unwrap().value;
     assert_eq!(row["host"], host, "{case}: {row}");
@@ -658,7 +661,7 @@ async fn told_by(memory: &MemoryHub, host: &str, case: &str) {
     let told: Vec<_> = stored.filter(|m| m.env.kind == "note.build").collect();
     assert_eq!(told.len(), 1, "{case}");
     assert_eq!(told[0].env.id, format!("build-{FIRST}"), "{case}");
-    assert_eq!(told[0].env.sender, format!("builder.{host}"), "{case}");
+    assert_eq!(told[0].env.sender, format!("builder.{sender}"), "{case}");
     assert_eq!(told[0].body["host"], host, "{case}");
 }
 
@@ -666,7 +669,7 @@ async fn told_by(memory: &MemoryHub, host: &str, case: &str) {
 #[tokio::test(start_paused = true)]
 async fn an_end_left_by_a_gone_builder_is_of_the_one_whose_note_is_out() {
     let mark = format!("put:{}", key(FIRST));
-    for (case, host) in [("note", LINUX), ("event", MAC), ("nothing", MAC)] {
+    for (case, sender) in [("note", LINUX), ("event", MAC), ("nothing", MAC)] {
         let (memory, clock) = setup();
         let (a, b, row) = untold(&memory, &clock).await;
         let tell = publish(a.h.as_ref(), &row, &a.worker.lane);
@@ -681,55 +684,94 @@ async fn an_end_left_by_a_gone_builder_is_of_the_one_whose_note_is_out() {
             _ => drop(tell),
         }
         b.worker.publish_ended(b.h.as_ref(), FIRST).await.unwrap();
-        told_by(&memory, host, case).await;
+        told_by(&memory, LINUX, sender, case).await;
     }
 }
 
-/// The second builder dies too, before its note or after it. Its next start knows by the
-/// event that the note is its own.
+/// hgl-ai#8792: A sends the event (or event and note) and dies; B sends (or replays) the note
+/// and dies before updating the record. Whoever replays next leaves the record's host matching
+/// the sole note's body, so readers do not reject the note.
+#[tokio::test(start_paused = true)]
+async fn both_builders_dying_during_publication_leave_note_and_record_aligned() {
+    let mark = format!("put:{}", key(FIRST));
+    for first_sent in ["event", "note"] {
+        for retry_host in [MAC, THIRD_HOST] {
+            let (memory, clock) = setup();
+            let (a, b, row) = untold(&memory, &clock).await;
+            let tell = publish(a.h.as_ref(), &row, &a.worker.lane);
+            if first_sent == "event" {
+                let note = row["notify_parts"].clone();
+                let seat: Seat = serde_json::from_value(note).unwrap();
+                memory.cut(&format!("note.{}", seat.key().unwrap()), 0);
+                tell.await.unwrap_err();
+            } else {
+                dies_at(&memory, &mark, tell).await;
+            }
+            dies_at(&memory, &mark, b.worker.publish_ended(b.h.as_ref(), FIRST)).await;
+            assert_eq!(notes(&memory, FIRST), 1, "{first_sent}/{retry_host}");
+            if retry_host == MAC {
+                b.worker.publish_ended(b.h.as_ref(), FIRST).await.unwrap();
+            } else {
+                let c = Site::new(&memory, THIRD_HOST).await;
+                c.worker.publish_ended(c.h.as_ref(), FIRST).await.unwrap();
+            }
+            let case = format!("{first_sent}/{retry_host}");
+            let want_sender = if first_sent == "note" { LINUX } else { MAC };
+            told_by(&memory, LINUX, want_sender, &case).await;
+        }
+    }
+}
+
+/// The second builder dies too, before its note or after it. Its next start finishes
+/// publication with the record's host unchanged.
 #[tokio::test(start_paused = true)]
 async fn a_builder_that_dies_as_it_tells_for_another_goes_on() {
     let mark = format!("put:{}", key(FIRST));
-    for writes in [1, 2] {
+    for before_note in [true, false] {
         let (memory, clock) = setup();
-        let (_a, b, _) = untold(&memory, &clock).await;
-        let tell = b.worker.publish_ended(b.h.as_ref(), FIRST);
-        if writes == 2 {
-            // The gate of the first write is open when it comes.
-            memory.gate(&mark).open();
+        let (_a, b, row) = untold(&memory, &clock).await;
+        if before_note {
+            let seat: Seat = serde_json::from_value(row["notify_parts"].clone()).unwrap();
+            memory.cut(&format!("note.{}", seat.key().unwrap()), 0);
+            b.worker
+                .try_publish_ended(b.h.as_ref(), FIRST)
+                .await
+                .unwrap_err();
+            assert_eq!(notes(&memory, FIRST), 0);
+        } else {
+            dies_at(&memory, &mark, b.worker.publish_ended(b.h.as_ref(), FIRST)).await;
+            assert_eq!(notes(&memory, FIRST), 1);
         }
-        dies_at(&memory, &mark, tell).await;
-        assert_eq!(notes(&memory, FIRST), writes - 1);
         b.worker.publish_ended(b.h.as_ref(), FIRST).await.unwrap();
-        told_by(&memory, MAC, &format!("{writes} writes")).await;
+        told_by(&memory, LINUX, MAC, &format!("before_note={before_note}")).await;
     }
 }
 
-/// The former builder comes back while another one takes its record, and its note is first.
+/// The former builder comes back while another one tells of its end, sends its note first,
+/// and may even die before marking the record published: the record and note still agree.
 #[tokio::test(start_paused = true)]
 async fn the_first_note_settles_who_has_the_record() {
     let mark = format!("put:{}", key(FIRST));
-    let (memory, clock) = setup();
-    let (a, b, row) = untold(&memory, &clock).await;
-    let (claim, marks) = (memory.gate(&mark), memory.gate(&mark));
-    let back = publish(a.h.as_ref(), &row, &a.worker.lane);
-    let back = async {
-        claim.reached().await;
-        back.await.unwrap();
-    };
-    let other = async {
-        marks.reached().await;
-        assert_eq!(notes(&memory, FIRST), 1);
-        claim.open();
-    };
-    let other_tells = async {
-        b.worker.publish_ended(b.h.as_ref(), FIRST).await.unwrap();
-        // It took the record, and only then the former builder writes.
-        assert_eq!(get(b.h.as_ref(), FIRST).await.unwrap().value["host"], MAC);
-        marks.open();
-    };
-    tokio::join!(other_tells, back, other);
-    told_by(&memory, LINUX, "back").await;
+    for owner_dies in [false, true] {
+        let (memory, clock) = setup();
+        let (a, b, row) = untold(&memory, &clock).await;
+        let peer_send = memory.gate("publish:evt.builder.not_run");
+        let peer_tells = b.worker.publish_ended(b.h.as_ref(), FIRST);
+        let back = async {
+            peer_send.reached().await;
+            let tell = publish(a.h.as_ref(), &row, &a.worker.lane);
+            if owner_dies {
+                dies_at(&memory, &mark, tell).await;
+            } else {
+                tell.await.unwrap();
+            }
+            assert_eq!(notes(&memory, FIRST), 1);
+            peer_send.open();
+        };
+        let (told, ()) = tokio::join!(peer_tells, back);
+        told.unwrap();
+        told_by(&memory, LINUX, LINUX, &format!("owner_dies={owner_dies}")).await;
+    }
 }
 
 /// A builder that answers tells of its own end, so another one leaves it alone.
@@ -743,7 +785,7 @@ async fn an_end_of_a_builder_that_answers_is_its_own_to_tell() {
     assert_eq!(notes(&memory, FIRST), 0);
     later(&clock, &b, holds()).await;
     b.worker.publish_ended(b.h.as_ref(), FIRST).await.unwrap();
-    told_by(&memory, MAC, "gone").await;
+    told_by(&memory, LINUX, MAC, "gone").await;
 }
 
 /// The former builder goes on with an end whose record another one has: it neither sends a
@@ -761,7 +803,7 @@ async fn a_former_builder_does_not_tell_of_an_end() {
     assert_eq!(lost.unwrap().value, row);
     assert_eq!(notes(&memory, FIRST), 0);
     b.worker.publish_ended(b.h.as_ref(), FIRST).await.unwrap();
-    told_by(&memory, MAC, "taken").await;
+    told_by(&memory, MAC, MAC, "taken").await;
 }
 
 /// hgl-ai#8629: two retries with no event between them. Each owes its note, and that

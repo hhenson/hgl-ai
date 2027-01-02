@@ -122,7 +122,9 @@ a search of the threads, which changes nothing.
   (active, shadow, expired and retired), repository limits (`repos`, `queue_priority`,
   `fleet.open_prs`, `fleet.nightly_repos`, `triage.repos`, `start_labels`, `freezes`), and
   fleet/stall limits (`tasks_in_hand`, `fleet` intake/cadence/drains, `triage` settings,
-  `stall_limits`) from `doc.rules.rules`.
+  `stall_limits`) from `doc.rules.rules`, alongside triage's seat status
+  (`doc.state.seat.control.<triage>`) and pass count and cost per day and per pass in UTC
+  (`doc.usage.seat.control.<triage>`).
 - **How you work**, `#ways`: the owner's ways of working (below).
 - **The deputy**, `#deputy`: what it may do and what it costs (below).
 - **Accounts**, `#accounts`: for each account (including one in `doc.coordinator.accounts`
