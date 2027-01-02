@@ -105,9 +105,7 @@ the command line.
    read `install.client.<host>` from `doc.rules.rules`. An explicit wait for
    `install start` bypasses the rules read. With the default wait, start
    reads `start_health_seconds` alone. A read or validation error stops the
-   command before it starts any services. The landing-window health check
-   reads `health_seconds` alone and reports a read or validation error as
-   unknown lander health. Doctor uses `adaptor_seconds`,
+   command before it starts any services. Doctor uses `adaptor_seconds`,
    `command_seconds`, `usage_age_seconds`, `health_seconds`,
    `store_warn_percent` and `store_fail_percent` and reports the effective
    figures. Removing a field restores its staged value or the default above.
@@ -127,17 +125,17 @@ the command line.
      limit goes into the service file, and the command answer ceiling bounds
      what the local helper returns. These paths have no rules reader.
    - Owner, console, release and pair-manager plan waits, reload intervals,
-     shared command and forge call budgets, forge feed rows, sudo answer size
-     and root window rounds belong to root-owned deployment operations.
+     shared command and forge call budgets, forge feed rows and sudo answer size
+     belong to root-owned deployment operations.
      Hub reply retention and worker name length are bootstrap inputs.
    - Forge backup and restore can run offline. Both sides use the same
      manifest size ceiling. Restore takes its age limit from the command line
      or its fixed default.
    - Read cleanup uses the hub administrator's stream context. Its page,
      fetch, concurrency, age, idle and answer limits have no rules reader.
-     The login redaction length, login and weight file ceilings, generic
-     command timeout and window history length are local safeguards without
-     corresponding installer rules fields.
+     The login redaction length, login and weight file ceilings and generic
+     command timeout are local safeguards without corresponding installer
+     rules fields.
 
    `[load]` names the volumes that this host's bridge reports (units/bridge,
    `now.volumes`), on the hub's host and in a seat home:
@@ -1728,7 +1726,7 @@ path = "/reviewed/hgl-ai-forge"
 sha256 = "..."
 lander = "v3-lander"                # the v3 lander's own user on the forge
 repositories = ["owner/name"]       # where v3 lands: one first, more later
-shared = []                         # those where v2 can land too, see "The shared landing window"
+shared = []                         # where this command does not give v3's lander push rights
 service = "forgejo.service"         # the default
 # root, database and state come from the forge's settings unless given
 [receiver.settings]                 # further [receiver] settings, such as waits
@@ -1863,146 +1861,6 @@ fails too, or the run was killed, `/etc/hgl-v3/policy-change` keeps the old rule
 the names of the readers: correct the cause and run the same command again. Until
 then `install landing FILE` refuses. To go back later, give the earlier
 reviewed file the same way.
-
-## The shared landing window
-
-`install window FILE [--to v2|v3|none [--reconciled COMMIT] [--despite REASON]]`, run as
-root, is for a `main` that v2 and v3 share (#2674, #2413). One stack at a time may land there.
-Without `--to` it only says who has the right to move `main`, who can use it now, and what is
-not in order. It makes and deletes one temporary administrator on the forge, as `install
-landing` does.
-
-With `--to` it changes one thing: the protection of `main`. It stops and starts nothing, and
-moves no mark. What an operator has to do first is a `DO:` line, and what it could not find
-out a `NOT KNOWN:` line. Either one holds every write back.
-
-**`--to v2` and `--to none` refuse as long as v3's lander states no result.** It has to state,
-under its lease, that nothing is left to settle at the mark on the forge. No contract has that
-yet (#5425), and the queue, the health check and `followed` do not show it: an override that is
-under way has no ask. That v3's lander owes this is kept in the record, whoever is on the lists
-of `main` later, and holds without a record too. `--to v3` works, also where both have the
-right: v3's lander settles its own first.
-
-**`--despite REASON`** is the operator's way past that, with `--to v2` or `--to none`. It goes on
-only if v3's lander has stated nothing, and
-
-- its queue is there and has no open ask,
-- its health check `landing` names nothing of the repository, or it is stopped, in either slot
-  and as a single service,
-- the mark is there, and names the live receiver, and
-- it is stopped, or `followed = true` is set for the repository.
-
-It goes past nothing else, is for one change, and has to hold at each step up to its end: a run
-that goes on needs it again, and so does another target. The record keeps who, when, why and
-what the three showed, for the last 50 times. The run prints what is not proven: a push that is
-still on its way finds no right on `main`, but a landing from just before can be stated late. So
-v3 gets the window back only if the newest landing that its lander has stated is of the actual
-`main`. Where v3 had the right in between, also for a moment, or its mark
-has moved, v2's window needs a new word. Before a stopped lander starts again, set `followed`.
-
-**No write is made unless both stacks are stopped for the repository.** First the right goes
-from the stack that has it, then the other one gets it. So a run can end anywhere: at each
-moment at most one can land, and mostly none.
-
-| Stopped | Means |
-| --- | --- |
-| v2 | Each copy in `settings` has the repository on this forge, lists it, and has `lander_serves`, `train` and `coordinator_lands` off. Each of `runners` is down, or started after those files last changed, so it can go on for other repositories. Each of `stopped` is down and disabled, and what such a timer starts is over. Each of `scripts` is where it was, with no right to it (`chmod 0`), and no process names it or has it open. v2's own `doctor --landing-released` says that no lease is held and nothing is left to recover, on the hub that `hub` names. |
-| v3 | `followed = true` for the repository in the landing rules that v3 has pinned, no open ask, and for `--to v2` and `--to none` the result of its lander, or `--despite` (above). |
-
-1. Stop new asks for the stack that has the window, and let the open ones end or drop them.
-2. Stop both for the repository, as in the table. In v2 it stays listed.
-3. Run `install window FILE --to STACK`. It takes the right away. If the incoming stack is not
-   known to have the actual `main`, it stops there.
-4. Let that stack take `main` into its records, and refresh the checks that rest on an earlier
-   one. Then run the command again with `--reconciled` and that commit. If `main` has moved
-   since v3's last window, v3's lander has to have stated a landing with the actual `main` as
-   well, and so it has where v2 had the right beside v3 or after `--despite`. It does so for
-   each merge of a pull request while it follows. After a push without one v3 waits for the
-   next merge.
-5. Switch the stack on: v2 by its own checks, v3 by taking `followed` out with `--policy`. As
-   long as it is off, each run checks it again.
-
-- **`main` or the mark moved** while both were stopped, also during the last write: the run
-  stops and names both commits. See whose push it was. The incoming stack then needs the new
-  `main` too, as in step 4. A mark that is gone is never taken for one that has moved.
-- **The receiver** has to guard the mark, whichever stack gets the window: the reviewed
-  program, its settings with the lander's number, `main` and this hub, and both hooks as
-  `install landing` wrote them, in the place where Git finds them by the settings of the
-  forge's own Git home. A copy of the forge's own hook is tried on a hook that takes and one
-  that refuses. The receiver's `state N` has to say that nothing is stalled. The forge's user
-  looks, as its service sees the files. After `renew`, or with another repository
-  in its place, v3's lander has to make a new mark before v2 can get the window. The receiver
-  itself says what it is, by a question as the lander asks it (`receiver-question.v1`).
-- **The rule.** It sends only who may push and who may merge. Every other field has to be right
-  before, and the same afterwards. A name, team or deploy key that FILE does not know stops the
-  run. A user of `keep` may be there. A write takes it off, since sending it again could undo
-  that somebody just took it off. Who shall be there puts it back once the window is given.
-- **The required statuses** are changed by a person on the forge, once neither stack has the
-  right and before the window is given:
-  those of the incoming stack in, those that only the other one writes out. A run names each.
-  The forge takes only a whole list, so a write of it could lose one that was just added.
-- **Other writers of the rule.** The forge takes no condition with a write. The lock of root's
-  commands keeps `install landing` out, and v2's repair has to be stopped, with its schedule and
-  its last run. Right before the write everything is read again, and a difference stops it.
-- **A write without an answer** could still be applied later, also where the forge already shows
-  it. The record has the administrator that sent it. The next run sees to it that the same
-  forge has it no more, and from then on nothing of it is taken. So no further write is made
-  until the forge's service has started after that: run the command again, restart the service
-  when it says so, and run it once more.
-- **What v3's lander has stated** is read from the hub's events, in a step of its own that
-  ends at three quarters of `step_wait`. The record keeps how far it came. On a hub with many events the first time
-  takes more runs, as each says. A stream that was made again is read from its beginning.
-  Of a train only the last landing's statement counts, since each names the `main` after all.
-- **A person** must not change the protection while this runs. The forge takes the two lists
-  whole and with no condition, so who is added to them in the moment of a write is lost. Nobody
-  gets a right back that was just taken. The record has both lists as they were at the last read
-  before each write, and at the first read after it, for the last 50 writes. That
-  read is kept also by a run without `--to`, and by one that fails after it. A name that was
-  added in between is in neither: whoever added it makes the edit again. This rest is accepted
-  (#2674, the operator's ruling on the two lists).
-- **`receiver.shared`** in the file of `install landing` has to name the repository. That
-  command then never gives v3's lander the right to push there, and does all else. It does the
-  same for a repository with a record of this command.
-- **The record**, `/etc/hgl-v3/window-OWNER~NAME.json`, keeps the last write asked for, the
-  mark, where each stack last had `main`, and the last 50 windows. It has no credential. One
-  that cannot be read stops both commands.
-
-```toml
-landing = "/reviewed/first-landing.toml" # the file of `install landing`
-repository = "owner/name"
-keep = ["owner"]                    # who else may stay on the lists of main, default none
-
-[v2]
-principal = "v2-lander"             # its lander's user on the forge
-user = "example-lander"             # the login of its check
-check = ["/usr/bin/hgl-ai", "--config", "/etc/example/landing.toml"]
-hub = "lander key ..."              # the reviewed text of the row `lander hub` of that check
-api_base = "https://forge.example/api/v1" # default that of v3's forge adaptor
-settings = ["/etc/example/landing.toml"] # every copy from which something lands
-runners = [{ unit = "example-lander.service" }]
-stopped = [{ unit = "example-train@name.timer", user = "controller" }]
-                                    # also what repairs the protection by a schedule. A
-                                    # masked timer needs `starts = "NAME.service"`
-scripts = ["/opt/example/land.sh"]
-statuses = ["gate"]                 # required in its window alone, default none
-status_writer = "v2-gate"
-status_head = "..."                 # a commit that v2 has judged, which shows that writer
-
-[v3]                                # statuses, status_writer and status_head, default none
-```
-
-**Limits.** It knows of v2 only what FILE names, and on this host alone. A process that has read
-its script to the end and closed it, as Python does, is known by its command line only.
-
-From v2 at `4813c0b98df09c01da4606d898ff7290cdee6224`, the `main` at which the
-source was read for this port (#2674 names `564092ab`). No crate is linked:
-
-| v2, in `crates/` | Here |
-| --- | --- |
-| `install/src/doctor/lander.rs` `released`, `hgl-ai/src/cmd/doctor.rs` `landing_handoff`, `gh/src/land/service.rs` `recovery_pending` | Not copied: they read v2's hub. v2's own command runs them, and its three rows have to be there. That it is listed with all modes off is checked here as well. |
-| `install/src/forge/provision.rs` `landing_fields`, `configured_fields`, `protection_differences` | `window.rs` `fields`, `holds`. The tests of the fields, of what is not owned and of the order of names are in `window/tests.rs`. |
-| `install/src/doctor/forge.rs` `protection_problems` | `window.rs` `problems`, with its cases. |
-| The lander's heartbeat, mirror and candidate checks | Omitted: they are v2's own before it is switched on. |
 
 ## A change of a running hub
 
@@ -2607,12 +2465,7 @@ After revocation it purges only that host's addressed REQ subjects, then
 removes the drained readers and the exact keys recorded at revocation.
 
 Retry an interruption with the same profile. While the old grant is live,
-drain any outstanding deliveries with the original reader. If a late pull
-survived revocation, keep senders and readers stopped and reconcile all
-effects and replies for the pending removals. Only then run
-`install recover-removal --quiesced --effects-settled` with the same profile.
-It requires a matching journal and the revoked generation already running.
-It can discard the reconciled deliveries without restoring the old grant.
+drain any outstanding deliveries with the original reader.
 
 `deploy_agents` lists those of `other_hosts` whose deploy agent gets a key (#2777). A bridge
 alone brings none, and the hub's own host has its agent already. Apply writes
@@ -2634,7 +2487,7 @@ Doctor checks each staged singleton independently. A persistent worker
 health ask requires a waiting pull on its route and either an active local
 service or a fresh per-host worker heartbeat on the hub. The heartbeat
 comes from the worker itself, including on a build-only host. During a
-per-host switch doctor requires the complete reader set for both workers
+per-host layout doctor requires the complete reader set for both workers
 before sending asks.
 
 For a host that can sleep or go offline, set `intermittent_hosts = ["portable-build"]`
@@ -2649,34 +2502,6 @@ heartbeats, reader errors, and failed health checks still fail.
 A staged singleton pins its credential in the private service file. `prepare`
 and `apply` refuse grants that this file does not fit, before they withdraw a
 grant or retire a reader.
-
-### One builder and tester for each host
-
-This applies once the contracts give each host's builder and tester an identity of
-its own (`per_host`). On the hub's host, with the installer that has those contracts:
-
-1. Quiesce asks and automatic work. Settle effects and replies and drain both
-   workers. Then `systemctl --user disable --now hgl-v3-builder.service
-   hgl-v3-tester.service`.
-2. `install migrate-workers` states the change and makes none: for each staged
-   worker the path of its key and the SHA-256 of its settings, before and after.
-3. `install migrate-workers --quiesced --effects-settled` makes it. It changes just
-   that path and the recorded digest. It refuses if a worker runs or can restart, if
-   work or a pull is outstanding, if a reader is unknown, if the hub does not run the
-   recorded generation, or if the settings name any other key.
-4. `install prepare`, then `install apply`, with the profile that lists both hosts.
-   Prepare names the services that must stop first. Apply makes the new keys and
-   changes the grants.
-5. `install switch --quiesced --effects-settled` with the same profile. It proves
-   that the hub refuses each old key, then removes the old addressed readers. The
-   shared readers and the requests stay.
-6. Start the new workers. Verify addressed filters and grants, and require the worker
-   replay proofs (#2677, #2678, #2680) before admission.
-
-After an interruption repeat the same step. Start no worker before step 6. To give up
-before step 4, stage both workers again with the earlier installer and
-`replace = true`. The old key files stay, without access. Workers that were staged but
-never ran go the same way.
 
 ## Offline checks and validation
 

@@ -132,7 +132,8 @@ pub struct Waits {
     /// back later is told again.
     #[serde(with = "text")]
     pub fault_known: Duration,
-    /// After how long the hub gives a request again that a standby returned.
+    /// Retired: compatibility only. Standby request return delay now comes from
+    /// `[kit] return_after_s` / `kit.return_after_s`.
     #[serde(with = "text")]
     pub standby_return: Duration,
 }
@@ -448,6 +449,11 @@ impl Live {
         live
     }
 
+    #[cfg(unix)]
+    pub(crate) fn file(&self) -> Option<&std::path::Path> {
+        self.file.as_deref()
+    }
+
     /// Also waits that a table may not have.
     #[cfg(all(unix, test))]
     pub(crate) fn set(&self, in_force: Waits) {
@@ -624,7 +630,16 @@ mod tests {
             let name = format!("builder.waits.*.{key}");
             let row = listed.iter().find(|row| row[1] == name);
             let row = row.unwrap_or_else(|| panic!("{name} is not listed"));
-            assert_eq!(row[3..5], ["rules", "yes"], "{name}");
+            if key == "standby_return" {
+                assert_eq!(row[2], "ignored", "{name}");
+                assert_eq!(
+                    row[3..6],
+                    ["rules", "no", "retired: compatibility only"],
+                    "{name}"
+                );
+            } else {
+                assert_eq!(row[3..5], ["rules", "yes"], "{name}");
+            }
         }
     }
 

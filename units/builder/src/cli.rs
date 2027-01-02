@@ -288,36 +288,44 @@ pub(crate) async fn serve(
     // Deploy takes a new version only from an `up` with the boot that its agent read.
     let boot = way::boot().context("cannot read boot")?;
     std::fs::create_dir_all(&cfg.root)?;
-    let path = cfg.root.join("builder.lock");
-    let lock = crate::lock::FileLock::try_lock(&path)?;
+    let post = hgl_ai_kit::standby::post(&cfg.root, "builder")?;
+    let serving = matches!(post, hgl_ai_kit::standby::Post::Serving(_));
     check_identity(h.as_ref(), &cfg)?;
     let (host, waits) = (cfg.host.clone(), cfg.waits.clone());
     // Before the service starts, which can be given a request to return at once.
     restore_waits(h.as_ref(), &host, &waits).await?;
-    if lock.is_some() {
+    if serving {
         // Before `up` goes out, so a handover ordered after this start is not consumed.
         clear_handover(h.as_ref(), &key).await?;
     } else {
         tracing::info!("standby: another builder has builder.lock");
     }
-    let (hub, open) = standby::hub(h.clone(), waits.clone(), lock.is_some());
-    let unit = standby::Late::new(lock.is_some());
+    let (open, live) = tokio::sync::watch::channel(serving);
+    let unit = standby::Late::new(serving);
+    let host_file = waits
+        .file()
+        .map(std::path::Path::to_owned)
+        .unwrap_or_else(|| cfg.root.join("host.toml"));
     let start = || {
-        Builder::service(hub.clone())
+        Builder::service(h.clone())
             .boot(boot, Some(&host))
+            .host_file(&host_file)
+            .standby(live.clone())
             .start(unit.clone())
     };
-    // Health is answered during startup too, before the lane ends what was left
-    // (hgl-ai#5257). Other requests are returned and no event is taken until it finishes.
-    let mut running = Some(start().await?);
+    // A standby starts its service at once so it sends `up`, answers health with `standby`,
+    // and returns other requests until startup finishes. An ordinary start already holds
+    // `builder.lock` and starts its service once `unit.begin` is ready, so it never reports
+    // `standby` in health (tree's checkout list already runs in the background, hgl-ai#6569).
+    let mut running = if serving { None } else { Some(start().await?) };
     // Nothing of the lane is touched without the lock, not even its connection.
     let clock = h.clock();
     let begun = {
         let begin = async {
-            let lock = match lock {
-                Some(lock) => lock,
-                None => {
-                    let lock = standby::lock(path).await?;
+            let lock = match post {
+                hgl_ai_kit::standby::Post::Serving(lock) => lock,
+                hgl_ai_kit::standby::Post::Standby(waiting) => {
+                    let lock = waiting.taken().await?;
                     tracing::info!("builder.lock is free: taking work");
                     unit.starting();
                     // The outgoing owner may have published a newer baseline while we waited.
@@ -369,29 +377,40 @@ pub(crate) async fn serve(
         // First, so that no recovered build starts under the host file's figures alone. To
         // the end of the process, so that a change reaches the steps of a handover too.
         resources = Some(worker.follow_resources(h.clone()).await);
-        let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
-        tokio::pin!(requests);
+        let started_early = running.is_some();
         let starting = worker.start_with_restored_waits(h.clone());
         tokio::pin!(starting);
-        let mut requests_ended = None;
-        let ownership = loop {
-            tokio::select! {
-                ownership = &mut starting => break owning.insert(ownership?),
-                ended = &mut requests, if requests_ended.is_none() => {
-                    // Keep `builder.lock` until outstanding startup work finishes.
-                    worker.close();
-                    requests_ended = Some(ended);
+        let ownership = if started_early {
+            let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
+            tokio::pin!(requests);
+            let mut requests_ended = None;
+            let ownership = loop {
+                tokio::select! {
+                    ownership = &mut starting => break owning.insert(ownership?),
+                    ended = &mut requests, if requests_ended.is_none() => {
+                        // Keep `builder.lock` until outstanding startup work finishes.
+                        worker.close();
+                        requests_ended = Some(ended);
+                    }
                 }
+            };
+            if let Some(ended) = requests_ended {
+                return ended;
             }
+            ownership
+        } else {
+            owning.insert(starting.await?)
         };
-        if let Some(ended) = requests_ended {
-            return ended;
-        }
         unit.begin(Builder::new(contracts, worker.clone()));
         if !worker.is_closing() {
             open.send_replace(true);
+            if !started_early {
+                running = Some(start().await?);
+            }
             worker.admit();
         }
+        let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
+        tokio::pin!(requests);
         let mut control = h.doc_watch(&key).await?;
         loop {
             tokio::select! {

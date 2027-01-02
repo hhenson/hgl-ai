@@ -221,6 +221,8 @@ impl Drop for Fence {
 struct ListedCheckout {
     key: String,
     dir: Result<String>,
+    /// Normalized path even when the directory no longer exists on disk.
+    path: Option<String>,
     user: Value,
 }
 
