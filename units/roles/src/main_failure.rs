@@ -12,7 +12,8 @@ use serde_json::Value;
 
 pub const KIND: &str = "note.main-failure";
 
-/// Gives a stalled worker one more turn, for an escalation. Here there is neither.
+/// Gives a stalled worker one more turn, for an escalation. Here there is neither, nor is
+/// there in a turn for a seat's place ([`crate::place`]).
 const AGAIN: &str = "req.coordinator.again";
 
 /// The one note of the turn. [`Job::parse`] has checked the seat, its inbox and the binding.
@@ -52,8 +53,8 @@ pub fn owes(j: &Job, words: Option<&str>) -> Option<String> {
 pub fn refusal(operation: &str, value: &Value) -> Option<String> {
     (operation == "send" && value["kind"] == AGAIN).then(|| {
         format!(
-            "the role controller may not send {AGAIN} in a turn for a failure of main: there is \
-             no escalation and no worker"
+            "the role controller may not send {AGAIN} in this turn: there is no escalation \
+             and no worker"
         )
     })
 }
