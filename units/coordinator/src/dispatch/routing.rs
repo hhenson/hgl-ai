@@ -136,6 +136,9 @@ pub(super) struct Routing {
     // The designer's read of the change, with what came of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) read: Option<Box<contract_read::Read>>,
+    // What a person was told of it, and the hold that keeps back more.
+    #[serde(default, skip_serializing_if = "contract_read::Alerts::is_empty")]
+    read_alerts: contract_read::Alerts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     architect_rounds: Option<Box<sendback::ArchitectRounds>>,
     // The review request whose turn ran out of allowance or failed, until one
@@ -228,6 +231,7 @@ impl Row {
             unbound: None,
             land: None,
             read: None,
+            read_alerts: _,
             architect_rounds: _,
             quota: None,
             pass: None,
@@ -531,6 +535,7 @@ impl Intent {
             recipient,
             reason,
             whole: String::new(),
+            cause: None,
             missing: None,
             waits: None,
             rule_frees: None,
@@ -700,13 +705,15 @@ impl Order {
         }
         // The diagnostic may evolve as evidence arrives. Replay the
         // original decision and note until this missing step changes.
-        (want.waits == Some(For::Family) || revision.is_none_or(|r| self.revision == r))
+        let read = old.refuses_read() && want.refuses_read();
+        (want.waits == Some(For::Family) || read || revision.is_none_or(|r| self.revision == r))
             && old.waits == want.waits
             && old.action == want.action
             && old.pr == want.pr
             && old.head == want.head
             && old.recipient == want.recipient
             && old.missing == want.missing
+            && old.cause == want.cause
             && (old.missing.is_some() || old.whole == want.whole)
     }
 
@@ -1259,6 +1266,17 @@ impl Handling<'_> {
         if j.row.routing.retire_review_retry() || recovered {
             rev = j.save(hub, Some(rev)).await?;
         }
+        // So is an alert, before another controller can take its place.
+        if let Some(order) = j.row.routing.unsent_read_alert()
+            && let Some(to) = &order.intent.recipient
+            && published(hub, &order.decision(task), None).await?.is_some()
+            && let Some(note) = order.note(task, self.notes.as_ref())
+            && published(hub, &note, Some(to)).await?.is_some()
+        {
+            order.sent = true;
+            j.row.routing.keep_read_alert();
+            rev = j.save(hub, Some(rev)).await?;
+        }
         if let Some(order) = &mut j.row.routing.signoff
             && !order.sent
             && order.intent.action == "signoff"
@@ -1379,6 +1397,13 @@ impl Handling<'_> {
             .current(task, &rules, &self.landing)
             .and_then(|s| s.choice.ok())
             .filter(|_| !j.row.work.ended);
+        let needs_read = candidate.as_ref().is_some_and(|c| c.area.needs_read());
+        if needs_read || j.row.routing.read.is_some() {
+            let label_hold = rules.label_hold(&task.repo, j.row.review.labels());
+            if j.row.routing.see_hold(label_hold, trigger) {
+                rev = j.save(hub, Some(rev)).await?;
+            }
+        }
         let stuck = (candidate.is_none() && !j.row.work.ended && j.row.forge_conflicts)
             .then(|| j.row.review.stuck(task, &rules))
             .flatten();
@@ -1858,7 +1883,8 @@ impl Handling<'_> {
                         .is_some_and(|through| j.row.asked_by(through));
             } else if holds && let Some(read) = read.filter(|r| !r.open()) {
                 // No review is due, and the landing waits for the read.
-                review = read.reason(c, &rules, &tuning);
+                let turn = j.row.routing.read.as_ref().and_then(|read| read.turn());
+                review = read.reason(c, &rules, &tuning, turn.map(|(id, _)| id));
             }
             // No single gate of the lander serves it, so do not ask.
             if evidence.is_some()
@@ -1954,7 +1980,7 @@ impl Handling<'_> {
                 alert = Some(intent);
             }
         }
-        for (slot, want) in [
+        for (slot, mut want) in [
             (Slot::Signoff, signoff),
             (Slot::Sendback, sendback),
             (Slot::Alert, alert),
@@ -1980,6 +2006,20 @@ impl Handling<'_> {
                 let open = j.row.routing.review.as_ref().filter(|o| !o.sent);
                 by = by.or_else(|| open.and_then(|o| o.by.clone()));
             }
+            if reviewing {
+                if j.row.routing.keep_read_alert() {
+                    rev = j.save(hub, Some(rev)).await?;
+                }
+                let routing = &j.row.routing;
+                let refusal = want.as_ref().filter(|i| i.refuses_read());
+                if refusal.is_some_and(|i| routing.mutes(i)) {
+                    if routing.keeps_read_order() {
+                        continue;
+                    }
+                    // Any other order gives way all the same.
+                    want = None;
+                }
+            }
             let old = j.row.routing.slot(slot).as_deref().cloned();
             if reviewing && keep_review && want.is_none() {
                 continue;
@@ -2002,6 +2042,7 @@ impl Handling<'_> {
                     } else {
                         visit.as_ref().is_some_and(|v| v.holds(o.visit()))
                     }) && (unrun_alert || !(unread || reviewing && early))
+                        && !j.row.routing.renews(i)
                         && o.matches(i, (!unrun_alert).then_some(rules_doc.revision))
                 }
                 (None, None) => true,
@@ -2164,6 +2205,9 @@ impl Handling<'_> {
                 {
                     j.row.routing.last_review = Some(Box::new(previous));
                 }
+                if let Some(order) = &next {
+                    j.row.routing.ordered(&order.intent);
+                }
                 j.row.routing.set_slot(slot, next.clone());
                 let Some(order) = next else {
                     rev = j.save(hub, Some(rev)).await?;
@@ -2191,6 +2235,9 @@ impl Handling<'_> {
                 Slot::Review if order.intent.rule.as_deref() == Some(AREA_UNSERVED) => {
                     inputs::Step::AreaUnserved
                 }
+                Slot::Review if order.intent.refuses_read() => {
+                    inputs::Step::contract_read(&snapshot)
+                }
                 _ => inputs::Step::pick(&snapshot),
             };
             let by = (rules_doc.revision, &step);
@@ -2198,6 +2245,7 @@ impl Handling<'_> {
             match done {
                 Delivery::Sent => {
                     j.row.routing.slot(slot).unwrap().sent = true;
+                    j.row.routing.keep_read_alert();
                     j.row.sent_back(&order);
                     if reviewing && order.intent.action == "review" {
                         j.row.routing.retire_review_retry();

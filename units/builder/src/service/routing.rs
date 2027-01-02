@@ -424,7 +424,10 @@ impl Worker {
         }
         let trigger = request::trigger(b);
         let steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
-        let checks = b["repo"] == crate::unit::HOME && b["purpose"] != "main";
+        let judge = b["repo"]
+            .as_str()
+            .is_some_and(|repo| self.lane.cfg.is_judge(repo));
+        let checks = judge && b["purpose"] != "main";
         let mut generated_checks = Vec::new();
         let mut alternate = None;
         if let Some(recipe) = &mut recipe {
@@ -434,16 +437,21 @@ impl Worker {
                 if let Some(arch) = b["arch"].as_str() {
                     recipe.steps.retain(|s| s.on_arch(Some(arch)));
                 }
-                alternate =
-                    match crate::lane::compile::select(recipe, b, platform.parse()?, release_cut) {
-                        Ok(alternate) => alternate,
-                        Err(error) if error.is::<crate::lane::InvalidSteps>() => {
-                            return Ok(Placement::invalid_steps(&rows, addressed, |_| {
-                                error.to_string()
-                            }));
-                        }
-                        Err(error) => return Err(error),
-                    };
+                alternate = match crate::lane::compile::select(
+                    recipe,
+                    b,
+                    platform.parse()?,
+                    release_cut,
+                    judge,
+                ) {
+                    Ok(alternate) => alternate,
+                    Err(error) if error.is::<crate::lane::InvalidSteps>() => {
+                        return Ok(Placement::invalid_steps(&rows, addressed, |_| {
+                            error.to_string()
+                        }));
+                    }
+                    Err(error) => return Err(error),
+                };
             }
             // Like Lane::prepare, the unit runs without path filtering.
             for step in &mut recipe.steps {

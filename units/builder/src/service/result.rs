@@ -387,6 +387,7 @@ async fn send_result(h: &dyn Hub, r: &Value, lane: &Arc<Lane>, id: &str) -> Resu
         "landing_seq",
         "superseded_by",
         "asked_order",
+        "rank",
         "note_owed",
         "starting_unit",
         "fingerprint",

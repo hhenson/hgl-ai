@@ -79,8 +79,8 @@ pub(super) fn unstamped(r: &Value) -> Result<bool> {
         && r["replaced"].is_null())
 }
 
-pub(super) fn turn(r: &Value) -> Turn {
-    Turn::of(r["purpose"].as_str().unwrap_or_default())
+pub(super) fn is_gate(r: &Value) -> bool {
+    r["purpose"] == "gate"
 }
 
 pub(super) fn pending(r: &Value) -> bool {

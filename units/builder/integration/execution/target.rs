@@ -43,6 +43,7 @@ impl Home {
         let text = format!("#!/bin/sh\nexec '{}' \"$@\"\n", link.display());
         crate::program::executable(&checks, &text);
         site.set_checks(checks).await;
+        site.set_judge(Some(HOME)).await;
         // A builder that starts asks tree for its list before a build is asked for.
         site.install_tree();
         let origin = place.path().join(HOME);
@@ -817,7 +818,8 @@ async fn an_activation_installs_the_plan_until_the_unit_has_a_recipe() {
 async fn an_activation_of_a_linux_first_unit_passes_on_mac_and_routes_ready_to_linux() {
     let home = Home::new().await;
     home.approve();
-    let mac = Site::new(&home.memory, MAC).await;
+    let mut mac = Site::new(&home.memory, MAC).await;
+    mac.set_judge(Some(HOME)).await;
     let main = home.main();
     for (site, host) in [(&home.site, LINUX), (&mac, MAC)] {
         let lane = &site.worker.lane;

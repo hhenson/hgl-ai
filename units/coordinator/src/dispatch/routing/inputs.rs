@@ -38,6 +38,8 @@ impl std::error::Error for Changed {}
 
 pub(in crate::dispatch) enum Step {
     Pick(BTreeSet<String>),
+    /// A pick that a hold label can keep back.
+    ContractRead(BTreeSet<String>),
     AreaUnserved,
     Landing,
     Designer,
@@ -47,18 +49,22 @@ impl Step {
     pub(super) fn pick(snapshot: &Snapshot) -> Self {
         // restore_with_policy records a stand for every other task in hand.
         // Even a task with no eligible offer can acquire one in a rules edit.
-        Self::Pick(
-            snapshot
-                .stands
-                .keys()
-                .map(|task| task.repo.clone())
-                .collect(),
-        )
+        Self::Pick(Self::stands(snapshot))
+    }
+
+    pub(super) fn contract_read(snapshot: &Snapshot) -> Self {
+        Self::ContractRead(Self::stands(snapshot))
+    }
+
+    fn stands(snapshot: &Snapshot) -> BTreeSet<String> {
+        let tasks = snapshot.stands.keys();
+        tasks.map(|task| task.repo.clone()).collect()
     }
 
     fn matches(&self, pattern: &str, repo: &str) -> bool {
         glob(pattern, repo)
-            || matches!(self, Self::Pick(others) if others.iter().any(|r| glob(pattern, r)))
+            || matches!(self, Self::Pick(others) | Self::ContractRead(others)
+                if others.iter().any(|r| glob(pattern, r)))
     }
 }
 
@@ -157,7 +163,11 @@ fn changed(a: &Value, b: &Value, task: &Task, step: &Step) -> Option<&'static st
     if let Some(part) = architect_placement(a, b) {
         return Some(part);
     }
-    if matches!(step, Step::Pick(_)) {
+    let holds = |rules: &Value| rules["lander"]["hold_labels"][repo].clone();
+    if matches!(step, Step::ContractRead(_)) && holds(a) != holds(b) {
+        return Some("lander.hold_labels");
+    }
+    if matches!(step, Step::Pick(_) | Step::ContractRead(_)) {
         for key in ["mix", "accounts", "dispatch_hold", "usage_dispatch"] {
             if a[key] != b[key] {
                 return Some(key);
@@ -253,6 +263,25 @@ mod tests {
                 assert_eq!(changed(&before, &after, &task, &step), None);
             }
         }
+    }
+
+    #[test]
+    fn contract_read_delivery_checks_this_repositorys_hold_labels() {
+        let task = Task {
+            repo: "demo".into(),
+            issue: 12,
+        };
+        let before = json!({"lander":{"hold_labels":{"demo":["hold"],"other":["freeze"]}}});
+        let step = Step::contract_read(&Snapshot::default());
+        let mut other = before.clone();
+        other["lander"]["hold_labels"]["other"] = json!(["hold"]);
+        assert_eq!(changed(&before, &other, &task, &step), None);
+        let mut own = before.clone();
+        own["lander"]["hold_labels"]["demo"] = json!(["freeze"]);
+        assert_eq!(
+            changed(&before, &own, &task, &step),
+            Some("lander.hold_labels")
+        );
     }
 
     #[test]

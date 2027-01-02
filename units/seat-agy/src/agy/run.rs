@@ -22,8 +22,15 @@ use hgl_ai_kit::adaptor::login::LoginError;
 use hgl_ai_kit::adaptor::proc::{self, Ended};
 use hgl_ai_kit::adaptor::turn::{Parsed, ended};
 
-/// The longest prompt read from stdin.
-pub const MAX_PROMPT: usize = 16 << 20;
+/// The adaptor's allocation bound and configuration ceiling, in bytes.
+pub const MAX_PROMPT: usize = hgl_ai_kit::adaptor::turn::MAX_PROMPT;
+/// Default byte limit for `[seat-agy] max_prompt` (160 KiB, headroom under
+/// `agy` 1.6.7's ~192 KB user-input truncation; #8674, #8727).
+pub const DEFAULT_MAX_PROMPT: usize = 160 << 10;
+
+pub fn read_prompt(stdin: &mut dyn std::io::BufRead, limit: usize) -> Result<Vec<u8>, String> {
+    hgl_ai_kit::adaptor::turn::read_prompt(stdin, "Agy", limit)
+}
 
 /// The arguments, as given; what is missing is the refusal's, not a usage error.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -1029,5 +1036,51 @@ mod tests {
                 .unwrap_err();
             assert!(err.contains("--effort"), "{bad:?}: {err}");
         }
+    }
+
+    #[test]
+    fn the_input_limit_counts_bytes_and_includes_the_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = config(root.path());
+        assert_eq!(cfg.max_prompt, DEFAULT_MAX_PROMPT);
+        assert_eq!(DEFAULT_MAX_PROMPT, 160 * 1024);
+
+        let at_default = vec![b'a'; cfg.max_prompt];
+        assert_eq!(
+            read_prompt(&mut at_default.as_slice(), cfg.max_prompt).unwrap(),
+            at_default
+        );
+
+        let mut over_default = b"secret-prompt-marker".to_vec();
+        over_default.resize(cfg.max_prompt + 1, b'a');
+        let err = read_prompt(&mut over_default.as_slice(), cfg.max_prompt).unwrap_err();
+        assert_eq!(
+            err,
+            "Agy prompt is 163841 bytes, over the max_prompt limit of 163840 bytes"
+        );
+        assert!(!err.contains("secret-prompt-marker"));
+
+        let mut at_utf8 = "é".as_bytes();
+        assert_eq!(read_prompt(&mut at_utf8, 2).unwrap(), "é".as_bytes());
+        let mut over_utf8 = "é!".as_bytes();
+        let err = read_prompt(&mut over_utf8, 2).unwrap_err();
+        assert_eq!(
+            err,
+            "Agy prompt is 3 bytes, over the max_prompt limit of 2 bytes"
+        );
+        assert!(!err.contains("é!"));
+
+        let mut over_ceiling = b"secret-ceiling-marker".to_vec();
+        over_ceiling.resize(MAX_PROMPT + 2, b'x');
+        let err = read_prompt(&mut over_ceiling.as_slice(), cfg.max_prompt).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "Agy prompt is at least {} bytes, over the max_prompt limit of {} bytes",
+                MAX_PROMPT + 1,
+                cfg.max_prompt
+            )
+        );
+        assert!(!err.contains("secret-ceiling-marker"));
     }
 }
