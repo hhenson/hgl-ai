@@ -98,6 +98,8 @@ pub struct Settings {
     pub host: Option<String>,
     /// The longest line of the CLI's output kept, in bytes.
     pub max_line: Option<usize>,
+    /// Maximum prompt length in bytes (default 160 KiB, ceiling 16 MiB).
+    pub max_prompt: Option<usize>,
     /// How long one usage probe may take (`2m`). Any value reads: a bad or zero
     /// one leaves the last good one in force.
     pub usage_timeout: Option<serde_json::Value>,
@@ -127,6 +129,7 @@ pub struct Config {
     pub program: PathBuf,
     pub host: String,
     pub limits: Limits,
+    pub max_prompt: usize,
     /// The settings that keep their last good value.
     pub kept: kept::Kept,
 }
@@ -242,6 +245,12 @@ impl Config {
         if let Some(n) = s.max_line {
             limits.max_line = n;
         }
+        let max_prompt = s.max_prompt.unwrap_or(run::DEFAULT_MAX_PROMPT);
+        anyhow::ensure!(
+            (1..=run::MAX_PROMPT).contains(&max_prompt),
+            "[{UNIT}] max_prompt must be between 1 and {} bytes",
+            run::MAX_PROMPT
+        );
         let program = match &s.program {
             Some(p) => {
                 let program = expand(p);
@@ -282,6 +291,7 @@ impl Config {
                 None => host_name(),
             },
             limits,
+            max_prompt,
             kept: Self::resolve_kept(s),
         })
     }
@@ -510,6 +520,7 @@ mod tests {
         );
         assert_eq!(defaults.usage_timeout(), Duration::from_secs(120));
         assert_eq!(defaults.login_timeout(), Duration::from_secs(900));
+        assert_eq!(defaults.max_prompt, run::DEFAULT_MAX_PROMPT);
         std::fs::write(
             &host,
             "[seat-agy]\nlogins = \"/l\"\nprogram = \"/bin/agy\"\nhost = \"h\"\nusage_timeout = \"30s\"\nlogin_timeout = \"5m\"\ncleanup_timeout = \"9s\"\n",
@@ -956,6 +967,39 @@ mod tests {
             "/bin/../agy",
         ] {
             assert!(resolve(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn max_prompt_resolves_default_bounds_and_refuses_invalid() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let host = home.join("host.toml");
+        let mut ctx = Ctx::default();
+        ctx.env.insert("HOME".into(), home.into());
+
+        assert_eq!(Config::load(&host, &ctx).unwrap().max_prompt, 160 << 10);
+
+        for good in [1, 120_000, run::DEFAULT_MAX_PROMPT, run::MAX_PROMPT] {
+            std::fs::write(&host, format!("[seat-agy]\nmax_prompt = {good}\n")).unwrap();
+            assert_eq!(Config::load(&host, &ctx).unwrap().max_prompt, good);
+            assert_eq!(Config::look(&host, &ctx).unwrap().max_prompt, good);
+        }
+
+        for out_of_range in [0, run::MAX_PROMPT + 1] {
+            std::fs::write(&host, format!("[seat-agy]\nmax_prompt = {out_of_range}\n")).unwrap();
+            let err = Config::load(&host, &ctx).err().unwrap().to_string();
+            assert!(
+                err.contains("[seat-agy] max_prompt must be between 1 and 16777216 bytes"),
+                "{out_of_range}: {err}"
+            );
+            assert!(Config::look(&host, &ctx).is_err(), "{out_of_range}");
+        }
+
+        for malformed in ["-1", "\"160k\"", "true", "1.5"] {
+            std::fs::write(&host, format!("[seat-agy]\nmax_prompt = {malformed}\n")).unwrap();
+            assert!(Config::load(&host, &ctx).is_err(), "{malformed}");
+            assert!(Config::look(&host, &ctx).is_err(), "{malformed}");
         }
     }
 }
