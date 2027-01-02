@@ -428,7 +428,11 @@ impl Launcher {
         };
         let cgroups = cfg!(not(target_os = "macos")).then(|| Path::new(container::CGROUPS));
         for dead in records.seen()? {
-            if pick(&dead) && !dead.past() && !dead.finished(cgroups).unwrap_or(false) {
+            if pick(&dead)
+                && !dead.past()
+                && !dead.roots_gone()
+                && !dead.finished(cgroups).unwrap_or(false)
+            {
                 return Err(io::Error::other(format!(
                     "a command of the builder may still write there. Try again once it has \
                      ended. If the builder keeps its record, first make sure that it is gone, \
@@ -660,6 +664,22 @@ impl Launcher {
         r.settle(self.host(), |dead| dead.leaves(others))
     }
 
+    /// The same for a new checkout `key` (or any new checkout of the host, for `None`):
+    /// a record whose roots stay inside another tree place does not hold `key`.
+    pub fn settle_outside_for(&self, others: &[String], key: Option<&str>) -> io::Result<()> {
+        let Some(r) = &self.recorder else {
+            return self.observe(|dead| dead.leaves_for(others, key));
+        };
+        r.settle(self.host(), |dead| dead.leaves_for(others, key))
+    }
+
+    /// Whether the record `nonce` is currently kept (non-blocking in-memory check).
+    pub fn has_kept(&self, nonce: &str) -> bool {
+        self.recorder
+            .as_ref()
+            .is_some_and(|r| r.kept().iter().any(|d| d.nonce() == nonce))
+    }
+
     fn host(&self) -> &str {
         self.host.as_deref().unwrap_or("HOST")
     }
@@ -704,6 +724,33 @@ impl Launcher {
 
 /// How the command begins that sets aside the missing proof of a record.
 pub(crate) const SETTLE: &str = "hgl-ai build override settle ";
+
+/// If `reason` says that a kept command record refused a checkout, return its
+/// `(nonce, command, record_path)`. Requires closing delimiters so truncated strings
+/// never produce a half-command or half-path.
+pub(crate) fn refused_record(reason: &str) -> Option<(String, String, Option<String>)> {
+    let mut rest = reason;
+    let command = loop {
+        let (_, after_open) = rest.split_once('`')?;
+        let (inside, after_close) = after_open.split_once('`')?;
+        if inside.starts_with(SETTLE) {
+            break inside.to_owned();
+        }
+        rest = after_close;
+    };
+    let nonce = command
+        .strip_prefix(SETTLE)?
+        .split_whitespace()
+        .next()
+        .filter(|n| crate::container::valid_nonce(n))?
+        .to_owned();
+    let path = reason.split_once("(record ").and_then(|(_, rest)| {
+        let end = rest.find([';', ')'])?;
+        let p = rest[..end].trim();
+        (!p.is_empty()).then(|| p.to_owned())
+    });
+    Some((nonce, command, path))
+}
 
 impl Recorder {
     fn settle(&self, host: &str, pick: impl Fn(&Dead) -> bool) -> io::Result<()> {
@@ -760,16 +807,24 @@ impl Recorder {
             return Ok(true);
         }
         let past = dead.past();
-        let proof = if past {
+        let roots_gone = !past && dead.roots_gone();
+        let proof = if past || roots_gone {
             Ok(true)
         } else {
             dead.finished(self.cgroups.as_deref())
         };
         let gone = past
+            || roots_gone
             || matches!(proof, Ok(true))
                 && (self.cgroups.is_none() || container::nonce_carriers(dead.nonce()).is_empty());
         if gone {
             self.remove(dead)?;
+            if roots_gone {
+                tracing::info!(
+                    record = %dead.path().display(),
+                    "settled a former command whose roots are all gone"
+                );
+            }
         } else {
             let mut previous = dead.last_warning.lock().unwrap_or_else(|e| e.into_inner());
             let outcome = proof.map(|_| ()).map_err(|error| error.to_string());
@@ -2437,12 +2492,14 @@ mod tests {
             sid: Some(sid),
             leader,
         };
+        let root = dir.join(place).join("build");
+        std::fs::create_dir_all(&root).unwrap();
         let record = Record {
             nonce: nonce.into(),
             what: "step".into(),
             owner: 1,
             container,
-            roots: vec![dir.join(place).join("build").display().to_string()],
+            roots: vec![root.display().to_string()],
             boot,
             slice: Some(SLICE.into()),
         };
@@ -2573,6 +2630,8 @@ mod tests {
             populated(dir.path(), processes);
             let recorder = launcher.recorder.as_ref().unwrap();
             let nonce = new_nonce().unwrap();
+            let place = dir.path().join("place");
+            std::fs::create_dir_all(&place).unwrap();
             let record = Record {
                 nonce: nonce.clone(),
                 what: "step".into(),
@@ -2581,7 +2640,7 @@ mod tests {
                     sid: Some(std::process::id()),
                     leader: Some(1),
                 },
-                roots: vec![dir.path().join("place").display().to_string()],
+                roots: vec![place.display().to_string()],
                 boot: crate::procs::boot_id(),
                 slice: Some(SLICE.into()),
             };
@@ -2944,6 +3003,120 @@ mod tests {
         std::fs::remove_dir(&records[1]).unwrap();
         launcher.settle(Some(&place("b"))).unwrap();
         assert!(launcher.settle(Some(&place("a"))).is_err());
+    }
+
+    /// hgl-ai#8919: a record whose roots are all gone, with no process of its session and
+    /// none with its mark, is settled by the builder itself.
+    #[test]
+    fn a_record_whose_roots_are_all_gone_is_settled_by_the_builder_itself() {
+        let write_session = |records: &Records, leader: u64, roots: Vec<String>| -> String {
+            let nonce = new_nonce().unwrap();
+            drop(
+                records
+                    .create(Record {
+                        nonce: nonce.clone(),
+                        what: "step".into(),
+                        owner: 1,
+                        container: Container::Session {
+                            sid: Some(std::process::id()),
+                            leader: Some(leader),
+                        },
+                        roots,
+                        boot: crate::procs::boot_id(),
+                        slice: Some(SLICE.into()),
+                    })
+                    .unwrap(),
+            );
+            nonce
+        };
+
+        for kind in 0..2 {
+            let dir = tempfile::tempdir().unwrap();
+            let first_root = dir.path().join("place/build");
+            let second_root = dir.path().join("place/scratch");
+            std::fs::create_dir_all(&first_root).unwrap();
+            std::fs::create_dir_all(&second_root).unwrap();
+            let records = Records::new(dir.path().join("records"));
+            let nonce = write_session(
+                &records,
+                1,
+                vec![
+                    first_root.display().to_string(),
+                    second_root.display().to_string(),
+                ],
+            );
+            let record_path = dir.path().join(format!("records/{nonce}.json"));
+            let launcher = &launchers(dir.path())[kind];
+            launcher.take_over().unwrap();
+            assert!(launcher.unsettled() && record_path.exists());
+
+            // Removing only one of the two roots keeps the record.
+            std::fs::remove_dir_all(&first_root).unwrap();
+            assert!(launcher.settle(None).is_err() && record_path.exists());
+
+            // Removing the last root settles it automatically.
+            std::fs::remove_dir_all(&second_root).unwrap();
+            launcher.settle(None).unwrap();
+            assert!(!launcher.unsettled() && !record_path.exists());
+        }
+
+        // After an exchange (take_over) when the roots are already gone, it settles at once.
+        let dir = tempfile::tempdir().unwrap();
+        let gone_root = dir.path().join("gone/build");
+        let records = Records::new(dir.path().join("records"));
+        let nonce = write_session(&records, 1, vec![gone_root.display().to_string()]);
+        let beside = Launcher::observing(dir.path().join("records"));
+        assert!(!beside.unsettled());
+        let [next, _] = launchers(dir.path());
+        next.take_over().unwrap();
+        assert!(!next.unsettled());
+        assert!(!dir.path().join(format!("records/{nonce}.json")).exists());
+
+        // While the recorded leader still lives, missing roots do not settle it.
+        let live_token = crate::procs::Process::open(std::process::id())
+            .unwrap()
+            .start_token()
+            .unwrap();
+        let live_nonce = write_session(&records, live_token, vec![gone_root.display().to_string()]);
+        let live_record = dir.path().join(format!("records/{live_nonce}.json"));
+        let [launcher, _] = launchers(dir.path());
+        let listed = records.dead().unwrap().pop().unwrap();
+        assert!(!listed.roots_gone());
+        drop(listed);
+        let _ = launcher;
+        assert!(live_record.exists());
+    }
+
+    #[test]
+    fn refused_record_extracts_nonce_command_and_path() {
+        let nonce = "5e2cbc7332a284e3877b20187e715733";
+        let command = format!("{SETTLE}{nonce} --host host-a --reason TEXT");
+        let reason = format!(
+            "the checkout is not free: a former command may still write there. First make sure \
+             that it is gone, then `{command}` (record /var/lib/builder/records/{nonce}.json; a \
+             restart of the host clears it too)"
+        );
+        let (found_nonce, found_cmd, found_path) = refused_record(&reason).unwrap();
+        assert_eq!(found_nonce, nonce);
+        assert_eq!(found_cmd, command);
+        assert_eq!(
+            found_path.as_deref(),
+            Some("/var/lib/builder/records/5e2cbc7332a284e3877b20187e715733.json")
+        );
+        // Truncation before the closing `;`/`)` drops the partial path while keeping the command.
+        let truncated_path = format!(
+            "the checkout is not free: a former command may still write there. First make sure \
+             that it is gone, then `{command}` (record /var/lib/builder/rec…"
+        );
+        assert_eq!(
+            refused_record(&truncated_path),
+            Some((nonce.into(), command.clone(), None))
+        );
+        // Truncation inside the command (no closing backtick) is ignored.
+        let truncated_cmd =
+            format!("the checkout is not free: then `{SETTLE}{nonce} --host host-a --rea…");
+        assert!(refused_record(&truncated_cmd).is_none());
+        assert!(refused_record("unrelated failure").is_none());
     }
 
     #[cfg(all(feature = "integration", target_os = "linux"))]

@@ -37,6 +37,8 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
     // A drained contract worker needs no child launcher or Linux cap probe.
     let mut lane = Lane::for_shell(cfg).await.unwrap();
     // For `settle`: a former start left this command, and nothing proves that it ended.
+    let former = root.join("former");
+    fs::create_dir_all(&former).unwrap();
     let left = Record {
         nonce: "0f6b1c2d3e4a59687788990a1b2c3d4e".into(),
         what: "step".into(),
@@ -45,7 +47,7 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
             sid: Some(std::process::id()),
             leader: Some(1),
         },
-        roots: vec![root.join("former").display().to_string()],
+        roots: vec![former.display().to_string()],
         boot: None,
         slice: None,
     };

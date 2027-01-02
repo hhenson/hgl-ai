@@ -2654,6 +2654,14 @@ cargo fetch --offline --locked --target "$host""#;
         .map_err(|e| HostError::Failed(e.to_string()))
     }
 
+    fn settle_for(&self, dir: Option<&str>, key: Option<&str>) -> Result<(), HostError> {
+        match dir {
+            Some(dir) => self.launcher.settle(Some(dir)),
+            None => self.launcher.settle_outside_for(&[], key),
+        }
+        .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
     fn sweep_commands(&self) -> Result<(), HostError> {
         self.launcher
             .settle(None)
@@ -2663,6 +2671,12 @@ cargo fetch --offline --locked --target "$host""#;
     fn settle_outside(&self, others: &[String]) -> Result<(), HostError> {
         self.launcher
             .settle_outside(others)
+            .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
+    fn settle_outside_for(&self, others: &[String], key: Option<&str>) -> Result<(), HostError> {
+        self.launcher
+            .settle_outside_for(others, key)
             .map_err(|e| HostError::Failed(e.to_string()))
     }
 
@@ -2678,6 +2692,10 @@ cargo fetch --offline --locked --target "$host""#;
         self.launcher
             .keeps(nonce)
             .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
+    fn has_kept(&self, nonce: &str) -> bool {
+        self.launcher.has_kept(nonce)
     }
 
     fn set_aside(&self, nonce: &str) -> Result<(), HostError> {
@@ -3327,6 +3345,7 @@ mod tests {
                 .unwrap();
             let records = Records::new(root.join("records"));
             let left = |nonce: &str, place: &Path, container: Container| {
+                std::fs::create_dir_all(place).unwrap();
                 let boot = crate::procs::boot_id();
                 let record = Record {
                     container,
@@ -3382,6 +3401,7 @@ mod tests {
             .unwrap();
         assert!(!local.take_over(&Cancel::default()).unwrap().replaced);
         let place = local.jobs_dir().join("j1");
+        std::fs::create_dir_all(&place).unwrap();
         let left = Record {
             owner: 2,
             container: Container::Session {
