@@ -87,6 +87,7 @@ pub(crate) use owner::{restore_waits, waits_doc};
 mod progress;
 use progress::{Row, cut_short, waits_no_more};
 mod queue;
+pub(crate) use queue::{SETTINGS_FAULT, no_test_slot, test_repo};
 use routing::ready;
 mod rebuild;
 pub(crate) mod replies;
@@ -466,6 +467,15 @@ impl Worker {
         self.admin = admin;
         self
     }
+    pub fn with_test_slots(self, tests: BTreeMap<String, u32>) -> Self {
+        self.slots.configure(
+            self.slots.limit(),
+            tests,
+            BTreeMap::new(),
+            rank::Order::default(),
+        );
+        self
+    }
     /// The record of a build for what was `asked`. Its `rank` is made here, as if asked now.
     /// [`renewal::date`] gives it the time of its request or landing, a move keeps the rank,
     /// and the line adds the priority of the task.
@@ -747,6 +757,20 @@ impl Worker {
                         tree.split('=').next() == Some(&self.lane.cfg.host),
                         "foreign builder tree"
                     );
+                }
+                if let Some(why) = self.no_test_slot_here(&r) {
+                    if authors::answerable(&r) {
+                        if let Some(by) = self.superseded(h.as_ref(), &r).await? {
+                            let reason = superseded::reason(&by);
+                            r["superseded_by"] = by.into();
+                            not_run(h.as_ref(), &mut r, &reason, Some("ended"));
+                        } else {
+                            not_run(h.as_ref(), &mut r, &why, None);
+                            r["note_owed"] = true.into();
+                        }
+                        return self.submit(h, r).await;
+                    }
+                    bail!(why);
                 }
                 self.submit(h, r).await
             }

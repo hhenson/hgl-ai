@@ -127,8 +127,11 @@ fn soft_duration(s: &str) -> Result<(Duration, String), String> {
 const NOT_ADMITTED: i32 = 125;
 
 enum Admission {
-    /// No admission needed (v2 pooled step, or macOS with `cap.shares_dir` unset).
+    /// In a step that the pool of v2's builder admitted (`HGL_AI_STEP_POOLED`).
     Exempt,
+    /// macOS host with `[cap] shares_dir` unset: admission is off.
+    #[cfg(target_os = "macos")]
+    Unset,
     /// In an admitted cap, which holds this one: its share too, unless a sandbox forbids it.
     Inside {
         _share: Option<Inside>,
@@ -184,9 +187,11 @@ fn admit(bytes: u64) -> std::io::Result<Admission> {
         host::shares_dir(file.as_deref()),
         host::confined(),
         host::confined_in,
+        host::sandbox_admission(),
         share.as_deref(),
     ) {
-        host::MacOsDecision::Pooled | host::MacOsDecision::Unset => return Ok(Admission::Exempt),
+        host::MacOsDecision::Pooled => return Ok(Admission::Exempt),
+        host::MacOsDecision::Unset => return Ok(Admission::Unset),
         host::MacOsDecision::InsideSandbox => return Ok(Admission::Inside { _share: None }),
         host::MacOsDecision::SandboxRefused(why) | host::MacOsDecision::Invalid(why) => {
             return Err(std::io::Error::other(why));
@@ -262,7 +267,8 @@ fn run(args: Args) -> std::io::Result<i32> {
             Err(e) => Err(e),
         };
     }
-    let launch = sandbox::Launch::prepare(
+    #[allow(unused_mut)]
+    let mut launch = sandbox::Launch::prepare(
         args.profile,
         &args.writable,
         &args.readable,
@@ -271,11 +277,6 @@ fn run(args: Args) -> std::io::Result<i32> {
         &executable,
         &args.command[1..],
     )?;
-    let mut cmd = match &launch {
-        Some(l) => l.command(&executable)?,
-        None => Command::new(program),
-    };
-    cmd.args(&args.command[1..]);
     let _signals = hgl_ai_cap::catch_signals();
     // Held until the command and all that it started have ended.
     let admission = match admit(spec.mem_bytes) {
@@ -286,9 +287,28 @@ fn run(args: Args) -> std::io::Result<i32> {
             return Ok(NOT_ADMITTED);
         }
     };
+    #[cfg(target_os = "macos")]
+    if let Some(l) = &mut launch {
+        match &admission {
+            Admission::Share(_) | Admission::Inside { .. } => {
+                l.set_admission(host::SandboxAdmission::Held);
+            }
+            Admission::Unset => {
+                l.set_admission(host::SandboxAdmission::Unset);
+            }
+            Admission::Exempt => {}
+        }
+    }
+    let mut cmd = match &launch {
+        Some(l) => l.command(&executable)?,
+        None => Command::new(program),
+    };
+    cmd.args(&args.command[1..]);
     let share = match &admission {
         Admission::Share(share) => Some(share.admitted()),
         Admission::Exempt | Admission::Inside { .. } => None,
+        #[cfg(target_os = "macos")]
+        Admission::Unset => None,
     };
     let method = Method::detect();
     if method == Method::Scope {

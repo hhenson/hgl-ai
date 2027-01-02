@@ -440,6 +440,40 @@ pub fn confined() -> bool {
     crate::seatbelt::probe::is_confined().unwrap_or(false)
 }
 
+/// Outer cap admission state inherited through a macOS Seatbelt profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxAdmission {
+    /// Not confined, or confined without a cap admission marker.
+    None,
+    /// Outer cap ran on a host with `[cap] shares_dir` unset.
+    Unset,
+    /// Outer cap holds a host share for this sandbox.
+    Held,
+}
+
+/// Query the kernel-inherited Seatbelt admission marker on macOS.
+#[cfg(target_os = "macos")]
+pub fn sandbox_admission() -> SandboxAdmission {
+    use crate::seatbelt::{ADMISSION_HELD_MARKER, ADMISSION_UNSET_MARKER, probe};
+    use std::ffi::CString;
+
+    if !confined() {
+        return SandboxAdmission::None;
+    }
+    let allowed = |marker: &str| {
+        CString::new(marker)
+            .ok()
+            .is_some_and(|name| probe::denies_service(&name) == Ok(false))
+    };
+    if allowed(ADMISSION_HELD_MARKER) {
+        SandboxAdmission::Held
+    } else if allowed(ADMISSION_UNSET_MARKER) {
+        SandboxAdmission::Unset
+    } else {
+        SandboxAdmission::None
+    }
+}
+
 /// Whether this process is in a macOS Seatbelt sandbox that denies access to `dir`.
 #[cfg(target_os = "macos")]
 pub fn confined_in(dir: &Path) -> bool {

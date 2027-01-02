@@ -1035,89 +1035,153 @@ fn macos_decision_handles_confinement_pooling_and_missing_or_denied_host_file() 
         SharesDir::Set(shares.clone()),
     ] {
         assert_eq!(
-            macos_decision(true, state, true, |_| true, None),
+            macos_decision(true, state, true, |_| true, SandboxAdmission::None, None),
             MacOsDecision::Pooled
         );
     }
 
     // Unconfined: Missing and Unset disable admission; Denied and Invalid fail closed.
-    assert_eq!(
-        macos_decision(false, SharesDir::Missing, false, |_| false, None),
-        MacOsDecision::Unset
-    );
-    assert_eq!(
-        macos_decision(false, SharesDir::Unset, false, |_| false, None),
-        MacOsDecision::Unset
-    );
-    assert!(matches!(
-        macos_decision(
-            false,
-            SharesDir::Denied("perm".into()),
-            false,
-            |_| false,
-            valid
-        ),
-        MacOsDecision::Invalid(_)
-    ));
-    assert!(matches!(
-        macos_decision(
-            false,
-            SharesDir::Invalid("bad".into()),
-            false,
-            |_| false,
-            valid
-        ),
-        MacOsDecision::Invalid(_)
-    ));
+    for state in [SharesDir::Missing, SharesDir::Unset] {
+        assert_eq!(
+            macos_decision(false, state, false, |_| false, SandboxAdmission::None, None),
+            MacOsDecision::Unset
+        );
+    }
+    for state in [
+        SharesDir::Denied("perm".into()),
+        SharesDir::Invalid("bad".into()),
+    ] {
+        assert!(matches!(
+            macos_decision(
+                false,
+                state,
+                false,
+                |_| false,
+                SandboxAdmission::None,
+                valid
+            ),
+            MacOsDecision::Invalid(_)
+        ));
+    }
 
-    // Confined with hidden (Missing) or denied (Denied) host file: require valid outer share.
+    // Confined with hidden (Missing) or denied (Denied) host file:
+    // - outer cap held a share (marker or valid HGL_AI_CAP_SHARE) -> InsideSandbox (survives env -i)
+    // - outer cap had shares_dir unset (Unset marker) -> Unset ("unset is as today")
+    // - no outer cap marker and no valid share -> SandboxRefused (fail closed)
     for state in [SharesDir::Missing, SharesDir::Denied("perm".into())] {
         assert_eq!(
-            macos_decision(false, state, true, |_| true, valid),
+            macos_decision(false, state, true, |_| true, SandboxAdmission::None, valid),
             MacOsDecision::InsideSandbox
         );
     }
     for share in [None, invalid] {
-        assert!(matches!(
-            macos_decision(false, SharesDir::Missing, true, |_| true, share),
-            MacOsDecision::SandboxRefused(_)
-        ));
-        assert!(matches!(
-            macos_decision(
-                false,
-                SharesDir::Denied("perm".into()),
-                true,
-                |_| true,
-                share
-            ),
-            MacOsDecision::SandboxRefused(_)
-        ));
+        for make in [|| SharesDir::Missing, || SharesDir::Denied("perm".into())] {
+            assert_eq!(
+                macos_decision(false, make(), true, |_| true, SandboxAdmission::Held, share),
+                MacOsDecision::InsideSandbox
+            );
+            assert_eq!(
+                macos_decision(
+                    false,
+                    make(),
+                    true,
+                    |_| true,
+                    SandboxAdmission::Unset,
+                    share
+                ),
+                MacOsDecision::Unset
+            );
+            assert!(matches!(
+                macos_decision(false, make(), true, |_| true, SandboxAdmission::None, share),
+                MacOsDecision::SandboxRefused(_)
+            ));
+        }
     }
 
     // Confined with readable host file where shares_dir is unset: nested share stays inside-sandbox,
     // unshared stays unset.
     assert_eq!(
-        macos_decision(false, SharesDir::Unset, true, |_| true, valid),
+        macos_decision(
+            false,
+            SharesDir::Unset,
+            true,
+            |_| true,
+            SandboxAdmission::None,
+            valid
+        ),
         MacOsDecision::InsideSandbox
     );
     assert_eq!(
-        macos_decision(false, SharesDir::Unset, true, |_| true, None),
+        macos_decision(
+            false,
+            SharesDir::Unset,
+            true,
+            |_| true,
+            SandboxAdmission::Held,
+            None
+        ),
+        MacOsDecision::InsideSandbox
+    );
+    assert_eq!(
+        macos_decision(
+            false,
+            SharesDir::Unset,
+            true,
+            |_| true,
+            SandboxAdmission::Unset,
+            None
+        ),
         MacOsDecision::Unset
     );
 
-    // Set shares_dir: accessible dir runs active admission; denied dir requires valid outer share.
+    // Set shares_dir: accessible dir runs active admission; denied dir requires outer share
+    // (an Unset marker from an outer host does not bypass an explicit denied shares_dir).
     assert_eq!(
-        macos_decision(false, SharesDir::Set(shares.clone()), true, |_| false, None),
+        macos_decision(
+            false,
+            SharesDir::Set(shares.clone()),
+            true,
+            |_| false,
+            SandboxAdmission::Unset,
+            None
+        ),
         MacOsDecision::Active(shares.clone())
     );
     assert_eq!(
-        macos_decision(false, SharesDir::Set(shares.clone()), true, |_| true, valid),
+        macos_decision(
+            false,
+            SharesDir::Set(shares.clone()),
+            true,
+            |_| true,
+            SandboxAdmission::Held,
+            None
+        ),
         MacOsDecision::InsideSandbox
     );
-    assert!(matches!(
-        macos_decision(false, SharesDir::Set(shares), true, |_| true, None),
-        MacOsDecision::SandboxRefused(_)
-    ));
+    assert_eq!(
+        macos_decision(
+            false,
+            SharesDir::Set(shares.clone()),
+            true,
+            |_| true,
+            SandboxAdmission::None,
+            valid
+        ),
+        MacOsDecision::InsideSandbox
+    );
+    for marker in [SandboxAdmission::None, SandboxAdmission::Unset] {
+        assert!(matches!(
+            macos_decision(
+                false,
+                SharesDir::Set(shares.clone()),
+                true,
+                |_| true,
+                marker,
+                None
+            ),
+            MacOsDecision::SandboxRefused(_)
+        ));
+    }
 }
 
 #[test]

@@ -54,10 +54,10 @@ pub use ask::{MacOsDecision, in_sandbox_share, macos_decision};
 #[cfg(target_os = "linux")]
 pub(crate) use ask::{preview_nested, unshared};
 pub(crate) use memory::host_ram;
-pub use names::confined;
+pub use names::{SandboxAdmission, confined};
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
-pub use names::confined_in;
+pub use names::{confined_in, sandbox_admission};
 pub use room::Settings;
 #[cfg(any(target_os = "macos", test))]
 #[doc(hidden)]

@@ -245,6 +245,7 @@ fn inspect_admission(mem_bytes: u64) -> AdmissionPlan {
         host::shares_dir(file.as_deref()),
         host::confined(),
         host::confined_in,
+        host::sandbox_admission(),
         share.as_deref(),
     ) {
         MacOsDecision::Pooled => {

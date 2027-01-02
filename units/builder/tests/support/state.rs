@@ -69,6 +69,11 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
         .await
         .unwrap();
     let (examples, _) = c.examples("req.builder.run.v2").unwrap();
+    let test_slots: std::collections::BTreeMap<String, u32> = examples
+        .iter()
+        .filter_map(|e| e.value["body"]["repo"].as_str())
+        .map(|repo| (repo.to_owned(), 1))
+        .collect();
     let request = |id: &str| {
         examples
             .iter()
@@ -161,7 +166,9 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
             .unwrap();
     }
     program(hub, root, c).await;
-    Worker::new(lane).with_admin(Arc::new(Played::new()))
+    Worker::new(lane)
+        .with_admin(Arc::new(Played::new()))
+        .with_test_slots(test_slots)
 }
 
 /// The program that the pieces of `req.builder.program` are asked of.

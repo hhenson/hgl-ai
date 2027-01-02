@@ -174,7 +174,7 @@ pub(crate) fn denies_path(op: &std::ffi::CStr, path: &Path) -> io::Result<bool> 
 }
 
 #[cfg(target_os = "macos")]
-fn denies_service(service: &std::ffi::CStr) -> io::Result<bool> {
+pub(crate) fn denies_service(service: &std::ffi::CStr) -> io::Result<bool> {
     let op = c"mach-lookup";
     // SAFETY: F_GLOBAL_NAME takes one live NUL-terminated service name.
     let answer =

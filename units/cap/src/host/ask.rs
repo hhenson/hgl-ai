@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use super::entry::{Entry, INSIDE, entries, next};
 use super::memory::{available, host_ram};
+#[cfg(any(target_os = "macos", test))]
+use super::names::SandboxAdmission;
 use super::names::{Files, Name, Names};
 #[cfg(target_os = "linux")]
 use super::names::{PREFIX, Sockets, parse_sockets};
@@ -580,31 +582,47 @@ pub fn macos_decision(
     shares_dir: SharesDir,
     confined: bool,
     dir_confined: impl FnOnce(&Path) -> bool,
+    sandbox_admission: SandboxAdmission,
     share: Option<&str>,
 ) -> MacOsDecision {
     if pooled {
         return MacOsDecision::Pooled;
     }
-    let sandbox_check = || match in_sandbox_share(share) {
-        Ok(()) => MacOsDecision::InsideSandbox,
-        Err(e) => MacOsDecision::SandboxRefused(e.to_string()),
+    let held_in_sandbox = || {
+        if sandbox_admission == SandboxAdmission::Held {
+            return MacOsDecision::InsideSandbox;
+        }
+        match in_sandbox_share(share) {
+            Ok(()) => MacOsDecision::InsideSandbox,
+            Err(e) => MacOsDecision::SandboxRefused(e.to_string()),
+        }
     };
     match shares_dir {
         SharesDir::Set(dir) => {
             if dir_confined(&dir) {
-                sandbox_check()
+                held_in_sandbox()
             } else {
                 MacOsDecision::Active(dir)
             }
         }
         SharesDir::Unset => {
-            if confined && in_sandbox_share(share).is_ok() {
+            if confined
+                && (sandbox_admission == SandboxAdmission::Held || in_sandbox_share(share).is_ok())
+            {
                 MacOsDecision::InsideSandbox
             } else {
                 MacOsDecision::Unset
             }
         }
-        SharesDir::Missing | SharesDir::Denied(_) if confined => sandbox_check(),
+        SharesDir::Missing | SharesDir::Denied(_) if confined => {
+            if sandbox_admission == SandboxAdmission::Held || in_sandbox_share(share).is_ok() {
+                MacOsDecision::InsideSandbox
+            } else if sandbox_admission == SandboxAdmission::Unset {
+                MacOsDecision::Unset
+            } else {
+                held_in_sandbox()
+            }
+        }
         SharesDir::Missing => MacOsDecision::Unset,
         SharesDir::Denied(msg) | SharesDir::Invalid(msg) => MacOsDecision::Invalid(msg),
     }
