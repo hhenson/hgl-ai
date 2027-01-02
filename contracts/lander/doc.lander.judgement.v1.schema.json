@@ -167,14 +167,14 @@
                 "ask": {"enum": []}
               },
               "oneOf": [
-                {"required": ["review"]},
+                {"type": "object", "required": ["review"]},
                 {"const": "read"},
-                {"required": ["signoff"]},
-                {"required": ["findings"]},
-                {"required": ["gate"]},
-                {"required": ["chain"]},
-                {"required": ["head"]},
-                {"required": ["owner"]},
+                {"type": "object", "required": ["signoff"]},
+                {"type": "object", "required": ["findings"]},
+                {"type": "object", "required": ["gate"]},
+                {"type": "object", "required": ["chain"]},
+                {"type": "object", "required": ["head"]},
+                {"type": "object", "required": ["owner"]},
                 {"const": "ask"}
               ]
             }

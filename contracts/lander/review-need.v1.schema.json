@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "review-need.v1: one review stage still needed, as typed data in doc.lander.judgement.v1 and needs-answer.v1. The shape is units/lander/src/review_judge/need.rs ReviewNeed, including Accepts, Barred, After, Refused and Cause, and the serialized review fact, proof, main and carry types. A reader matches offers by glob and set membership; it does not read review policy or judge facts. Ids and globs have the policy's bounds. `stacked` requires an exact receipt on the published base of a clean train.",
+  "description": "review-need.v1: one review stage still needed, as typed data in doc.lander.judgement.v1 and needs-answer.v1. A part; each example is the value alone. The shape is units/lander/src/review_judge/need.rs ReviewNeed, including Accepts, Barred, After, Refused and Cause, and the serialized review fact, proof, main and carry types. A reader matches offers by glob and set membership; it does not read review policy or judge facts. Ids and globs have the policy's bounds. `stacked` requires an exact receipt on the published base of a clean train.",
   "type": "object",
   "required": ["rule", "path", "stage", "role", "last", "accepts", "refused"],
   "properties": {
@@ -97,7 +97,25 @@
         "seat_not": {
           "description": "Seats that the stage refuses, in the same Barred form. Valid policy names contributors or an earlier stage.",
           "type": "array",
-          "items": {"$ref": "#/properties/accepts/properties/family_not/items"}
+          "items": {
+            "type": "object",
+            "required": ["by", "names"],
+            "properties": {
+              "by": {"$ref": "#/properties/accepts/properties/family_not/items/properties/by"},
+              "names": {
+                "description": "Fact<Vec<String>> of seats, or why they are not known.",
+                "type": "object",
+                "properties": {
+                  "known": {"type": "array", "items": {"type": "string"}},
+                  "unknown": {"type": "string", "minLength": 1}
+                },
+                "oneOf": [
+                  {"required": ["known"], "properties": {"unknown": {"enum": []}}},
+                  {"required": ["unknown"], "properties": {"known": {"enum": []}}}
+                ]
+              }
+            }
+          }
         },
         "main": {
           "description": "TrainMain: any main; an exact receipt on the published base of a clean train (stacked); current or provably disjoint main; or current main only.",
@@ -215,8 +233,8 @@
                 "oneOf": [
                   {"const": "current"},
                   {"const": "disjoint"},
-                  {"required": ["published"], "properties": {"not_carried": {"enum": []}}},
-                  {"required": ["not_carried"], "properties": {"published": {"enum": []}}}
+                  {"type": "object", "required": ["published"], "properties": {"not_carried": {"enum": []}}},
+                  {"type": "object", "required": ["not_carried"], "properties": {"published": {"enum": []}}}
                 ]
               },
               "carry": {"$ref": "#/properties/accepts/properties/carry/items"},
@@ -263,17 +281,17 @@
             },
             "oneOf": [
               {"const": "early"},
-              {"required": ["verdict"]},
-              {"required": ["writer"]},
-              {"required": ["proof"]},
-              {"required": ["who"]},
-              {"required": ["main"]},
-              {"required": ["carry"]},
-              {"required": ["family"]},
-              {"required": ["seat"]},
-              {"required": ["unknown"]},
-              {"required": ["order"]},
-              {"required": ["finding"]}
+              {"type": "object", "required": ["verdict"]},
+              {"type": "object", "required": ["writer"]},
+              {"type": "object", "required": ["proof"]},
+              {"type": "object", "required": ["who"]},
+              {"type": "object", "required": ["main"]},
+              {"type": "object", "required": ["carry"]},
+              {"type": "object", "required": ["family"]},
+              {"type": "object", "required": ["seat"]},
+              {"type": "object", "required": ["unknown"]},
+              {"type": "object", "required": ["order"]},
+              {"type": "object", "required": ["finding"]}
             ]
           }
         }
