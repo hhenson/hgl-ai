@@ -61,5 +61,5 @@ consumes = [
   "evt.watcher.stall.v2",
   "evt.watcher.stall.v4",
   "evt.watcher.stall.v6",
-  "evt.watcher.stall.v8",
+  "evt.watcher.stall.v9",
 ]
