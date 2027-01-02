@@ -288,21 +288,34 @@ fn join(text: &mut Value, more: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The first artifacts of each step of a build's note. A package can have thousands of files,
-/// and two such notes are more than a role reads of one request.
+/// The first artifacts of each step of a build's note, and of any failed first attempt.
+/// A package can have thousands of files, and two such notes are more than a role reads
+/// of one request. When the builder has already cut a list, `artifacts_total` gives the
+/// full count.
 fn few_artifacts(note: &mut Value) {
-    const MOST: usize = 10;
+    fn shorten(entry: &mut Value) {
+        const MOST: usize = 10;
+        let total = entry.get("artifacts_total").and_then(Value::as_u64);
+        let Some(files) = entry.get_mut("artifacts").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let total = total.unwrap_or(0).max(files.len() as u64);
+        if files.len() > MOST {
+            files.truncate(MOST);
+        }
+        let shown = files.len() as u64;
+        if total > shown {
+            files.push(json!(format!("and {} more", total - shown)));
+        }
+    }
+
     let steps = note
         .pointer_mut("/body/steps")
         .and_then(Value::as_array_mut);
     for step in steps.into_iter().flatten() {
-        let Some(files) = step.get_mut("artifacts").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        let all = files.len();
-        if all > MOST {
-            files.truncate(MOST);
-            files.push(json!(format!("and {} more", all - MOST)));
+        shorten(step);
+        if let Some(first) = step.get_mut("first_attempt") {
+            shorten(first);
         }
     }
 }
@@ -2028,22 +2041,153 @@ mod tests {
 
     #[test]
     fn a_build_of_many_files_is_short_in_the_history() {
-        let files: Vec<_> = (0..6746).map(|i| format!("pack/file-{i}")).collect();
-        let env = json!({"id":"note-1","kind":"note.build","v":2,"time":"20261218T000000Z",
-            "sender":"builder.one","to":"designer"});
-        let steps = json!([{"name":"fmt"},{"name":"pack","artifacts":files}]);
-        let bytes = serde_json::to_vec(&json!({"env":env,"body":{"steps":steps}})).unwrap();
-        let note = Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap();
-        let mut note = note.to_json();
+        let files = |prefix: &str, n: usize| -> Vec<String> {
+            (0..n).map(|i| format!("{prefix}/file-{i}")).collect()
+        };
+        let build_note = |steps: Value| -> Value {
+            let env = json!({"id":"note-1","kind":"note.build","v":2,"time":"20261218T000000Z",
+                "sender":"builder.one","to":"designer"});
+            let bytes = serde_json::to_vec(&json!({"env":env,"body":{"steps":steps}})).unwrap();
+            Message::decode(&bytes, kit::Place::new("notes", 1))
+                .unwrap()
+                .to_json()
+        };
+
+        // Uncut lists: > 10 truncated, <= 10 unchanged.
+        let mut note = build_note(json!([
+            {"name":"fmt"},
+            {"name":"pack","artifacts":files("pack", 6746)},
+            {"name":"ten","artifacts":files("ten", 10)},
+            {"name":"two","artifacts":["a", "b"]}
+        ]));
         few_artifacts(&mut note);
         let shown = list(&note["body"]["steps"][1], "artifacts");
         assert_eq!(shown.len(), 11);
         assert_eq!(shown[9], "pack/file-9");
         assert_eq!(shown[10], "and 6736 more");
-        note["body"]["steps"][1]["artifacts"] = json!(["a", "b"]);
-        let short = note.clone();
+        assert_eq!(
+            list(&note["body"]["steps"][2], "artifacts"),
+            files("ten", 10)
+                .into_iter()
+                .map(|s| json!(s))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            list(&note["body"]["steps"][3], "artifacts"),
+            vec![json!("a"), json!("b")]
+        );
+
+        // Builder-cut lists: > 10 and <= 10 (including 0 and 10) with artifacts_total,
+        // and defensive fallback to files.len() when artifacts_total <= files.len().
+        let mut note = build_note(json!([
+            {"name":"cut-many","artifacts":files("many", 25),"artifacts_total":6746},
+            {"name":"cut-few","artifacts":files("few", 5),"artifacts_total":42},
+            {"name":"cut-ten","artifacts":files("ten", 10),"artifacts_total":15},
+            {"name":"cut-none","artifacts":[],"artifacts_total":3},
+            {"name":"stale-many","artifacts":files("stale", 12),"artifacts_total":5},
+            {"name":"stale-few","artifacts":["a", "b", "c"],"artifacts_total":2}
+        ]));
         few_artifacts(&mut note);
-        assert_eq!(note, short);
+        let steps = &note["body"]["steps"];
+        let cut_many = list(&steps[0], "artifacts");
+        assert_eq!(cut_many.len(), 11);
+        assert_eq!(cut_many[9], "many/file-9");
+        assert_eq!(cut_many[10], "and 6736 more");
+
+        let cut_few = list(&steps[1], "artifacts");
+        assert_eq!(cut_few.len(), 6);
+        assert_eq!(cut_few[4], "few/file-4");
+        assert_eq!(cut_few[5], "and 37 more");
+
+        let cut_ten = list(&steps[2], "artifacts");
+        assert_eq!(cut_ten.len(), 11);
+        assert_eq!(cut_ten[9], "ten/file-9");
+        assert_eq!(cut_ten[10], "and 5 more");
+
+        assert_eq!(list(&steps[3], "artifacts"), vec![json!("and 3 more")]);
+
+        let stale_many = list(&steps[4], "artifacts");
+        assert_eq!(stale_many.len(), 11);
+        assert_eq!(stale_many[9], "stale/file-9");
+        assert_eq!(stale_many[10], "and 2 more");
+
+        assert_eq!(
+            list(&steps[5], "artifacts"),
+            vec![json!("a"), json!("b"), json!("c")]
+        );
+    }
+
+    #[test]
+    fn first_attempt_artifacts_are_short_in_the_history() {
+        let files = |prefix: &str, n: usize| -> Vec<String> {
+            (0..n).map(|i| format!("{prefix}/file-{i}")).collect()
+        };
+        let env = json!({"id":"note-1","kind":"note.build","v":1,"time":"20261218T000000Z",
+            "sender":"builder.one","to":"designer"});
+        let steps = json!([
+            {
+                "name":"retry-both",
+                "artifacts":files("pack", 2),
+                "artifacts_total":3,
+                "first_attempt":{
+                    "artifacts":files("pack@first", 1),
+                    "artifacts_total":2
+                }
+            },
+            {
+                "name":"retry-only-first-cut-many",
+                "first_attempt":{
+                    "artifacts":files("f1", 20),
+                    "artifacts_total":100
+                }
+            },
+            {
+                "name":"retry-only-first-uncut",
+                "first_attempt":{
+                    "artifacts":files("f2", 14)
+                }
+            },
+            {
+                "name":"retry-short",
+                "first_attempt":{
+                    "artifacts":["f3/a", "f3/b"]
+                }
+            }
+        ]);
+        let bytes = serde_json::to_vec(&json!({"env":env,"body":{"steps":steps}})).unwrap();
+        let mut note = Message::decode(&bytes, kit::Place::new("notes", 1))
+            .unwrap()
+            .to_json();
+        few_artifacts(&mut note);
+        let steps = &note["body"]["steps"];
+
+        assert_eq!(
+            list(&steps[0], "artifacts"),
+            vec![
+                json!("pack/file-0"),
+                json!("pack/file-1"),
+                json!("and 1 more")
+            ]
+        );
+        assert_eq!(
+            list(&steps[0]["first_attempt"], "artifacts"),
+            vec![json!("pack@first/file-0"), json!("and 1 more")]
+        );
+
+        let f1 = list(&steps[1]["first_attempt"], "artifacts");
+        assert_eq!(f1.len(), 11);
+        assert_eq!(f1[9], "f1/file-9");
+        assert_eq!(f1[10], "and 90 more");
+
+        let f2 = list(&steps[2]["first_attempt"], "artifacts");
+        assert_eq!(f2.len(), 11);
+        assert_eq!(f2[9], "f2/file-9");
+        assert_eq!(f2[10], "and 4 more");
+
+        assert_eq!(
+            list(&steps[3]["first_attempt"], "artifacts"),
+            vec![json!("f3/a"), json!("f3/b")]
+        );
     }
 
     /// The coordinator's request, to a topic by its parts or to its seat by name, is a

@@ -1379,6 +1379,15 @@
             "maximum": 1048576
           }
         },
+        "step_artifacts_listed": {
+          "type": "object",
+          "description": "Added (hgl-ai#8981): per-host maximum number of artifact paths listed in each step and failed attempt of a builder's `summary.v1` (hgl-ai#8916, hgl-ai#8918). Default 20 when absent. 0: no cut (list every kept artifact).",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1048576
+          }
+        },
         "resource_store_mib": {
           "type": "object",
           "description": "Per-host limit in MiB for all kept resource tar files together, independent of step_artifacts_mib. The builder applies changes without restarting. A host with no setting uses 1024 MiB. Zero means unlimited.",

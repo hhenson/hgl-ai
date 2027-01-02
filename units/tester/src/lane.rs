@@ -1100,7 +1100,7 @@ impl Lane {
         let shared = (cfg.scratch.as_deref())
             .map(|dir| format!("{:016x}", digest(dir.as_os_str().as_encoded_bytes())));
         let beside = format!(
-            "2 pool={} scratch={}",
+            "3 pool={} scratch={}",
             admission.is_some(),
             shared.as_deref().unwrap_or("none")
         );
@@ -1449,10 +1449,6 @@ impl Lane {
     pub(crate) fn apple_check(&self) -> Option<hgl_ai_kit::Check> {
         self.apple.check()
     }
-    /// After how long the hub gives a request again that a standby returned.
-    pub(crate) fn standby_return(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.figures().standby_return_seconds.into())
-    }
     pub(crate) fn artifact_wait(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.figures().artifact_wait_seconds.into())
     }
@@ -1698,7 +1694,12 @@ impl Lane {
     }
     /// Refuse a build whose work is replaced: its own, or that of the build it reuses. That
     /// one must be of the same unit and platform too, as `b` alone says whose work it is.
-    pub(crate) async fn in_force(&self, h: &dyn Hub, b: &Value) -> Result<()> {
+    pub(crate) async fn in_force(
+        &self,
+        h: &dyn Hub,
+        b: &Value,
+        cancel: Option<&Cancel>,
+    ) -> Result<()> {
         if let Some(why) = replaced(b) {
             bail!(why);
         }
@@ -1714,12 +1715,14 @@ impl Lane {
                 "different kept pack producer"
             );
             let mut maker_pieces = Pieces::of(h, self, &maker);
-            let maker_inv = maker_pieces.inventory(None).await?;
+            let mut maker_inv = maker_pieces.inventory(cancel).await?;
             let mut build_pieces = Pieces {
                 taken: maker_pieces.taken.take(),
                 ..Pieces::of(h, self, b)
             };
-            let build_inv = build_pieces.inventory(None).await?;
+            let mut build_inv = build_pieces.inventory(cancel).await?;
+            maker_inv.sort_unstable();
+            build_inv.sort_unstable();
             ensure!(maker_inv == build_inv, "different kept pack producer");
         }
         if b["ready_placement"].is_string() {
@@ -1747,7 +1750,7 @@ impl Lane {
         }
     }
     /// The build under test of the run `r`, where that is not the one with its tests.
-    async fn under_test(&self, h: &dyn Hub, r: &Value) -> Result<Option<Value>> {
+    async fn under_test(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<Option<Value>> {
         let Some(id) = r["for"].as_str() else {
             return Ok(None);
         };
@@ -1756,7 +1759,7 @@ impl Lane {
             source["unit"] == r["unit"] && source["repo"] == r["repo"],
             "wrong artifact under test"
         );
-        self.in_force(h, &source).await?;
+        self.in_force(h, &source, Some(cancel)).await?;
         Ok(Some(source))
     }
     fn task_root(&self, t: &Value) -> Result<PathBuf> {
@@ -1986,7 +1989,7 @@ impl Lane {
         crate::asker::check_build(r, &b)?;
         crate::plan::same_plan(r, &b)?;
         crate::plan::check_plan(r, &b)?;
-        self.in_force(h, &b).await?;
+        self.in_force(h, &b, Some(cancel)).await?;
         // If the builder record changed while we waited, use its current pack.
         let recipe = checked
             .filter(|(before, _)| **before == b)
@@ -2009,7 +2012,7 @@ impl Lane {
         let under_test = if diagnostic {
             None
         } else {
-            self.under_test(h, r).await?
+            self.under_test(h, r, cancel).await?
         };
         let place = self.place(id)?;
         let base = place.as_ref().map_or(&dir, |place| &place.dir);
@@ -2363,7 +2366,7 @@ pub fn prune_logs(root: &Path, keep: usize) {
             let Some(id) = dir.file_name().and_then(|id| id.to_str()) else {
                 continue;
             };
-            let Ok(Some(_idle)) = live.try_idle(id) else {
+            let Ok(_idle) = live.try_idle(id) else {
                 continue;
             };
             let gone = |r: std::io::Result<()>| match r {
@@ -2372,16 +2375,17 @@ pub fn prune_logs(root: &Path, keep: usize) {
             };
             // The next prune finds a run by its directory with the marker, so the directory
             // goes last, and under another name first: a removal cut short can take the marker
-            // before the rest. Taking the lock made its file anew.
+            // before the rest. `_idle` releases and removes the run's live file on drop.
             let pruned = logs.join(format!("{id}{PRUNED}"));
-            if gone(fs::remove_file(live.dir().join(id)))
-                && gone(fs::remove_file(root.join("index").join(id)))
+            if gone(fs::remove_file(root.join("index").join(id)))
                 && fs::rename(dir, &pruned).is_ok()
             {
                 remove_pruned(&pruned);
             }
         }
     }
+    drop(live);
+    Live::new(&logs).forget_own_idle();
 }
 
 fn remove_pruned(dir: &Path) {
@@ -4026,7 +4030,7 @@ mod piece_tests {
             maker["steps"] = json!([{"name":"pack","status":"pass","artifacts":["artifacts/pack/a","artifacts/pack/b"]}]);
             reused["steps"] = maker["steps"].clone();
             rev = builder.doc_update(&key, maker.clone(), rev).await.unwrap();
-            lane.in_force(&h, &reused).await.unwrap();
+            lane.in_force(&h, &reused, None).await.unwrap();
             assert!(inv_requests.lock().unwrap().is_empty());
 
             // 2. Both cut and matching after filtering @first/ and @resource/: passes.
@@ -4045,13 +4049,13 @@ mod piece_tests {
                         .into(),
                 );
             }
-            lane.in_force(&h, &reused).await.unwrap();
+            lane.in_force(&h, &reused, None).await.unwrap();
             assert_eq!(inv_requests.lock().unwrap().len(), 2);
 
-            // 3. Uncut maker matches cut reused build whose complete inventory is equal.
-            maker["steps"] = json!([{"name":"pack","status":"pass","artifacts":["artifacts/pack/a","artifacts/pack/b"]}]);
+            // 3. Uncut maker matches cut reused build regardless of line order.
+            maker["steps"] = json!([{"name":"pack","status":"pass","artifacts":["artifacts/pack/b","artifacts/pack/a"]}]);
             rev = builder.doc_update(&key, maker.clone(), rev).await.unwrap();
-            lane.in_force(&h, &reused).await.unwrap();
+            lane.in_force(&h, &reused, None).await.unwrap();
             assert_eq!(inv_requests.lock().unwrap().len(), 3);
 
             // 4. Cut builds whose inventories differ beyond the cut are refused.
@@ -4061,19 +4065,36 @@ mod piece_tests {
                 reuse_id.into(),
                 "artifacts/pack/a\nartifacts/pack/c\n".into(),
             );
-            let err = lane.in_force(&h, &reused).await.unwrap_err().to_string();
+            let err = lane
+                .in_force(&h, &reused, None)
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("different kept pack producer"), "{err}");
 
             // 5. Cut maker vs uncut reused build missing items beyond the cut is refused.
             reused["steps"] =
                 json!([{"name":"pack","status":"pass","artifacts":["artifacts/pack/a"]}]);
-            let err = lane.in_force(&h, &reused).await.unwrap_err().to_string();
+            let err = lane
+                .in_force(&h, &reused, None)
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("different kept pack producer"), "{err}");
         };
         tokio::select! {
             () = test => {}
             () = serve => panic!("builder stream closed"),
         }
+
+        // 6. Cancellation ends an unresponsive inventory fetch in in_force immediately.
+        let cancel = Cancel::default();
+        let fut = lane.in_force(&h, &reused, Some(&cancel));
+        tokio::pin!(fut);
+        assert!(futures::poll!(&mut fut).is_pending());
+        cancel.cancel();
+        let err = fut.await.unwrap_err().to_string();
+        assert_eq!(err, "ended");
     }
 }
 

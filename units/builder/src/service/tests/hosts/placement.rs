@@ -148,6 +148,15 @@ async fn a_pass_on_again_counts_only_when_the_retry_elects_a_builder() {
         let (memory, _) = fleet();
         let linux = Site::new(&memory, LINUX).await;
         let mac = Site::new(&memory, MAC).await;
+        for host in [LINUX, MAC] {
+            super::own::limits(
+                &memory,
+                &[&linux.worker, &mac.worker],
+                host,
+                &json!({"test_slots":1}),
+            )
+            .await;
+        }
         linux_recipe(&mac);
         let h = linux.h.as_ref();
         let ask = mac_iterate();

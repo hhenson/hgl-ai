@@ -27,7 +27,14 @@ async fn accepted(h: &Bus, root: &std::path::Path, contracts: &mut Contracts) ->
         .await
         .unwrap();
     let roots = Examples::new();
-    let builder = Builder::new(Contracts::open(&roots.roots()).unwrap(), worker(root).await);
+    let w = worker(root).await;
+    let repos: BTreeMap<_, _> = asks()
+        .iter()
+        .filter_map(|a| a["body"]["repo"].as_str())
+        .map(|repo| (repo.to_owned(), 1))
+        .collect();
+    w.slots.resize(w.slots.limit(), repos);
+    let builder = Builder::new(Contracts::open(&roots.roots()).unwrap(), w);
     let ctx = Ctx {
         unit: "builder".into(),
         hub: h.clone(),

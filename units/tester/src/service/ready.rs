@@ -107,7 +107,7 @@ impl Worker {
         let build = self.placed_build(h, r).await?;
         if let Some(build) = &build {
             ensure!(!self.fenced(h, r).await?, FENCED);
-            self.lane.in_force(h, build).await?;
+            self.lane.in_force(h, build, None).await?;
         }
         Ok(build)
     }

@@ -2583,3 +2583,118 @@ async fn fixed_main_cli_asks_each_pair_once_and_keeps_the_batch() {
         }
     }
 }
+
+/// hgl-ai#8850: `status` shows a missing or zero `builder.test_slots` key as a settings fault
+/// and never as a place in a queue, for both ended records and legacy queued records.
+#[tokio::test(start_paused = true)]
+async fn status_shows_missing_or_zero_test_slots_as_a_settings_fault_not_a_queue_place() {
+    for (case, set, detail) in [
+        ("missing", json!({}), "is not set in the rules"),
+        (
+            "zero",
+            json!({"test_slots":{"mac192":{"hgraph":0}}}),
+            "is 0",
+        ),
+    ] {
+        let (hub, _) = hub();
+        let builder = hub.connect("builder.mac192");
+        let op = hub.connect("operator");
+        let want = format!(
+            "settings fault: no TEST slot on mac192 for hgraph: \
+             builder.test_slots.mac192.hgraph {detail}"
+        );
+        let id = "20270102-073000-abcdef";
+        let asked = json!({"request":{"env":{"sender":"bridge.mac192","role":"implementor"}}});
+
+        // Case 1: already ended as not-run with the settings fault reason.
+        let ended = json!({
+            "v": 1, "id": id, "repo": "hgraph", "unit": "hgraph", "purpose": "iterate",
+            "platform": "macos", "arch": "aarch64", "host": "mac192", "status": "not-run",
+            "reason": want, "asked": asked, "steps": []
+        });
+        builder
+            .doc_create(&format!("{PREFIX}{id}"), ended)
+            .await
+            .unwrap();
+        let shown = client(&op, "status", &[id.into()], None).await.unwrap();
+        assert!(
+            shown.text.contains("NOT-RUN (settings fault)"),
+            "{case}: {}",
+            shown.text
+        );
+        assert!(shown.text.contains(&want), "{case}: {}", shown.text);
+        assert!(!shown.text.contains("queue:"), "{case}: {}", shown.text);
+        assert!(!shown.text.contains("position "), "{case}: {}", shown.text);
+        assert!(
+            shown
+                .text
+                .contains("hgl-ai rules set builder.test_slots.mac192.hgraph 1 --reason TEXT, then hgl-ai build again"),
+            "{case}: {}",
+            shown.text
+        );
+
+        // Case 2: legacy queued record with queue_position 1 while resources show missing/0.
+        let id2 = "20270102-073100-abcdef";
+        let queued = json!({
+            "v": 1, "id": id2, "repo": "hgraph", "unit": "hgraph", "purpose": "iterate",
+            "platform": "macos", "arch": "aarch64", "host": "mac192", "status": "queued",
+            "queue_position": 1,
+            "reason": "waits for a TEST slot (builder.test_slots.mac192.hgraph)",
+            "asked": asked, "steps": []
+        });
+        builder
+            .doc_create(&format!("{PREFIX}{id2}"), queued)
+            .await
+            .unwrap();
+        let host_set = if set["test_slots"]["mac192"].is_object() {
+            json!({"test_slots": set["test_slots"]["mac192"]})
+        } else {
+            json!({})
+        };
+        builder
+            .doc_create(
+                &format!("{}mac192", crate::service::resources::IN_FORCE),
+                json!({"host":"mac192","owner":1,"in_force":{"figures":{"slots":4},"set":host_set}}),
+            )
+            .await
+            .unwrap();
+        let shown = client(&op, "status", &[id2.into()], None).await.unwrap();
+        assert!(
+            shown.text.contains("QUEUED (settings fault)"),
+            "{case}: {}",
+            shown.text
+        );
+        assert!(shown.text.contains(&want), "{case}: {}", shown.text);
+        assert!(!shown.text.contains("queue:"), "{case}: {}", shown.text);
+        assert!(!shown.text.contains("position "), "{case}: {}", shown.text);
+        assert!(
+            shown.value["queue_position"].is_null(),
+            "{case}: {}",
+            shown.value
+        );
+        assert!(
+            shown
+                .text
+                .contains("hgl-ai rules set builder.test_slots.mac192.hgraph 1 --reason TEXT"),
+            "{case}: {}",
+            shown.text
+        );
+
+        // `list` and `summary` also omit queue position for a settings fault.
+        let listed = crate::render::list(std::slice::from_ref(&shown.value));
+        assert!(listed.contains(&want), "{case}: {listed}");
+        assert!(!listed.contains("#1"), "{case}: {listed}");
+        let mut summary: crate::build::Summary = serde_json::from_value(json!({
+            "v": 1, "id": id2, "repo": "hgraph", "host": "mac192", "platform": "macos",
+            "executor": "local", "started_at": "20270102T073100Z", "log_dir": "",
+            "status": "queued", "queue_position": 1, "reason": want, "steps": []
+        }))
+        .unwrap();
+        let rendered = crate::render::render(&summary);
+        assert!(rendered.contains(&want), "{case}: {rendered}");
+        assert!(!rendered.contains("position 1"), "{case}: {rendered}");
+        summary.status = crate::build::BuildStatus::NotRun;
+        let rendered = crate::render::render(&summary);
+        assert!(!rendered.contains("position 1"), "{case}: {rendered}");
+    }
+}
