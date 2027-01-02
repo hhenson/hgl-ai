@@ -10,7 +10,7 @@ use crate::{
     note_checks::check_pass,
     note_send::{self, Cause, Outbox, Pass, TurnHandler},
     prepared::{self, Answer, Bridge},
-    prompt, record,
+    programs, prompt, record,
     redact::single_line,
     review::Kind,
     run_lock::{Idle, RunLock},
@@ -24,6 +24,7 @@ use crate::{
     },
 };
 use anyhow::{Context as _, Result, ensure};
+use hgl_ai_kit::clock::{Clock as _, UtcClock};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell, collections::BTreeMap, fs::File, io::Write, os::unix::fs::OpenOptionsExt,
@@ -116,6 +117,14 @@ enum Unmade {
 }
 
 impl Checkout {
+    /// Make the programs of landed main ready, before the prompt says which are there.
+    fn programs(&self, env: &Env, j: &Job, limits: &Limits) {
+        let own = [self.dir.as_path(), self.trees.checkout.as_path()];
+        let _ = j
+            .runnable
+            .set(programs::prepare(env, j, limits, own, UtcClock.now()));
+    }
+
     fn lock_primary(made: &Value, j: &Job) -> Result<Self> {
         let meta = made["file"].clone();
         let file: TaskFile = serde_json::from_value(meta.clone())?;
@@ -1949,6 +1958,7 @@ async fn run_held(
             ck.forget_given(j)?;
             let main = work::read_work(&ck.dir)?.main;
             let ready = Ask::of(&ck.trees, main.as_deref())?;
+            ck.programs(env, j, &limits);
             let task = prompt::build(prompt::Context {
                 job: j,
                 file: &ck.meta,
@@ -2360,6 +2370,7 @@ async fn review_turn(
     };
     let limits = Limits::read(env);
     let relay = control.bridge.is_some();
+    ck.programs(env, j, &limits);
     let task = match review.kind {
         Kind::Review => {
             let given = prior.given.get(&j.session_name());

@@ -28,6 +28,7 @@ use tokio::{
 };
 
 mod author;
+pub(crate) use author::cargo_home as author_cargo_home;
 
 const HOST_OOM: &str = "host out of memory";
 /// Where the provider refused a turn without a message.
@@ -258,6 +259,12 @@ fn cap(
     }
     if let Some(dir) = reads {
         cmd.arg("--readable").arg(dir);
+    }
+    if let Some((dirs, path)) = j.runnable.get().and_then(|p| p.sandbox(session)) {
+        cmd.env("PATH", path);
+        for dir in dirs {
+            cmd.arg("--readable").arg(dir);
+        }
     }
     // Agy opens a pseudo-terminal for each command of its agent. Without this the
     // sandbox on Linux refuses it, and the agent can read but not run anything.

@@ -52,6 +52,8 @@ mod pin;
 mod platform;
 #[path = "prepared/mod.rs"]
 mod prepared;
+#[path = "programs/mod.rs"]
+mod programs;
 #[path = "record/mod.rs"]
 mod record;
 #[path = "relay/mod.rs"]

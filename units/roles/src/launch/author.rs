@@ -47,6 +47,13 @@ fn child(parent: &Path, name: &str, device: u64) -> Result<PathBuf> {
     Ok(path)
 }
 
+const ROOT: &str = "tmp/author-cargo";
+
+/// The author's CARGO_HOME, which [`grant`] makes.
+pub(crate) fn cargo_home(task: &Path) -> PathBuf {
+    task.join(ROOT).join("home")
+}
+
 pub(super) fn grant(
     cmd: &mut Command,
     env: &Env,
@@ -63,7 +70,7 @@ pub(super) fn grant(
         .unwrap_or_else(env::temp_dir)
         .canonicalize()
         .context("cannot check the host temporary directory for author Cargo")?;
-    let root = task.join("tmp/author-cargo");
+    let root = task.join(ROOT);
     ensure!(
         !root.starts_with(&temporary) && !temporary.starts_with(&root),
         "author Cargo storage overlaps the host temporary directory"

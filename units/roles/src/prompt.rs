@@ -166,6 +166,7 @@ pub fn build(c: Context<'_>) -> String {
     if let Some(merge) = c.merge {
         merging(&mut s, merge);
     }
+    programs(j, &mut s);
     skills(
         &mut s,
         j,
@@ -283,6 +284,13 @@ fn skills(
             include_str!("../skills/waits.md")
         ))
     );
+}
+
+/// The programs of landed main that the turn was given, or why it has one not.
+fn programs(j: &Job, s: &mut String) {
+    if let Some(programs) = j.runnable.get() {
+        programs.told(s);
+    }
 }
 
 /// How to read a log, for what is installed, and then `more`.
@@ -421,6 +429,7 @@ pub fn review(
     s.push_str("Git cannot be used in this turn. The role has checked the head, main and the range of the diff, so none of that is a limitation.\n");
     s.push_str("The author's Ready starts with one plain sentence for the owner: what the change lets the user do, or what no longer goes wrong. If you have it and it says what the change does not do, that is a finding.\n");
     s.push_str("Where the note has the coordinator's record of the passing Ready run, after the quoted text of the author, that record is no word of the author: the coordinator read it from the results of the tester and the builder. A run record that you do not have is a limitation and no finding, unless the change's own rule asks for it.\n");
+    programs(j, &mut s);
     review_rounds(&mut s, r, scope);
     s.push_str(REVIEW_REUSE);
     let mut receipt = json!({"repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,

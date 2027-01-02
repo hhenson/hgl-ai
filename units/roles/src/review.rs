@@ -1359,7 +1359,7 @@ enum DisputeOutcome {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{job::example, limits::Limits, prompt};
 
@@ -2086,7 +2086,7 @@ mod tests {
         assert!(check(&unnamed).is_err());
     }
 
-    fn scope() -> Scope {
+    pub(crate) fn scope() -> Scope {
         Scope {
             main: "b".repeat(40),
             earlier_fetched: true,
