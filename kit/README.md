@@ -571,8 +571,7 @@ On Windows each step runs in a job. After the step, `windows::job::Job::finish` 
 left in it and waits until Windows counts no process there. Windows tells of each end, but
 may lose word, so the count is read again after `[kit] job_look_again` (default `1s`, from 1s
 to 60s) without any. It is read for each job, so a change needs no restart. A bad value
-gives a line in the log and the default. `HGL_AI_LOG=hgl_ai_kit::drain=debug` logs the value
-that each drain uses.
+gives a line in the log and the default.
 
 ## Ready, for systemd
 

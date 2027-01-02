@@ -401,7 +401,9 @@ fn execute(
             }
         })();
         // Even loss of the reply pipe must not strand the checkout.
-        job.finish_with_interval(drain.unwrap_or_else(job::resolve_drain_interval))?;
+        let drain = drain.unwrap_or_else(job::resolve_drain_interval);
+        tracing::debug!("job drain looks again after {}s", drain.seconds());
+        job.finish_with_interval(drain)?;
         Ok((ended, worker.wait()?))
     })?;
     let end = ended?;

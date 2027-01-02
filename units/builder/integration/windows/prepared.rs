@@ -601,30 +601,43 @@ async fn rules_in_force(
     }
 }
 
-/// The wait that each job drain of `output`'s processes used, from the log of the kit.
-fn drains(output: &std::process::Output) -> Vec<String> {
+/// The wait that each job drain of `output`'s processes was given, and how many of them
+/// read a host file with a bad setting: the kit warns at each such read.
+fn drains(output: &std::process::Output) -> (Vec<String>, usize) {
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{output:?}");
-    log.lines()
+    let waits = log
+        .lines()
         .filter_map(|line| line.split_once("job drain looks again after "))
         .map(|(_, wait)| wait.trim().to_owned())
-        .collect()
+        .collect();
+    let local = log
+        .matches("using the default wait for the end of a job")
+        .count();
+    (waits, local)
 }
 
-/// Run `command` with a host file that says 2s, which is no default, and the log of drains.
+/// Run `command` with this `job_look_again` in the host file, and the log of drains.
 /// Each owner and supervisor holds stderr, so its end is the end of the last of them.
-fn log_drains(command: &mut Command, dir: &Path) -> Child {
+fn log_drains(command: &mut Command, dir: &Path, local: &str) -> Child {
     let host_file = dir.join("host.toml");
-    fs::write(&host_file, "[builder]\n[kit]\njob_look_again = \"2s\"\n").unwrap();
+    let settings = format!("[builder]\n[kit]\njob_look_again = {local:?}\n");
+    fs::write(&host_file, settings).unwrap();
     command
         .env(hgl_ai_kit::settings::HOST_FILE_ENV, host_file)
-        .env(hgl_ai_kit::log::HGL_AI_LOG, "hgl_ai_kit::drain=debug")
+        .env(
+            hgl_ai_kit::log::HGL_AI_LOG,
+            "hgl_ai_builder=debug,hgl_ai_kit=warn",
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap()
 }
+
+/// Out of bounds: whoever reads it takes the default of 1s, and the kit warns.
+const BAD: &str = "0s";
 
 /// A source with one commit of `demo/sample`, whose one step passes.
 fn sample(source: &Path) -> String {
@@ -648,11 +661,14 @@ fn both_jobs_of_a_hub_build_drain_with_the_interval_in_force_in_the_service() {
         .args(["--exact", "windows::prepared::hub_builds_under_live_rules"])
         .args(["--ignored", "--nocapture"])
         .env("DRAIN_FIXTURE", dir.path());
-    let output = log_drains(&mut service, dir.path())
+    let output = log_drains(&mut service, dir.path(), BAD)
         .wait_with_output()
         .unwrap();
+    let (waits, local) = drains(&output);
     // The fetch and the step of the first build, then those of the second.
-    assert_eq!(drains(&output), ["5s", "5s", "7s", "7s"], "{output:?}");
+    assert_eq!(waits, ["5s", "5s", "7s", "7s"], "{output:?}");
+    // `Job::finish` in place of the passed interval would read the host file.
+    assert_eq!(local, 0, "{output:?}");
 }
 
 #[tokio::test]
@@ -708,22 +724,29 @@ fn local_builds_drain_with_the_interval_of_the_host_file() {
     let head = sample(&source);
     let root = dir.path().join("builder");
     let builder = || Command::new(env!("CARGO_BIN_EXE_hgl-ai-builder"));
-
-    let mut fetch = builder();
-    fetch
-        .args(["builder", "serve", "--fetch"])
-        .args([&root, &source]);
-    let mut fetch = log_drains(&mut fetch, dir.path());
-    // The end of the input lets the service end once its owner has.
-    let run = json!({"cmd":"run","id":FIRST,"head":head});
-    writeln!(fetch.stdin.take().unwrap(), "{run}").unwrap();
-    let output = fetch.wait_with_output().unwrap();
-    assert_eq!(drains(&output), ["2s", "2s"], "{output:?}");
-
-    let mut one = builder();
-    one.arg("build-one").arg(&source).arg("one");
-    let output = log_drains(&mut one, dir.path()).wait_with_output().unwrap();
-    assert_eq!(drains(&output), ["2s"], "{output:?}");
+    // The fetch and the step each read the file.
+    for (id, setting, wait, reads) in [(FIRST, "2s", "2s", 0), (SECOND, BAD, "1s", 2)] {
+        let mut fetch = builder();
+        fetch
+            .args(["builder", "serve", "--fetch"])
+            .args([&root, &source]);
+        let mut fetch = log_drains(&mut fetch, dir.path(), setting);
+        // The end of the input lets the service end once its owner has.
+        let run = json!({"cmd":"run","id":id,"head":head});
+        writeln!(fetch.stdin.take().unwrap(), "{run}").unwrap();
+        let output = fetch.wait_with_output().unwrap();
+        let (waits, local) = drains(&output);
+        assert_eq!(waits, [wait, wait], "{output:?}");
+        assert_eq!(local, reads, "{output:?}");
+    }
+    // The supervisor of build-one has the kit read the file as it drains.
+    for (setting, reads) in [("2s", 0), (BAD, 1)] {
+        let mut one = builder();
+        one.arg("build-one").arg(&source).arg("one");
+        let one = log_drains(&mut one, dir.path(), setting);
+        let output = one.wait_with_output().unwrap();
+        assert_eq!(drains(&output).1, reads, "{output:?}");
+    }
 }
 
 #[test]
