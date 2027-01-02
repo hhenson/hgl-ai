@@ -34,6 +34,9 @@ macro_rules! forward_hub {
             async fn answer(&self, request: &Message, body: Value) -> hub::Result<()> {
                 self.0.answer(request, body).await
             }
+            async fn answer_once(&self, request: &Message, body: Value) -> hub::Result<()> {
+                self.0.answer_once(request, body).await
+            }
             async fn answer_first(&self, request: &Message, body: Value) -> hub::Result<bool> {
                 self.0.answer_first(request, body).await
             }

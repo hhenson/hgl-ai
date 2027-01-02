@@ -90,6 +90,10 @@ super::forward::forward_hub! {
         read(format!("doc_keys {:?}", prefix));
         self.0.doc_keys(prefix).await
     }
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<hub::KeyPart> {
+        read(format!("doc_keys_from {:?}", (prefix, from)));
+        self.0.doc_keys_from(prefix, from).await
+    }
 }
 
 fn id(n: u64) -> String {
@@ -537,5 +541,61 @@ async fn conflict_belongs_to_both_ids_and_only_to_preview() -> anyhow::Result<()
                 Ok(())
             }),
         )
+        .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn count_forwards_answer_once_and_doc_keys_from() -> anyhow::Result<()> {
+    let (memory, clock) = MemoryHub::scripted();
+    let count = Count(
+        memory.connect("lander"),
+        Arc::new(tokio::sync::Semaphore::new(0)),
+        Arc::default(),
+    );
+
+    let mut requests = count.requests("lander").await?;
+    let (mut env, body) = Draft::new("req.lander.land", Value::Null)
+        .id("once-1")
+        .stamp("operator", &clock);
+    let subject = "_INBOX.operator.once-1".to_owned();
+    env.until = Some(clock.now() + chrono::Duration::minutes(1));
+    env.reply = Some(subject.clone());
+    let request = Message {
+        env,
+        body,
+        place: Place::new("REQ", 0),
+    };
+    memory.inject(&request.env.kind, request.encode());
+    let delivery = requests.next().await.unwrap()?;
+    let req = delivery.message.as_ref().unwrap();
+    let first = hgl_ai_kit::Reply::value(json!("first")).body(&req.env.id);
+    let second = hgl_ai_kit::Reply::value(json!("second")).body(&req.env.id);
+    count.answer_once(req, first.clone()).await?;
+    count.answer_once(req, second).await?;
+    assert_eq!(memory.take_reply(&subject).unwrap().body, first);
+    delivery.ack().await?;
+
+    count.doc_create("doc.lander.page.a", json!(1)).await?;
+    count.doc_create("doc.lander.page.b", json!(2)).await?;
+    CALLS
+        .scope(Default::default(), async {
+            let part = count
+                .doc_keys_from("doc.lander.page.", Some("doc.lander.page.b"))
+                .await?;
+            assert_eq!(
+                part,
+                hub::KeyPart {
+                    names: vec!["doc.lander.page.b".into()],
+                    next: None,
+                }
+            );
+            let (reads, _) = CALLS.with(|calls| calls.take());
+            assert_eq!(
+                reads.get("doc_keys_from (\"doc.lander.page.\", Some(\"doc.lander.page.b\"))"),
+                Some(&1)
+            );
+            assert!(!reads.keys().any(|k| k.starts_with("doc_keys ")));
+            Ok(())
+        })
         .await
 }

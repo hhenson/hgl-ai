@@ -73,6 +73,9 @@ crate::forward::forward_hub! {
     async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
         self.0.doc_keys(prefix).await
     }
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> hub::Result<hub::KeyPart> {
+        self.0.doc_keys_from(prefix, from).await
+    }
 }
 
 /// From now on the document is there and cannot be read.
@@ -444,5 +447,76 @@ async fn an_outcome_that_does_not_read_hides_no_landing() -> Result<()> {
         assert_eq!(said, landings, "{outcome} {state} {other}");
         running.stop().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_forwards_answer_once_and_doc_keys_from() -> Result<()> {
+    struct Paged(Arc<dyn Hub>);
+    crate::forward::forward_hub! {
+        Paged,
+        async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
+            self.0.fetch(id).await
+        }
+        async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {
+            self.0.settled(identity, durable, place).await
+        }
+        async fn doc_get(&self, name: &str) -> hub::Result<Option<Doc>> {
+            self.0.doc_get(name).await
+        }
+        async fn doc_get_at(&self, name: &str, revision: Revision) -> hub::Result<Option<Doc>> {
+            self.0.doc_get_at(name, revision).await
+        }
+        async fn doc_keys(&self, _prefix: &str) -> hub::Result<Vec<String>> {
+            Err(HubError::Invalid("unexpected unpaged doc_keys".into()))
+        }
+        async fn doc_keys_from(
+            &self,
+            prefix: &str,
+            from: Option<&str>,
+        ) -> hub::Result<hub::KeyPart> {
+            Ok(hub::KeyPart {
+                names: vec![format!("{prefix}{}", from.unwrap_or("start"))],
+                next: Some(format!("{prefix}next")),
+            })
+        }
+    }
+
+    let (memory, clock) = MemoryHub::scripted();
+    let wrapped = Interrupted(
+        Arc::new(Paged(Arc::new(memory.connect("lander")))),
+        Interruption::Garbled("doc.lander.unused"),
+    );
+
+    let mut requests = wrapped.requests("lander").await?;
+    let (mut env, body) = Draft::new("req.lander.land", Value::Null)
+        .id("once-1")
+        .stamp("operator", &clock);
+    let subject = "_INBOX.operator.once-1".to_owned();
+    env.until = Some(clock.now() + seconds(60));
+    env.reply = Some(subject.clone());
+    let request = Message {
+        env,
+        body,
+        place: Place::new("REQ", 0),
+    };
+    memory.inject(&request.env.kind, request.encode());
+    let delivery = requests.next().await.unwrap()?;
+    let req = delivery.message.as_ref().unwrap();
+    let first = Reply::value(json!("first")).body(&req.env.id);
+    let second = Reply::value(json!("second")).body(&req.env.id);
+    wrapped.answer_once(req, first.clone()).await?;
+    wrapped.answer_once(req, second).await?;
+    assert_eq!(memory.take_reply(&subject).unwrap().body, first);
+    delivery.ack().await?;
+
+    let part = wrapped.doc_keys_from("doc.lander.page.", Some("a")).await?;
+    assert_eq!(
+        part,
+        hub::KeyPart {
+            names: vec!["doc.lander.page.a".into()],
+            next: Some("doc.lander.page.next".into()),
+        }
+    );
     Ok(())
 }
