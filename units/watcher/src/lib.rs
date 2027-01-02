@@ -2,6 +2,7 @@
 //! `evt.watcher.stall`. Public is what the program and the tests outside the crate call, so
 //! that the compiler reports the rest where it has no caller.
 
+mod buckets;
 mod checks;
 pub mod command;
 mod disk;
