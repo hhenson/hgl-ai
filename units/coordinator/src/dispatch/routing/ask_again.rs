@@ -314,8 +314,9 @@ impl Handling<'_> {
         notes.extend(sent);
         let answers = row.answers(&order.intent, &notes, &worker.seat());
         if (by.seat.is_some() || by.wait) && answers > 0 && row.routing.landed.is_none() {
-            let rules = rules(hub).await?;
-            let candidate = row.review.current(&row.task, &rules, &self.landing);
+            let rules = self.reading.rules(hub).await?;
+            let rules = &rules.rules;
+            let candidate = row.review.current(&row.task, rules, &self.landing);
             if let Some(mut c) = candidate.and_then(|c| c.choice.ok()) {
                 let visit = row.review.visit();
                 c.writers.extend(row.routing.wrote(visit.as_ref()));
@@ -326,7 +327,7 @@ impl Handling<'_> {
                 let checks = ReviewChecks {
                     row,
                     candidate: &c,
-                    rules: &rules,
+                    rules,
                     snapshot: &snapshot,
                     landing: &self.landing,
                     after: row.routing.signoff_after(visit.as_ref()),
@@ -338,7 +339,7 @@ impl Handling<'_> {
                 if checks.carries().into_iter().any(|carry| {
                     checks
                         .check(base, carry)
-                        .is_ok_and(|f| f.clean_for(&notes, &rules, &tuning))
+                        .is_ok_and(|f| f.clean_for(&notes, rules, &tuning))
                 }) {
                     return refused("the reviewer has already answered the request cleanly".into());
                 }
@@ -409,10 +410,10 @@ impl Handling<'_> {
         let Some(revision) = revision else {
             return Ok(None);
         };
-        let rules = rules(hub).await?;
+        let rules = self.reading.rules(hub).await?;
         let Some(candidate) = row
             .review
-            .current(&row.task, &rules, &self.landing)
+            .current(&row.task, &rules.rules, &self.landing)
             .and_then(|s| s.choice.ok())
             .filter(|c| (c.pr, &c.head) == (now.pr, &now.head))
         else {
@@ -514,7 +515,12 @@ impl Handling<'_> {
         let stands = old.is_some_and(|o| order.supersedes.as_ref() == Some(&o.id));
         let has_review = old.is_some_and(|o| row.reviews_now(o));
         let recovered = order.again.as_ref().and_then(|a| a.rejected);
-        if published(hub, &note, i.recipient.as_ref()).await?.is_none() {
+        if self
+            .kept
+            .on_record_to(hub, &note, i.recipient.as_ref())
+            .await?
+            .is_none()
+        {
             if row.work.ended {
                 return Ok(Handled::Refused("the task is over".into()));
             }

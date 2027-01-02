@@ -36,8 +36,7 @@ pub(in crate::receiver::train) fn planned(
 ) -> Result<()> {
     let job = &body["job"];
     let unit = job["unit"].as_str().context("missing compile unit")?;
-    let schema = "file.builder.recipe.v3";
-    let plan = Activated::read(src, repo, &train.base, unit, judged, schema, || {
+    let plan = Activated::read(src, repo, &train.base, unit, judged, BUILD, || {
         Ok(src.inventory(&train.base)?.contains(unit))
     })?;
     ensure!(
@@ -90,6 +89,7 @@ fn verify(
     trigger: &str,
     script: impl Fn(&str) -> Result<String>,
 ) -> Result<()> {
+    recipe.validate_needs()?;
     let job = &body["job"];
     let unit = job["unit"].as_str().context("missing compile unit")?;
     let os = job["platform"]
@@ -98,6 +98,13 @@ fn verify(
     let cpu = job["arch"]
         .as_str()
         .context("missing compile architecture")?;
+    ensure!(
+        !recipe
+            .resource
+            .iter()
+            .any(|r| r.platforms.iter().any(|p| p == os)),
+        "a resource command is not reviewed"
+    );
     let steps = recipe
         .step
         .iter()
@@ -240,5 +247,73 @@ mod tests {
             refusal(&value, &body, &format!("{script}\n")),
             "unreviewed compile script pack.sh of repository"
         );
+    }
+
+    #[test]
+    fn undeclared_source_git_or_resource_needs_are_refused() {
+        let (base, body) = (recipe(), body());
+        // Producer needing an undeclared source fails both verify and Recipe::parse.
+        let mut missing_source = base.clone();
+        missing_source["step"][2]["needs"] = json!(["step:generate", "source:zlib"]);
+        assert_eq!(
+            refusal(&missing_source, &body, ""),
+            "step build needs source zlib, which is not declared"
+        );
+        let toml_missing = toml::to_string(&missing_source).unwrap();
+        assert!(Recipe::parse(&toml_missing, BUILD).is_err());
+
+        // Declaring [[source]] satisfies source:zlib, but not git:zlib.
+        missing_source["source"] = json!([{"name":"zlib","url":"https://example.invalid/zlib.tar.gz","sha256":"a".repeat(64)}]);
+        check(&missing_source, &body, "").unwrap();
+        Recipe::parse(&toml::to_string(&missing_source).unwrap(), BUILD).unwrap();
+
+        let mut wrong_kind = missing_source.clone();
+        wrong_kind["step"][2]["needs"] = json!(["step:generate", "git:zlib"]);
+        assert_eq!(
+            refusal(&wrong_kind, &body, ""),
+            "step build needs git zlib, which is not declared"
+        );
+        wrong_kind["git"] = json!([{"name":"zlib","repo":"zlib","rev":"b".repeat(40)}]);
+        check(&wrong_kind, &body, "").unwrap();
+        Recipe::parse(&toml::to_string(&wrong_kind).unwrap(), BUILD).unwrap();
+
+        // Even an unselected step on another platform cannot carry an undeclared source.
+        let mut other_os = base.clone();
+        other_os["step"].as_array_mut().unwrap().push(json!({
+            "name": "mac",
+            "run": "cargo build --locked",
+            "platforms": ["macos"],
+            "needs": ["source:missing"]
+        }));
+        assert_eq!(
+            refusal(&other_os, &body, ""),
+            "step mac needs source missing, which is not declared"
+        );
+
+        // Forward or self step dependency is refused.
+        let mut forward = base.clone();
+        forward["step"][1]["needs"] = json!(["step:build"]);
+        assert_eq!(
+            refusal(&forward, &body, ""),
+            "step generate needs step build, which is not before it"
+        );
+
+        // A [[resource]] targeting the build platform is unreviewed and refused;
+        // one targeting another OS does not block Linux.
+        let mut res = base;
+        res["resource"] = json!([{
+            "name": "sdk",
+            "mode": "plain",
+            "paths": ["src/**"],
+            "run": "sh build.sh",
+            "platforms": ["linux"],
+            "output": "out/sdk"
+        }]);
+        assert_eq!(
+            refusal(&res, &body, ""),
+            "a resource command is not reviewed"
+        );
+        res["resource"][0]["platforms"] = json!(["macos"]);
+        check(&res, &body, "").unwrap();
     }
 }
