@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::out::Seen;
 use crate::clock::Time;
 use crate::hub::{Answer, Doc, Hub, HubError, Message, Place, Result, Revision};
 
@@ -85,6 +86,27 @@ pub(super) enum Entry {
         tag: String,
         body: Value,
     },
+}
+
+/// Read a watched document together with its bucket's creation time so the recorded
+/// observation matches the exact value delivered to the step.
+pub(super) async fn watched_doc(hub: &dyn Hub, name: &str) -> Result<(Doc, Seen)> {
+    let (bucket, doc) = loop {
+        let before = hub.stream_state(name).await?.created;
+        let doc = hub.doc_get(name).await?;
+        let after = hub.stream_state(name).await?.created;
+        if before == after {
+            break (before, doc);
+        }
+    };
+    let doc = doc.unwrap_or_else(|| Doc {
+        name: name.to_owned(),
+        value: Value::Null,
+        revision: Revision(0),
+        created: hub.clock().now(),
+    });
+    let seen = Seen::of(&doc, bucket);
+    Ok((doc, seen))
 }
 
 impl Entry {

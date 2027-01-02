@@ -519,6 +519,7 @@ impl Seen {
     fn shell(&mut self, sort: &str, arguments: &[String], depth: usize) -> Result<(), Unreadable> {
         match sort {
             "eval" => self.text(&arguments.join(" "), depth),
+            "pwsh-eval" => self.text_as(&arguments.join(" "), depth, Shell::PowerShell),
             "cmd" => self.cmd(arguments, depth),
             "watch" => {
                 let options = Options::read(sort, arguments)?;

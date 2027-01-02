@@ -29,7 +29,12 @@ pub struct Record {
     pub epoch: String,
     /// Each write of the owner's counts it up; one that only appends leaves it.
     pub turn: u64,
-    pub state: Value,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_value"
+    )]
+    pub state: Option<Value>,
     pub entries: VecDeque<Entry>,
     /// Why the first entry cannot go on.
     pub hold: Option<String>,
@@ -65,10 +70,16 @@ impl Record {
     /// The state of work that is over goes with its last entry.
     pub fn rest(&mut self) {
         if self.closed {
-            self.state = Value::Null;
+            self.state = None;
             self.closed = self.entries.is_empty();
         }
     }
+}
+
+fn some_value<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 pub fn prefix(unit: &str) -> String {

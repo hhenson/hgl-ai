@@ -326,7 +326,7 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     };
     report_body(&mut host, BUILD_COMMIT, started_at(), boot);
     host.platform = cfg.platform.clone();
-    let (plan, _) = Plan::load(h.as_ref()).await?;
+    let (plan, _) = Plan::load_agent(h.as_ref(), &options.host).await?;
     // Before the first call of a helper. The save below stores them.
     let live = Live::default();
     take_limits(h.as_ref(), &mut host, options, &live).await;
@@ -357,6 +357,9 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     };
     store.save().await?;
     let mut feed = h.doc_watch(SET).await?;
+    let mut flights = h
+        .doc_watch_all(&flight::host_prefix(&options.host)?)
+        .await?;
     let mut rules = h.doc_watch(RULES).await?;
     let mut watch = upgrade::watch_binary(live);
     // The report is saved: only now is this agent ready for the service manager.
@@ -372,9 +375,10 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
             ()=&mut ready,if !told=>{told=true;continue;}
             _=upgrade::fired(&mut watch)=>return Ok(()),
             next=feed.next()=>{next.context("set watch ended")??;}
+            next=flights.next()=>{next.context("flight watch ended")??;}
             next=rules.next()=>{next.context("rules watch ended")??;}
         }
-        let (p, _) = Plan::load(h.as_ref()).await?;
+        let (p, _) = Plan::load_agent(h.as_ref(), &options.host).await?;
         if store.host.own_is_idle() && marker.there() {
             marker.tidy();
         }
@@ -501,7 +505,7 @@ impl Deployer<'_, '_> {
     }
     /// The set now no longer has this flight under way on this host.
     async fn ended_meanwhile(&self) -> Result<bool> {
-        let (live, _) = Plan::load(self.proof.hub).await?;
+        let (live, _) = Plan::load_agent(self.proof.hub, &self.flight.op().host).await?;
         let live = live.order_of(&self.flight.op().host);
         Ok(!live.is_some_and(|(f, ended)| !ended && f.id() == self.flight.id()))
     }
@@ -561,7 +565,7 @@ impl Deployer<'_, '_> {
     async fn verify(&self) -> Result<(Value, Option<String>)> {
         let f = self.flight;
         let op = f.op();
-        let (mut p, _) = Plan::load(self.proof.hub).await?;
+        let (mut p, _) = Plan::load_agent(self.proof.hub, &op.host).await?;
         ensure!(
             p.flight
                 .as_ref()
