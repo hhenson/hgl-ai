@@ -2,18 +2,19 @@
 //! ledgers. Only ordinary steps wait for earlier pools' queues (#6308).
 use super::capacity::{Capacity, Growth, Hold};
 use super::figures::Rules;
-use super::peaks::Peaks;
 use super::weights::Weights;
 use crate::Step;
-use crate::build::{AdmissionBlock, AdmissionWait};
+use crate::build::{AdmissionBlock, AdmissionWait, StepStatus, StepSummary};
 use crate::exec::HostError;
 use crate::rank::{self, Order, Place};
 use hgl_ai_kit::admission::{
     LEDGER_PREFIX, Predecessors, StartToken, ledger_path, publish, sidecar, waiter,
 };
 use hgl_ai_kit::clock::{Clock as WallClock, Time};
+use hgl_ai_kit::peaks::{Figures as PeakFigures, Measured as PeakMeasured, Peaks as KitPeaks};
 use hgl_ai_kit::rank::Rank;
 use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
@@ -41,7 +42,6 @@ type Started = (SliceRegistration, Option<String>, Duration);
 #[cfg(test)]
 type Clock = Box<dyn Fn(&Host) -> Duration + Send + Sync>;
 
-#[derive(Default)]
 struct State {
     reserved: u64,
     next_id: u64,
@@ -53,7 +53,7 @@ struct State {
     // Time already spent eligible, saved across group and width changes.
     paused: BTreeMap<(u64, usize), WaitTime>,
     waiter_dirty: bool,
-    peaks: Peaks,
+    peaks: PeakHistory,
     wakes: BTreeMap<u64, Wake>,
     /// Every build, also one that is full and so asks for no permit: a changed figure
     /// can raise its width.
@@ -61,6 +61,26 @@ struct State {
     /// The most each launch has been seen to hold, local or a peer's.
     reached: BTreeMap<String, u64>,
     reading: Option<PoolReading>,
+}
+
+impl State {
+    fn new(peaks: PeakHistory) -> Self {
+        Self {
+            reserved: 0,
+            next_id: 0,
+            running: BTreeMap::new(),
+            queue: VecDeque::new(),
+            attached: std::collections::BTreeSet::new(),
+            order: Order::default(),
+            paused: BTreeMap::new(),
+            waiter_dirty: false,
+            peaks,
+            wakes: BTreeMap::new(),
+            builds: BTreeMap::new(),
+            reached: BTreeMap::new(),
+            reading: None,
+        }
+    }
 }
 
 /// A build that has a place on the host, as long as it can ask for a permit.
@@ -174,7 +194,7 @@ struct Ask {
     small: bool,
     minimum: u64,
     jobs: usize,
-    need: Option<Need>,
+    step: Option<(String, Box<Step>)>,
 }
 
 impl Ask {
@@ -185,9 +205,9 @@ impl Ask {
         }
         // A whole-pool job estimate also needs the minimum idle percentage (#4491).
         let estimate = self
-            .need
+            .step
             .as_ref()
-            .and_then(|n| n.job_bytes)
+            .and_then(|(_, s)| s.memory_per_job_mib.map(|_| s.job_bytes()))
             .unwrap_or(0)
             .saturating_mul(self.jobs as u64)
             .min(minimum);
@@ -198,113 +218,345 @@ impl Ask {
     }
 }
 
-/// Recipe inputs for sizing a waiting step under the current rules.
-#[derive(Clone, PartialEq)]
-struct Need {
-    repo: String,
-    step: String,
-    cap: u64,
-    capped: bool,
-    job_bytes: Option<u64>,
-    recipe_jobs: Option<u32>,
-    budget: Option<u32>,
+/// Exact key for `(scope, step)`, and a unit-wide fallback key across purposes
+/// when `scope` is `[repo, unit, purpose]`.
+fn peak_key(scope: &str, step: &str) -> String {
+    serde_json::json!([scope, step]).to_string()
 }
 
-impl Need {
-    fn new(scope: &str, step: &Step) -> Self {
+fn fallback_key(scope: &str, step: &str) -> Option<String> {
+    let [repo, unit, _] = serde_json::from_str::<[serde_json::Value; 3]>(scope).ok()?;
+    Some(serde_json::json!([[repo, unit], step]).to_string())
+}
+
+fn peak_keys(scope: &str, step: &str) -> Vec<String> {
+    let mut keys = vec![peak_key(scope, step)];
+    if let Some(fallback) = fallback_key(scope, step) {
+        keys.push(fallback);
+    }
+    keys
+}
+
+/// A step that failed used its memory too. One that was stopped did not show its peak.
+/// A running step is credited without its page cache, so its peak is taken without it too
+/// where that was sampled: the cache would count as growth that never comes (hgl-ai#3068).
+fn measured_step(step: &StepSummary, at_us: i64) -> Option<PeakMeasured> {
+    let ended = matches!(step.status, StepStatus::Pass | StepStatus::Fail);
+    let peak = step.peak_bytes.filter(|n| *n > 0 && ended)?;
+    let held_peak = step.held_bytes.filter(|n| *n > 0).unwrap_or(peak);
+    Some(PeakMeasured {
+        held_peak,
+        jobs: step.jobs.unwrap_or(0),
+        at_us,
+    })
+}
+
+fn file_version(file: &Path) -> std::io::Result<Option<(u64, i64, i64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(meta) => Ok(Some((
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.len(),
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
+/// Measured step peaks backed by [`KitPeaks`]. Handles peer refreshes, retries
+/// after transient file errors, and startup learning from hub build records.
+struct PeakHistory {
+    file: PathBuf,
+    _scratch: Option<tempfile::TempDir>,
+    peaks: KitPeaks,
+    attached: bool,
+    kept: usize,
+    seen: Option<(u64, i64, i64, u64)>,
+    pending: Vec<(String, String, PeakMeasured)>,
+    failed: Option<String>,
+}
+
+impl PeakHistory {
+    fn new(shared: Option<PathBuf>, kept: usize) -> Self {
+        if let Some(file) = shared {
+            match KitPeaks::open(&file, kept) {
+                Ok(peaks) => {
+                    let seen = file_version(&file).ok().flatten();
+                    return Self {
+                        file,
+                        _scratch: None,
+                        peaks,
+                        attached: true,
+                        kept,
+                        seen,
+                        pending: Vec::new(),
+                        failed: None,
+                    };
+                }
+                Err(error) => {
+                    let why = error.to_string();
+                    tracing::warn!("sharing the step peaks: {why}");
+                    let scratch = tempfile::tempdir().expect("scratch dir for step peaks");
+                    let peaks = KitPeaks::open(&scratch.path().join("peaks"), kept)
+                        .expect("empty scratch peaks");
+                    return Self {
+                        file,
+                        _scratch: Some(scratch),
+                        peaks,
+                        attached: false,
+                        kept,
+                        seen: None,
+                        pending: Vec::new(),
+                        failed: Some(why),
+                    };
+                }
+            }
+        }
+        let scratch = tempfile::tempdir().expect("scratch dir for step peaks");
+        let file = scratch.path().join("peaks");
+        let peaks = KitPeaks::open(&file, kept).expect("empty scratch peaks");
         Self {
-            repo: scope.to_owned(),
-            step: step.name.clone(),
-            cap: step.memcap_bytes(),
-            capped: step.memcap_gb.is_some(),
-            recipe_jobs: step.jobs.or(step.min_jobs),
-            budget: step.job_budget_mib,
-            job_bytes: step.memory_per_job_mib.map(|_| step.job_bytes()),
+            file,
+            _scratch: Some(scratch),
+            peaks,
+            attached: true,
+            kept,
+            seen: None,
+            pending: Vec::new(),
+            failed: None,
         }
     }
 
-    fn jobs(&self, rules: &Rules, processors: usize) -> Result<usize, String> {
-        let explicit = rules
-            .jobs_by_step
-            .get(&self.step)
-            .copied()
-            .or(self.recipe_jobs);
-        let bytes = self.budget.map_or(self.cap, |m| u64::from(m) << 20);
-        let limit = self
-            .job_bytes
-            .map_or(usize::MAX, |job| (bytes / job) as usize);
-        let jobs = explicit
-            .map_or_else(|| rules.jobs.min(limit.max(1)), |n| n as usize)
-            .min(processors.max(1));
-        if jobs > limit {
-            return Err(format!(
-                "step {} requests {jobs} jobs, job budget holds {limit}",
-                self.step
-            ));
-        }
-        Ok(jobs)
+    fn unshared(&self) -> bool {
+        !self.pending.is_empty()
     }
 
-    fn measured(&self, peaks: &Peaks, policy: &Rules) -> Option<Reserves> {
-        if policy.peak_runs == 0 {
-            return None;
+    fn set_kept(&mut self, kept: usize) {
+        if self.kept == kept {
+            return;
         }
-        let runs = peaks.recent(&self.repo, &self.step, policy.peak_runs);
-        (!runs.is_empty()).then(|| Reserves {
-            peak: runs.iter().map(|r| r.0).max(),
-            runs: runs
-                .iter()
-                .map(|&(peak, jobs)| {
-                    let padded = super::figures::above(peak, policy.margin, policy.least_margin);
-                    let charge =
-                        (u128::from(padded) * u128::from(policy.count_percent)).div_ceil(100);
-                    (charge as u64, jobs)
-                })
-                .collect(),
-            job: self.job_bytes.unwrap_or(0),
-            most: self.cap.min(policy.total),
-        })
+        self.kept = kept;
+        if self.attached && self.pending.is_empty() {
+            match KitPeaks::open(&self.file, kept) {
+                Ok(peaks) => {
+                    self.peaks = peaks;
+                    self.seen = file_version(&self.file).ok().flatten();
+                    self.told(Ok(()));
+                }
+                Err(e) => {
+                    self.attached = false;
+                    self.told(Err(e));
+                }
+            }
+        }
     }
 
-    /// What it reserves with a number of jobs.
-    fn reserves(&self, peaks: &Peaks, rules: &Rules) -> Reserves {
-        let fixed = |bytes| Reserves {
-            peak: None,
-            runs: vec![(bytes, 0)],
-            job: 0,
-            most: u64::MAX,
+    fn told(&mut self, done: std::io::Result<()>) -> bool {
+        let failed = done.err().map(|e| e.to_string());
+        if let Some(why) = &failed
+            && self.failed != failed
+        {
+            tracing::warn!("sharing the step peaks: {why}");
+        }
+        self.failed = failed;
+        self.failed.is_none()
+    }
+
+    /// Flush any measurements that failed to write, or reload the file if a peer updated it.
+    fn sync(&mut self) -> bool {
+        if !self.attached || !self.pending.is_empty() {
+            let mut real = match KitPeaks::open(&self.file, self.kept) {
+                Ok(peaks) => peaks,
+                Err(e) => return self.told(Err(e)),
+            };
+            for (key, run, m) in &self.pending {
+                if let Err(e) = real.record(key, run, *m) {
+                    return self.told(Err(e));
+                }
+            }
+            self.peaks = real;
+            self.attached = true;
+            self.pending.clear();
+            self.seen = file_version(&self.file).ok().flatten();
+            return self.told(Ok(()));
+        }
+        let version = match file_version(&self.file) {
+            Ok(v) => v,
+            Err(e) => return self.told(Err(e)),
         };
-        if let Some(measured) = self.measured(peaks, rules) {
-            return measured;
+        if version.is_none() || version == self.seen {
+            return self.told(Ok(()));
         }
-        // Without a measured run, the recipe's own estimate for its jobs, where it has one.
-        match self.job_bytes {
-            Some(job) => Reserves { job, ..fixed(0) },
-            None if self.capped => fixed(self.cap),
-            None => fixed(self.cap.min(rules.unmeasured)),
+        match KitPeaks::open(&self.file, self.kept) {
+            Ok(peaks) => {
+                self.peaks = peaks;
+                self.seen = version;
+                self.told(Ok(()))
+            }
+            Err(e) => self.told(Err(e)),
         }
+    }
+
+    fn record_one(&mut self, key: String, run: String, m: PeakMeasured) {
+        if m.held_peak == 0 {
+            return;
+        }
+        if !self.attached || !self.pending.is_empty() {
+            self.sync();
+        }
+        if self.attached && self.pending.is_empty() {
+            match self.peaks.record(&key, &run, m) {
+                Ok(()) => {
+                    self.seen = file_version(&self.file).ok().flatten();
+                    self.told(Ok(()));
+                    return;
+                }
+                Err(e) => {
+                    self.attached = false;
+                    self.told(Err(e));
+                }
+            }
+        } else {
+            let _ = self.peaks.record(&key, &run, m);
+        }
+        self.pending.push((key, run, m));
+    }
+
+    fn record(&mut self, scope: &str, id: &str, step: &StepSummary) -> bool {
+        let Some(m) = step.peak_at_us.and_then(|at| measured_step(step, at)) else {
+            return false;
+        };
+        for key in peak_keys(scope, &step.name) {
+            self.record_one(key, id.to_owned(), m);
+        }
+        true
+    }
+
+    /// Populate unmeasured keys from the hub's records of former builds on `host`.
+    /// Keys that already have measurements in the shared file are left untouched so
+    /// hub records (which omit `held_bytes`) never overwrite live held peaks (#3068).
+    fn learn<'a>(&mut self, builds: impl IntoIterator<Item = &'a serde_json::Value>, host: &str) {
+        let mut by_key: BTreeMap<String, BTreeMap<String, PeakMeasured>> = BTreeMap::new();
+        for build in builds {
+            let Some(id) = build["id"].as_str() else {
+                continue;
+            };
+            if build["host"] != host || !build["reused"].is_null() {
+                continue;
+            }
+            let scope = super::peaks::scope(build);
+            let ended = build["ended_at"].as_str().and_then(crate::parse_stamp);
+            let ended = ended.map_or(0, |t| t.timestamp_micros());
+            for row in build["steps"].as_array().into_iter().flatten() {
+                let Ok(step) = serde_json::from_value::<StepSummary>(row.clone()) else {
+                    continue;
+                };
+                let at_us = step.peak_at_us.unwrap_or(ended);
+                let Some(m) = measured_step(&step, at_us) else {
+                    continue;
+                };
+                for key in peak_keys(&scope, &step.name) {
+                    let entry = by_key
+                        .entry(key)
+                        .or_default()
+                        .entry(id.to_owned())
+                        .or_insert(m);
+                    entry.at_us = entry.at_us.max(m.at_us);
+                    if (m.held_peak, m.jobs) > (entry.held_peak, entry.jobs) {
+                        (entry.held_peak, entry.jobs) = (m.held_peak, m.jobs);
+                    }
+                }
+            }
+        }
+        for (key, runs) in by_key {
+            if self.raw_peak(&key, usize::MAX) > 0 {
+                continue;
+            }
+            let mut newest: Vec<_> = runs.into_iter().collect();
+            newest.sort_unstable_by(|(id_a, a), (id_b, b)| (b.at_us, id_b).cmp(&(a.at_us, id_a)));
+            for (run, m) in newest.into_iter().take(self.kept) {
+                self.record_one(key.clone(), run, m);
+            }
+        }
+    }
+
+    fn raw_peak(&self, key: &str, runs: usize) -> u64 {
+        let f = PeakFigures {
+            runs,
+            kept: self.kept,
+            margin_percent: 0,
+            margin_least: 0,
+            unmeasured: 0,
+        };
+        self.peaks.expect(key, u64::MAX, 0, 0, &f)
+    }
+
+    /// Resolve the key to query (exact scope, or unit-wide fallback across purposes)
+    /// and its highest raw measured peak over `runs` (0 when unmeasured).
+    fn resolve(&self, scope: &str, step: &str, runs: usize) -> (String, u64) {
+        let exact = peak_key(scope, step);
+        let raw = self.raw_peak(&exact, runs);
+        if raw > 0 {
+            return (exact, raw);
+        }
+        if let Some(fallback) = fallback_key(scope, step) {
+            let fb_raw = self.raw_peak(&fallback, runs);
+            if fb_raw > 0 {
+                return (fallback, fb_raw);
+            }
+        }
+        (exact, 0)
+    }
+
+    fn expect(&self, key: &str, limit: u64, jobs: usize, per_job: u64, f: &PeakFigures) -> u64 {
+        self.peaks.expect(key, limit, jobs, per_job, f)
+    }
+
+    #[cfg(test)]
+    fn highest(&self, scope: &str, step: &str, runs: usize) -> Option<u64> {
+        let (_, raw) = self.resolve(scope, step, runs);
+        (raw > 0).then_some(raw)
     }
 }
 
-/// What a step reserves, by the jobs that it gets.
-struct Reserves {
-    peak: Option<u64>,
-    /// What each run that counts asks for, and the jobs that it had.
-    runs: Vec<(u64, usize)>,
-    /// The recipe's estimate for each job above those (hgl-ai#4461): a peak measured with
-    /// few jobs says nothing of more.
-    job: u64,
-    most: u64,
-}
-
-impl Reserves {
-    fn with(&self, jobs: usize) -> u64 {
-        let of = |&(bytes, had): &(u64, usize)| {
-            let more = self.job.saturating_mul(jobs.saturating_sub(had) as u64);
-            bytes.saturating_add(more)
+/// What a step reserves and whether its raw measured peak qualifies as small.
+fn size_step(
+    peaks: &PeakHistory,
+    rules: &Rules,
+    scope: &str,
+    step: &Step,
+    jobs: usize,
+) -> (u64, bool) {
+    let cap = step.memcap_bytes();
+    let per_job = step.memory_per_job_mib.map_or(0, |_| step.job_bytes());
+    let figures = PeakFigures {
+        runs: rules.peak_runs,
+        kept: rules.peaks_kept,
+        margin_percent: rules.margin,
+        margin_least: rules.least_margin,
+        unmeasured: if step.memcap_gb.is_some() {
+            cap
+        } else {
+            rules.unmeasured
+        },
+    };
+    let (key, raw_peak) = peaks.resolve(scope, &step.name, rules.peak_runs);
+    if raw_peak > 0 {
+        let small = rules.small > 0 && raw_peak <= rules.small;
+        let limit = cap.min(rules.total);
+        let bytes = if rules.count_percent == 100 {
+            peaks.expect(&key, limit, jobs, per_job, &figures)
+        } else {
+            let expected = peaks.expect(&key, u64::MAX, jobs, per_job, &figures);
+            let charge =
+                (u128::from(expected) * u128::from(rules.count_percent)).div_ceil(100) as u64;
+            charge.min(limit)
         };
-        let highest = self.runs.iter().map(of).max().unwrap_or(0);
-        highest.min(self.most)
+        (bytes, small)
+    } else {
+        (peaks.expect(&key, cap, jobs, per_job, &figures), false)
     }
 }
 
@@ -314,7 +566,7 @@ impl From<u64> for Ask {
             minimum,
             small: false,
             jobs: 0,
-            need: None,
+            step: None,
         }
     }
 }
@@ -343,11 +595,17 @@ impl State {
 
     fn refresh_waiters(&mut self, rules: &Rules, processors: usize) {
         for w in &mut self.queue {
-            let Some(need) = &w.ask.need else { continue };
-            let jobs = need.jobs(rules, processors);
-            let reservation = need.reserves(&self.peaks, rules);
-            let small = rules.small > 0 && reservation.peak.is_some_and(|p| p <= rules.small);
-            let minimum = jobs.as_ref().map_or(u64::MAX, |&n| reservation.with(n));
+            let Some((scope, step)) = &w.ask.step else {
+                continue;
+            };
+            let jobs = rules.jobs_for(step, processors);
+            let (minimum, small) = match &jobs {
+                Ok(n) => size_step(&self.peaks, rules, scope, step, *n),
+                Err(_) => {
+                    let (_, raw) = self.peaks.resolve(scope, &step.name, rules.peak_runs);
+                    (u64::MAX, rules.small > 0 && raw > 0 && raw <= rules.small)
+                }
+            };
             let jobs = jobs.unwrap_or_default();
             if (minimum, jobs, small) != (w.ask.minimum, w.ask.jobs, w.ask.small) {
                 w.ask.small = small;
@@ -639,7 +897,28 @@ fn residency(
 impl Rules {
     /// A named host rule wins over the recipe. Clamp to the execution site.
     pub(crate) fn jobs_for(&self, step: &Step, processors: usize) -> Result<usize, String> {
-        Need::new("", step).jobs(self, processors)
+        let explicit = self
+            .jobs_by_step
+            .get(&step.name)
+            .copied()
+            .or(step.jobs)
+            .or(step.min_jobs);
+        let bytes = step
+            .job_budget_mib
+            .map_or_else(|| step.memcap_bytes(), |m| u64::from(m) << 20);
+        let limit = step
+            .memory_per_job_mib
+            .map_or(usize::MAX, |_| (bytes / step.job_bytes()) as usize);
+        let jobs = explicit
+            .map_or_else(|| self.jobs.min(limit.max(1)), |n| n as usize)
+            .min(processors.max(1));
+        if jobs > limit {
+            return Err(format!(
+                "step {} requests {jobs} jobs, job budget holds {limit}",
+                step.name
+            ));
+        }
+        Ok(jobs)
     }
 
     pub(crate) fn check_recipe(
@@ -748,9 +1027,6 @@ impl Host {
         host.session = session;
         host.ram = ram;
         host.check = Some(crate::lane::largest_check());
-        let peaks = &mut host.state.get_mut().unwrap().peaks;
-        peaks.share(ledger.join(PEAKS));
-        peaks.kept = rules.peaks_kept;
         Ok(pool)
     }
 
@@ -772,9 +1048,6 @@ impl Host {
         host.ram = ram;
         host.processors = crate::lane::scripted::PROCESSORS;
         host.check = Some(crate::lane::largest_check());
-        let peaks = &mut host.state.get_mut().unwrap().peaks;
-        peaks.share(ledger.join(PEAKS));
-        peaks.kept = host.rules.get_mut().unwrap().peaks_kept;
         host.clock = Some(Box::new(|_| Duration::ZERO));
         Ok(pool)
     }
@@ -841,6 +1114,7 @@ impl Host {
         {
             tracing::warn!("step usage worker unavailable: {e}");
         }
+        let peaks = PeakHistory::new(ledger.as_ref().map(|l| l.dir.join(PEAKS)), rules.peaks_kept);
         Arc::new(Self {
             processors: usize::MAX,
             usage,
@@ -866,7 +1140,7 @@ impl Host {
             cache_readings: false,
             rss: Box::new(|steps| vec![None; steps.len()]),
             allows_slices,
-            state: Mutex::default(),
+            state: Mutex::new(State::new(peaks)),
             weights: Weights::new(&rules),
             ledger,
             #[cfg(test)]
@@ -914,7 +1188,7 @@ impl Host {
         }
         self.largest.fetch_max(rules.total, Ordering::SeqCst);
         state.reading = None;
-        state.peaks.kept = rules.peaks_kept;
+        state.peaks.set_kept(rules.peaks_kept);
         if old.total != rules.total
             || old.reserve != rules.reserve
             || old.idle_min_percent != rules.idle_min_percent
@@ -1220,16 +1494,10 @@ impl Host {
     }
 
     fn publish_peaks(&self, state: &mut State) -> bool {
-        let Some(l) = self.ledger.as_ref().filter(|_| state.peaks.unshared) else {
+        if self.ledger.is_none() || !state.peaks.unshared() {
             return true;
-        };
-        match l.gate() {
-            Ok(_gate) => state.peaks.sync(),
-            Err(e) => {
-                tracing::warn!("sharing step peaks: {e}");
-                false
-            }
         }
+        state.peaks.sync()
     }
 
     fn publish_dirty_waiter(&self, state: &mut State) {
@@ -1318,7 +1586,6 @@ impl Host {
     pub(super) fn record(&self, scope: &str, id: &str, step: &crate::build::StepSummary) {
         let mut state = self.lock_state();
         if state.peaks.record(scope, id, step) {
-            self.publish_peaks(&mut state);
             state.refresh_waiters(&self.rules(), self.processors);
             state.notify();
         }
@@ -1643,7 +1910,7 @@ impl Client {
             small: false,
             minimum: 0, // Sized under the ledger gate in request.
             jobs,
-            need: Some(Need::new(scope, step)),
+            step: Some((scope.to_owned(), Box::new(step.clone()))),
         };
         let permit = self
             .request_fixed(&mut state, index, ask)
@@ -1736,10 +2003,8 @@ impl Client {
             state.peaks.sync();
             state.refresh_waiters(&rules, self.host.processors);
         }
-        if let Some(need) = &ask.need {
-            let reservation = need.reserves(&state.peaks, &rules);
-            ask.minimum = reservation.with(ask.jobs);
-            ask.small = rules.small > 0 && reservation.peak.is_some_and(|p| p <= rules.small);
+        if let Some((scope, step)) = &ask.step {
+            (ask.minimum, ask.small) = size_step(&state.peaks, &rules, scope, step, ask.jobs);
         }
         let minimum = ask.minimum;
         let paused = Blocked {
@@ -1750,7 +2015,7 @@ impl Client {
             total: self.host.rules().total,
             view: None,
         };
-        if ask.need.is_some() && minimum > rules.total {
+        if ask.step.is_some() && minimum > rules.total {
             // request_fixed withdraws the old place after this gate is released.
             *self.blocked.lock().unwrap() = Some(Blocked {
                 reason: AdmissionBlock::MemoryPool,
@@ -1917,9 +2182,9 @@ impl Client {
             id,
             Running {
                 holder: ask
-                    .need
+                    .step
                     .as_ref()
-                    .map(|need| format!("{}/{}", self.run, need.step)),
+                    .map(|(_, step)| format!("{}/{}", self.run, step.name)),
                 bytes,
                 jobs,
                 slice: None,
@@ -2110,8 +2375,9 @@ impl Drop for Permit {
     }
 }
 
-/// The lane's step peaks, shared by its processes on this host (hgl-ai#3149).
-const PEAKS: &str = ".peaks";
+/// The lane's step peaks, shared by its processes on this host (hgl-ai#3149, hgl-ai#8999).
+/// Distinct from the pre-kit `.peaks` format so a live roll never reads the old shape.
+const PEAKS: &str = ".peaks.v2";
 /// The registry's gate, shared with its job-directory updates.
 const LEDGER_GATE: &str = ".gate";
 
@@ -3209,11 +3475,6 @@ mod tests {
         let available = Arc::new(Mutex::new(G));
         let ([a, b], _) = sharing_pools(dir.path(), &available, (G, 4 * G));
         for pool in [&a, &b] {
-            pool.state
-                .lock()
-                .unwrap()
-                .peaks
-                .share(dir.path().join(PEAKS));
             let mut rules = pool.rules.write().unwrap();
             (rules.peak_runs, rules.margin, rules.least_margin) = (1, 0, 0);
         }
@@ -3326,9 +3587,6 @@ mod tests {
             // A directory in place of the file cannot be read or replaced.
             let file = dir.path().join(PEAKS);
             std::fs::create_dir(&file).unwrap();
-            for pool in [&host, &peer] {
-                pool.state.lock().unwrap().peaks.share(file.clone());
-            }
             let mut run = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
             (run.peak_bytes, run.peak_at_us) = (Some(20), Some(1));
             host.record("demo", "20261222-100000-aaaaaa", &run);
@@ -3336,7 +3594,7 @@ mod tests {
             std::fs::remove_dir(&file).unwrap();
             look(&host, &host.build().client(|| {}));
             let mut state = peer.state.lock().unwrap();
-            state.peaks.refresh();
+            state.peaks.sync();
             assert_eq!(state.peaks.highest("demo", "compile", 1), Some(20));
         }
     }
@@ -3366,6 +3624,46 @@ mod tests {
         assert_eq!(longest(Some(70), 101..121), Some(1000 - 51));
         assert_eq!(longest(Some(70), 121..122), Some(1000 - 52));
         assert_eq!(longest(Some(12), 122..123), Some(1000 - 111));
+    }
+
+    #[test]
+    fn learning_from_records_preserves_live_held_peaks_and_recovers_from_unreadable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(PEAKS);
+        // Corrupt file at startup: admission still works and recovers once cleared.
+        std::fs::write(&file, "{").unwrap();
+        let host = shared_pool(dir.path());
+        let id = "20261222-100000-aaaaaa";
+        let build = json!({"id":id,"host":"h","repo":"demo","unit":"common","purpose":"gate",
+            "ended_at":"20261222T100005Z","steps":[
+                {"name":"compile","status":"pass","peak_bytes":90,"peak_at_us":1}]});
+        let scope = super::super::peaks::scope(&build);
+        let mut live = StepSummary::new("compile", StepStatus::Pass);
+        (live.peak_bytes, live.held_bytes, live.peak_at_us) = (Some(90), Some(7), Some(1));
+        host.record(&scope, id, &live);
+        assert_eq!(
+            host.state
+                .lock()
+                .unwrap()
+                .peaks
+                .highest(&scope, "compile", 10),
+            Some(7)
+        );
+        assert!(!host.share_peaks());
+        std::fs::remove_file(&file).unwrap();
+        assert!(host.share_peaks());
+
+        // A restart opens the shared file and must not clobber held_bytes with peak_bytes.
+        let next = shared_pool(dir.path());
+        next.learn(std::slice::from_ref(&build), "h");
+        assert_eq!(
+            next.state
+                .lock()
+                .unwrap()
+                .peaks
+                .highest(&scope, "compile", 10),
+            Some(7)
+        );
     }
 
     /// Two builder processes on one host, whose memory for steps is `available`. Each
@@ -3812,13 +4110,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let free = Arc::new(Mutex::new(0));
         let ([a, b], _) = sharing_pools(dir.path(), &free, (1 << 30, 0));
-        for pool in [&a, &b] {
-            pool.state
-                .lock()
-                .unwrap()
-                .peaks
-                .share(dir.path().join(PEAKS));
-        }
         a.rules.write().unwrap().peak_runs = 1;
         let record = |id: &str, peak, time| {
             let mut s = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
