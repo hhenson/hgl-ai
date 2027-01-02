@@ -20,6 +20,8 @@ use crate::hub::{Hub, HubError};
 use crate::settings::{self, HubSettings};
 use crate::way::{self, Check};
 
+mod handled;
+
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAIL: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
@@ -158,6 +160,12 @@ impl WithValue {
 pub trait Command {
     fn unit(&self) -> &str;
     fn version(&self) -> &str;
+    /// The program's command groups by another name than the unit's, such as the lander's
+    /// `land`, for `GROUP handled`. Name one only if the word after it is always a verb:
+    /// in `restart HOST` it is the caller's own.
+    fn groups(&self) -> &[&str] {
+        &[]
+    }
     /// The checks of `<command> health`.
     fn checks(&self, _ctx: &Ctx) -> Vec<Check> {
         Vec::new()
@@ -362,11 +370,14 @@ pub fn run_parsed(
     };
     let result = parsed.and_then(|ctx| match ctx.args.first().map(String::as_str) {
         Some("health") => health(cmd, &ctx),
-        _ => cmd.run_with_io(
-            &ctx,
-            &mut io::BufReader::new(stdin),
-            &mut CommandOutput(out),
-        ),
+        _ => match handled::asked(cmd, &ctx)? {
+            Some(asked) => handled::run(&asked, &ctx),
+            None => cmd.run_with_io(
+                &ctx,
+                &mut io::BufReader::new(stdin),
+                &mut CommandOutput(out),
+            ),
+        },
     });
     let (code, value, text) = match result {
         Ok(done) => (EXIT_OK, done.value, done.text),

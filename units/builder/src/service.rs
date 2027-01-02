@@ -57,6 +57,7 @@ mod absent;
 mod accepted;
 mod admin;
 pub(crate) mod alive;
+mod authors;
 mod gate;
 mod reservations;
 pub use admin::Admin;
@@ -94,6 +95,7 @@ mod stalls;
 pub(crate) mod standby;
 pub(crate) use stalls::note_written;
 mod superseded;
+pub(crate) use superseded::by_author;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -198,6 +200,7 @@ impl Unit for Builder {
                 checks.extend(self.jobs.placement_check());
             }
             checks.extend(self.jobs.left_check());
+            checks.push(self.jobs.authors_check(ctx.hub.clock().now()));
             checks
         }
     }
@@ -312,6 +315,7 @@ pub struct Worker {
     salvages: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: queue::Places,
+    authors: authors::Waiting,
     /// From taking the checkout through its verified release, even across
     /// cancellation of the async job and publication of its result.
     reserved: Arc<Mutex<BTreeMap<String, queue::Hold>>>,
@@ -409,6 +413,7 @@ impl Worker {
             missing_input: None,
             active: Default::default(),
             slots: queue::Places::new(slots),
+            authors: Default::default(),
             reserved: Default::default(),
             replies,
             packs: Default::default(),
@@ -610,7 +615,8 @@ impl Worker {
             ..Reply::accepted()
         })
     }
-    async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+    /// `why`: the operator's reason, for a build whose builder is gone.
+    async fn end(&self, h: &dyn Hub, id: &str, why: Option<&str>) -> Result<Doc> {
         let d = get(h, id).await?;
         let d = if unplaced(&d.value) {
             // Maybe the end of an earlier delivery, by any builder that stopped after it.
@@ -627,7 +633,7 @@ impl Worker {
             }
             d
         } else {
-            self.end_of_gone(h, id).await?
+            self.end_of_gone(h, id, why).await?
         };
         check_unjudged(id, &d.value)?;
         Ok(d)
@@ -649,7 +655,7 @@ impl Worker {
             }
             ensure!(!self.fenced.is_cancelled(), "successor took over");
             if accepted::is_unplaced(&d.value) {
-                match self.end_accepted(h, id).await? {
+                match self.end_accepted(h, id, None).await? {
                     Some(ended) => return Ok((ended, false)),
                     None => continue,
                 }
@@ -718,6 +724,13 @@ impl Worker {
             }
             "req.builder.again" => {
                 let doc = get(h.as_ref(), field(&m.body, "id")?).await?;
+                // Its author has the answer, and asks anew if need be. Before any way to a
+                // new build, also one that has no host yet.
+                ensure!(
+                    m.env.sender != "coordinator" || doc.value["note_owed"] != true,
+                    "{}",
+                    doc.value["reason"].as_str().unwrap_or("ended for good")
+                );
                 ensure!(doc.value["purpose"] != "main", "ask for a new main batch");
                 // The kit gives a request again with a later time where no answer came back.
                 let by_room = doc.value["purpose"] == "ready" || superseded::by_author(&doc.value);
@@ -883,7 +896,10 @@ impl Worker {
                 let unclaimed = way == "end" && h.doc_get(&key(id)).await?.is_none();
                 let ended = match unclaimed {
                     true => self.end_claim(&h, id).await?,
-                    false if way == "end" => self.end_accepted(h.as_ref(), id).await?,
+                    false if way == "end" => {
+                        let reason = field(&m.body, "reason")?;
+                        self.end_accepted(h.as_ref(), id, Some(reason)).await?
+                    }
                     false => None,
                 };
                 if let Some(ended) = ended
@@ -898,7 +914,13 @@ impl Worker {
                 let d = get(h.as_ref(), id).await?;
                 change.before = Some(d.value.clone());
                 if way == "end" {
-                    let ended = self.end(h.as_ref(), id).await?;
+                    let reason = field(&m.body, "reason")?;
+                    let wished = self.wish_end(h.as_ref(), id, reason).await?;
+                    let ended = self.end(h.as_ref(), id, Some(reason)).await;
+                    if wished {
+                        self.end_obeyed(h.as_ref(), id).await;
+                    }
+                    let ended = ended?;
                     change.revision = Some(ended.revision.0);
                     change.after = Some(ended.value);
                 } else {
