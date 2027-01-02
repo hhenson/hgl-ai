@@ -2880,8 +2880,9 @@ fn the_oldest_shared_facts_past_the_limit_are_not_kept() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn old_facts_past_the_limit_stay_known_to_evt_without_staying_in_memory() -> Result<()> {
+/// Twelve unnumbered facts exceeding `SHARED_BYTES`: 4 indexed past the shared cache,
+/// 7 indexed in the shared cache, and 1 in `recent`.
+async fn large_unnumbered_history() -> Result<(MemoryHub, History)> {
     let (hub, _) = MemoryHub::scripted();
     let figures = Figures {
         evidence_head_pages: 1,
@@ -2890,13 +2891,19 @@ async fn old_facts_past_the_limit_stay_known_to_evt_without_staying_in_memory() 
     };
     let mut history = load(&hub).await;
     let text = "x".repeat(SHARED_BYTES / 8);
-    for n in 1..=12 {
+    for _ in 0..12 {
         let m = unnumbered_with(&hub, json!({"text": text})).await;
         history.take(&m, &figures).await?;
-        // EVT has lost every other one.
-        if n % 2 == 0 {
-            hub.remove(&m.place);
-        }
+    }
+    Ok((hub, history))
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_facts_past_the_limit_stay_known_to_evt_without_staying_in_memory() -> Result<()> {
+    let (hub, mut history) = large_unnumbered_history().await?;
+    // EVT has lost every other one.
+    for n in (2..=12).step_by(2) {
+        hub.remove(&Place::new(hub::EVENTS, n));
     }
     let (own, made) = (hub.connect("lander"), history.made());
     for pr in 1..=2 {
@@ -2919,27 +2926,7 @@ async fn old_facts_past_the_limit_stay_known_to_evt_without_staying_in_memory() 
 
 #[tokio::test(start_paused = true)]
 async fn simultaneous_views_share_unchanged_facts_across_recent_indexed_and_tail() -> Result<()> {
-    let (hub, _) = MemoryHub::scripted();
-    let figures = Figures {
-        evidence_head_pages: 1,
-        evidence_page_cache: 0,
-        ..page(1)
-    };
-    let mut history = load(&hub).await;
-    let text = "x".repeat(SHARED_BYTES / 8);
-    // 12 unnumbered facts exceed SHARED_BYTES: the oldest 5 are past the shared cache,
-    // 6 stay in shared cache, and the last stays in recent.
-    for _ in 0..12 {
-        let builder = hub.connect("builder");
-        let about = About {
-            repo: Some("demo".into()),
-            ..Default::default()
-        };
-        let draft = Draft::new("evt.builder.built", json!({"text": text})).about(about);
-        let place = builder.publish(draft).await?.place;
-        let m = builder.read_at(&place).await?.unwrap();
-        history.take(&m, &figures).await?;
-    }
+    let (hub, mut history) = large_unnumbered_history().await?;
     let published = history.publish();
     let mut reader = published.read();
     let group = (1..=10).map(|pr| (pr, pr + 100, Issues::new()));
@@ -2971,17 +2958,28 @@ async fn simultaneous_views_share_unchanged_facts_across_recent_indexed_and_tail
                 .await?,
         );
     }
-    let shared = reader.shared.lock().unwrap()[&subject(Some("demo"), None)]
-        .facts
-        .clone();
+    let (shared, whole) = {
+        let entry = &reader.shared.lock().unwrap()[&subject(Some("demo"), None)];
+        (entry.facts.clone(), entry.whole)
+    };
+    assert!(!whole);
+    assert_eq!(reader.recent.len(), 1);
+    assert_eq!(shared.len(), 7);
     for view in &standalone {
+        assert_eq!(view.events.len(), 12);
+        let (mut recent_hits, mut cached_hits, mut beyond_hits) = (0, 0, 0);
         for m in &view.events {
             if let Some((_, recent)) = reader.recent.get(&m.place.seq) {
                 assert!(Arc::ptr_eq(m, recent));
+                recent_hits += 1;
             } else if let Some(cached) = shared.get(&m.place.seq) {
                 assert!(Arc::ptr_eq(m, cached));
+                cached_hits += 1;
+            } else {
+                beyond_hits += 1;
             }
         }
+        assert_eq!((recent_hits, cached_hits, beyond_hits), (1, 7, 4));
     }
     // Appending tail news shares both earlier facts and the new tail events.
     let tail_event = Arc::new(unnumbered(&hub).await);
