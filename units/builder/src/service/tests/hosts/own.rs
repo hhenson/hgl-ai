@@ -828,6 +828,21 @@ async fn an_authors_build_does_not_hang_on_a_zero_slot_host_without_a_pair() {
     assert!(pending(&r), "{r}");
 
     // While builder.host-b itself is away, do not trap the build on 0-slot LINUX.
+    let away_to_mac = async || {
+        assert_eq!(a.worker.route(a.h.as_ref(), &ask).await.unwrap(), None);
+        let mut row = a
+            .worker
+            .initial(a.h.as_ref(), FIRST, json!({"request":ask.to_json()}));
+        a.worker
+            .admit_request(a.h.as_ref(), &ask, &mut row)
+            .await
+            .unwrap();
+        assert_eq!(
+            (&row["status"], &row["away"]),
+            (&json!("not-run"), &json!(MAC)),
+            "{row}"
+        );
+    };
     let b_hub = memory.connect(&format!("builder.{MAC}"));
     owner::replace(
         &b_hub,
@@ -836,38 +851,14 @@ async fn an_authors_build_does_not_hang_on_a_zero_slot_host_without_a_pair() {
     )
     .await
     .unwrap();
-    assert_eq!(a.worker.route(a.h.as_ref(), &ask).await.unwrap(), None);
-    let mut away_row = a
-        .worker
-        .initial(a.h.as_ref(), FIRST, json!({"request":ask.to_json()}));
-    a.worker
-        .admit_request(a.h.as_ref(), &ask, &mut away_row)
-        .await
-        .unwrap();
-    assert_eq!(
-        (&away_row["status"], &away_row["away"]),
-        (&json!("not-run"), &json!(MAC)),
-        "{away_row}"
-    );
+    away_to_mac().await;
 
     // During restart, B claims a new owner epoch before publishing its new resources row;
     // the old 4-slot row fails the epoch check, yet A must still not trap the build on 0 slots.
     owner::replace(&b_hub, &owner::owner_doc(MAC), json!({"epoch":1}))
         .await
         .unwrap();
-    assert_eq!(a.worker.route(a.h.as_ref(), &ask).await.unwrap(), None);
-    let mut restart_away = a
-        .worker
-        .initial(a.h.as_ref(), FIRST, json!({"request":ask.to_json()}));
-    a.worker
-        .admit_request(a.h.as_ref(), &ask, &mut restart_away)
-        .await
-        .unwrap();
-    assert_eq!(
-        (&restart_away["status"], &restart_away["away"]),
-        (&json!("not-run"), &json!(MAC)),
-        "{restart_away}"
-    );
+    away_to_mac().await;
 
     // Once B's sign is live for epoch 1, before its new resources row is posted, route to B.
     owner::replace(
