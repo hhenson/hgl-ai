@@ -1,3 +1,6 @@
+watcher	stall_limits.bucket_alert_every	1d	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.bucket_alert_every
+watcher	stall_limits.bucket_gb	10; state 40	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.bucket_gb
+watcher	stall_limits.bucket_keys	150000	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.bucket_keys
 watcher	stall_limits.hub_store_critical_percent	90	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.hub_store_critical_percent
 watcher	stall_limits.hub_store_full_within	6h	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.hub_store_full_within
 watcher	stall_limits.hub_store_growth_over	30m	rules	yes	rules: doc.rules.v2	doc.rules.v2#stall_limits.hub_store_growth_over

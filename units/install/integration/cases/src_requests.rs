@@ -136,6 +136,25 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn doctor_accepts_the_kits_ack_wait_range() -> Result<()> {
+        let hub = LaidOut::start(&crate::hub::workers(false)?, &[]).await;
+        let req = hub.admin().get_stream(REQUESTS).await?;
+        let mut config = singleton("builder", false);
+        config.ack_wait = std::time::Duration::from_secs(90);
+        req.create_consumer(config).await?;
+        let rows = readers(&req).await?;
+        let checks = diagnose(&rows, "builder", &[], false)?;
+        assert!(checks.iter().any(|c| c.name == "req_builder~"));
+        let reader = rows.iter().find(|c| c.name == "req_builder").unwrap();
+        for seconds in [89, 301] {
+            let mut reader = reader.clone();
+            reader.config.ack_wait = std::time::Duration::from_secs(seconds);
+            assert!(!owned(&reader, "builder", "", "req.builder.>"));
+        }
+        Ok(())
+    }
+
     // The hub sees which bridge of another host waits. An ask to the other would stay.
     #[tokio::test]
     async fn the_running_bridge_of_another_host_is_asked_and_a_stopped_one_is_not() -> Result<()> {
@@ -460,6 +479,7 @@ mod tests {
         let js = hub.admin();
         let req = js.get_stream(REQUESTS).await?;
         let mut cfg = singleton("builder", true);
+        cfg.ack_wait = std::time::Duration::from_secs(90);
         cfg.filter_subject = "_req.builder.one.>".into();
         cfg.durable_name = Some("req_builder~one".into());
         req.create_consumer(cfg).await?;
@@ -490,6 +510,7 @@ mod tests {
         js.publish("_req.tester.one-two.ask.run", "other".into())
             .await?
             .await?;
+        check_removal(&req, "one").await?;
         assert!(forget(&req, "*", false).await.is_err());
         assert_eq!(forget(&req, "one", false).await?, 2);
         assert_eq!(forget(&req, "one", false).await?, 0);

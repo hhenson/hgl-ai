@@ -39,5 +39,5 @@ The kit's `compile_command` classifies the commands, selects the steps and pins
 `pack.sh`. The builder still has a list of its own (#8008). Until it uses the
 kit's, the two can differ: a plan that is good here can be refused there.
 
-Deploy this responder before the validating writer (#7597). Disable the writer
+Deploy this responder before the validating writer (#8188). Disable the writer
 first on a rollback.

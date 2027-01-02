@@ -35,6 +35,8 @@ fn fixture() -> (MemoryHub, Ctx) {
     (h, ctx)
 }
 fn context(h: &MemoryHub) -> Ctx {
+    // As contracts/lander/hub.toml has it.
+    h.only("req.lander.check-rules", &["rules"]);
     Ctx {
         unit: "rules".into(),
         hub: Arc::new(h.connect("rules")),

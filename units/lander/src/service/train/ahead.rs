@@ -1,13 +1,25 @@
 //! Compile the current train and one predicted successor. Only a current
 //! tip can receive an admission, and only after every prefix compiled.
 use super::*;
-use crate::ahead::{Book, Handoff, Job, Status};
+use crate::ahead::{Book, Handoff, Job, Status, Stopped};
 use crate::builds::kept;
 use crate::settings::CompileAhead;
 use recipe::RecipePlan;
 mod recipe;
 #[cfg(test)]
 mod tests;
+
+// Builders can report this planner error without an invalid-request cause, and name the
+// file of the plan before it.
+const NO_PRODUCER: &str = "no test executable producer";
+
+/// Why the builder refuses the plan of this compile. The same request would end so again.
+fn refused_plan(b: &Value) -> Option<&str> {
+    let why = b["reason"].as_str().unwrap_or("invalid-request");
+    (b["status"] == "not-run"
+        && (b["not_run_cause"] == "invalid-request" || why.ends_with(NO_PRODUCER)))
+    .then_some(why)
+}
 
 pub(in crate::service) fn conflict(judged: &mut Judged, enabled: bool, conflict: &PrefixConflict) {
     judged.prefix_conflict = true;
@@ -475,7 +487,7 @@ impl Lander {
         review: &mut review::Check,
     ) -> Result<Progress> {
         let progress = self.ahead_pass(j, &look, train).await?;
-        if look.later || train.failed_compile.is_some() {
+        if look.later || train.failed_compile.is_some() || j.ahead().stopped.is_some() {
             return Ok(progress);
         }
         // Commit the front's clock under this lease before any successor
@@ -519,6 +531,10 @@ impl Lander {
             compiled_events,
             ..
         } = *look;
+        if j.ahead().stop(Some(&cfg)).is_some() {
+            train.again = true;
+            return Ok(Progress::Waiting);
+        }
         let n = gate.members.len();
         let mut book = j.ahead().clone();
         // Formation already applied both limits and revalidated the pinned suffix.
@@ -648,15 +664,22 @@ impl Lander {
                     crate::builds::platform(&job.body),
                     job.build()
                 ));
-                if let Some(b) = b
-                    && b["asked"]["request"]["env"]["id"] == job.id
-                    && b["not_run_cause"] == "invalid-request"
+                if let Some(why) = b
+                    .filter(|b| b["asked"]["request"]["env"]["id"] == job.id)
+                    .and_then(refused_plan)
                 {
-                    job.hold = Some(format!(
-                        "{}: {}",
-                        job.build(),
-                        b["reason"].as_str().unwrap_or("invalid-request")
-                    ));
+                    // Save only the stop. Earlier rows may contain unsent
+                    // requests which have not passed the budget check.
+                    let mut saved = j.ahead().clone();
+                    saved.stopped = Some(Stopped {
+                        build: job.build().into(),
+                        why: crate::redact::redact(why),
+                        entry: cfg.entry(),
+                    });
+                    j.save_ahead(&saved).await?;
+                    // The next look goes on with one build of the group.
+                    train.again = true;
+                    return Ok(Progress::Waiting);
                 }
                 if let Some(why) = &job.hold {
                     train.stop(why, "Check the request and drop the affected member");
@@ -1023,7 +1046,7 @@ impl Lander {
         j.pin_ahead(&book, gate, extra).await?;
         if !pending.is_empty() {
             ensure!(
-                self.settings.current().compile_ahead.get(&repo) == Some(&cfg),
+                self.settings.for_repo(&repo).compile_ahead.get(&repo) == Some(&cfg),
                 "compile settings changed"
             );
             let last = pending

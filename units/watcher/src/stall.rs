@@ -37,7 +37,7 @@ pub struct Stall {
     pub key: String,
     /// For `not_run_wait` target `gate`: work ids named in this stall.
     pub gate_ids: Vec<String>,
-    /// Optional repeat cadence while active (`disk`, `unread_inbox`).
+    /// Optional repeat cadence while active (`disk`, `unread_inbox`, `bucket_size`).
     pub repeat_every: Option<TimeDelta>,
     /// Optional severity tag (`disk`: `"low"` / `"critical"`): a change re-reports.
     pub level_tag: Option<String>,

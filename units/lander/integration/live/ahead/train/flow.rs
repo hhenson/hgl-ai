@@ -526,6 +526,50 @@ async fn a_mixed_successor_compiles_both_prefixes_in_either_waiver_order() -> Re
     Ok(())
 }
 
+/// hgl-ai#7597: a rule turns compiling ahead off, or the builder refuses its plan. The group
+/// goes on with one whole build, and nothing is compiled ahead again.
+#[tokio::test]
+async fn a_group_goes_on_with_one_build_when_compiling_ahead_ends() -> Result<()> {
+    for refused in [false, true] {
+        let (run, tip, _) = pinned_compile(&["units/demo/src/a"]).await?;
+        let kept = stated(&run.hub, GATE);
+        assert!(kept.iter().all(|m| m.body["compile_only"].is_object()));
+        if refused {
+            let builder = run.fleet.hub("builder");
+            for m in &kept {
+                let record = json!({
+                    "id":m.body["id"], "status":"not-run", "not_run_cause":"invalid-request",
+                    "reason":"recipe: no test executable producer",
+                    "asked":{"request":{"env":{"id":m.env.id},"body":m.body}}
+                });
+                let key = format!("doc.builder.build.{}", m.body["id"].as_str().unwrap());
+                builder.doc_create(&key, record).await?;
+            }
+        } else {
+            let rules = run.fleet.hub("rules");
+            let key = "doc.rules.rules";
+            let mut doc = rules.doc_get(key).await?.unwrap();
+            doc.value["lander"]["compile_ahead"] = json!({"demo":"off"});
+            rules.doc_update(key, doc.value, doc.revision).await?;
+        }
+        run.fleet.clock.advance(seconds(RETRY + 1));
+        let whole = |hub: &MemoryHub| {
+            let mut all = stated(hub, GATE);
+            all.retain(|m| m.body["compile_only"].is_null());
+            all
+        };
+        run.until(|hub| !whole(hub).is_empty()).await?;
+        live::idle(&run).await;
+        let heads = whole(&run.hub);
+        assert!(heads.iter().all(|m| m.body["head"] == tip.merge));
+        assert_eq!(stated(&run.hub, GATE).len(), kept.len() + heads.len());
+        let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+        assert_eq!(saved["compile_ahead"]["stopped"].is_object(), refused);
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn flow_compiles_past_a_conflicting_middle_head_on_the_pinned_tip() -> Result<()> {
     let files = ["units/demo/src/a", "units/demo/src/a", "units/demo/src/b"];
