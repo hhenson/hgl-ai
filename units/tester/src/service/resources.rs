@@ -438,11 +438,9 @@ impl Following {
                 self.unknown.clear();
             }
         }
-        // The first look is by the figures in force. The first row has it, so an idle pool
-        // writes no second one.
-        if self.lane.memory().borrow().is_null() {
-            look_at_memory(&self.lane).await;
-        }
+        // The look is by the figures in force. The first row has it, and a change of them
+        // refreshes its advice, so an idle pool writes no second one.
+        look_at_memory(&self.lane).await;
         self.show(h).await;
         Ok(())
     }
@@ -1516,6 +1514,28 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_rules_change_refreshes_memory_advice_at_once() {
+        let pair = Handover::new();
+        let site = &pair.site;
+        site.set(json!({"step_count_percent":{"test-a":50}})).await;
+        pair.hand_over().await;
+        pair.next.follow_figures(site.h.clone()).await;
+        let mut rows = site.h.doc_watch(ROW).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap().value;
+        assert_eq!(row["in_force"]["figures"]["step_count_percent"], 50);
+        let fix = row["memory"]["fix"].as_str().unwrap();
+        assert!(fix.contains("step_count_percent (now 50)"), "{fix}");
+
+        site.set(json!({"step_count_percent":{"test-a":1}})).await;
+        let row = rows.next().await.unwrap().unwrap().value;
+        assert_eq!(row["in_force"]["figures"]["step_count_percent"], 1);
+        assert!(row["memory"]["alarm"].is_string(), "{row}");
+        let fix = row["memory"]["fix"].as_str().unwrap();
+        assert!(!fix.contains("step_count_percent"), "{fix}");
+        pair.shutdown().await;
+    }
+
     async fn check_idle_interval(site: &Site, figures: &mut Following) {
         let h = site.h.as_ref();
         let since = utc_stamp(site.clock.now());
@@ -2477,6 +2497,8 @@ mod tests {
         w.follow_figures(site.h.clone()).await;
         let mut rows = site.h.doc_watch(ROW).await.unwrap();
         rows.next().await.unwrap().unwrap();
+        // The memory sample also retries the row after the first failed write.
+        site.memory.cut(ROW, 0);
         site.memory.cut(ROW, 0);
         site.set(json!({"step_jobs":{"test-a":4}})).await;
         // Armed once the write has failed.
