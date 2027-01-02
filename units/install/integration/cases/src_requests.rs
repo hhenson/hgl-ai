@@ -222,7 +222,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopped_singletons_block_both_hosts_until_retired() -> Result<()> {
+    async fn per_host_workers_keep_shared_readers_and_report_health() -> Result<()> {
         let layout = crate::hub::workers(true)?;
         let hosts = ["one".to_owned(), "two".to_owned()];
         let hub = LaidOut::start(
@@ -287,63 +287,11 @@ mod tests {
                     .any(|c| c.name == format!("req_{unit}~") && c.detail.contains("10100"))
             );
         }
-        js.publish("_req.tester.one.ask.run", "wait".into())
-            .await?
-            .await?;
-        assert!(retire(js, &req).await.is_err());
-        assert_eq!(readers(&req).await?.len(), 4);
-        let consumer = req
-            .get_consumer::<pull::Config>("req_tester~")
-            .await
-            .unwrap();
-        let msg = consumer
-            .batch()
-            .max_messages(1)
-            .messages()
-            .await?
-            .try_next()
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(retire(js, &req).await.is_err());
-        msg.double_ack().await.map_err(|_| anyhow::anyhow!("ack"))?;
-        // Crash after just the first deletion. The shared durables survive.
-        let first = retirement(js, &req).await?.remove(0);
-        req.delete_consumer(&first.name).await?;
-        let operator = hub.connect("operator", Arc::new(UtcClock)).await?;
+        // The old wildcard durables are already gone; shared readers stay.
+        for unit in WORKERS {
+            req.delete_consumer(&format!("req_{unit}~")).await?;
+        }
         let config = crate::client::stage_workers(&layout)?;
-        let checks =
-            crate::doctor::service_checks(&req, &operator, &layout, &hosts, &config, |_| {
-                Local::Running
-            })
-            .await?;
-        assert_eq!(
-            checks
-                .iter()
-                .filter(|c| c.detail.contains("health skipped"))
-                .count(),
-            2
-        );
-        assert_eq!(
-            js.get_stream(REQUESTS).await?.cached_info().state.messages,
-            0
-        );
-        let unit = first
-            .name
-            .strip_prefix("req_")
-            .unwrap()
-            .trim_end_matches('~');
-        req.delete_consumer(&request_consumer(unit)).await?;
-        assert!(retire(js, &req).await.is_err());
-        req.create_consumer(singleton(unit, false)).await?;
-        let mut foreign = singleton(unit, true);
-        foreign.durable_name = Some("unknown".into());
-        req.create_consumer(foreign).await?;
-        assert!(diagnose(&readers(&req).await?, unit, &hosts, true).is_err());
-        assert!(retire(js, &req).await.is_err());
-        req.delete_consumer("unknown").await?;
-        retire(js, &req).await?;
-        retire(js, &req).await?;
         for unit in WORKERS {
             for host in &hosts {
                 let client = hub
@@ -502,7 +450,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(check_removal(&req, "one").await.is_err());
-        assert!(forget(&req, "one", true).await.is_err());
+        assert!(forget(&req, "one").await.is_err());
         message
             .double_ack()
             .await
@@ -511,9 +459,9 @@ mod tests {
             .await?
             .await?;
         check_removal(&req, "one").await?;
-        assert!(forget(&req, "*", false).await.is_err());
-        assert_eq!(forget(&req, "one", false).await?, 2);
-        assert_eq!(forget(&req, "one", false).await?, 0);
+        assert!(forget(&req, "*").await.is_err());
+        assert_eq!(forget(&req, "one").await?, 2);
+        assert_eq!(forget(&req, "one").await?, 0);
         let remaining = readers(&req).await?;
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].name, "req_tester~");

@@ -70,4 +70,4 @@ checks and the compressed archive size ceiling.
 | `artifact_copy` | `1m` | 0 s to 10 min | how long the copy of an artifact is tried again after a fault of the host, from its first fault; 0: one try |
 | `artifact_retry` | `5s` | 1 s to 60 s | between two of those tries |
 | `fault_known` | `7d` | 1 h to 90 days | how long a fault of main is known after the last build that met it; one that comes back later is told again |
-| `standby_return` | `2s` | 1 s to 5 min | after how long the hub gives a request again that a standby gave back |
+| `standby_return` | `2s` (retired) | 1 s to 5 min | retired (compatibility only); standby request return delay now comes from `[kit] return_after_s` / `kit.return_after_s` |

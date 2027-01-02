@@ -1,0 +1,53 @@
+{
+  "args": [
+    "1G",
+    "--expect",
+    "512M",
+    "--rank",
+    "0",
+    "--time",
+    "10s",
+    "--soft",
+    "768M",
+    "--soft-time",
+    "1s",
+    "--",
+    "sleep",
+    "2"
+  ],
+  "exit": 0,
+  "lines": [
+    {
+      "cap": "waiting",
+      "why": "line",
+      "ask": 536870912,
+      "counted": 1073741824,
+      "total": 429496729600,
+      "available": 68719476736,
+      "ahead": 1,
+      "waited_ms": 0
+    },
+    {
+      "cap": "soft",
+      "limit": "time",
+      "soft": "1s",
+      "hard_at_ms": 70000
+    },
+    {
+      "cap": "soft",
+      "limit": "memory",
+      "soft": "768M",
+      "text": "hgl-ai cap: the 768M soft memory limit was passed"
+    }
+  ],
+  "result": {
+    "cap": "result",
+    "status": 0,
+    "command_status": 0,
+    "admitted": true,
+    "waited_ms": 200,
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false
+  }
+}

@@ -9395,19 +9395,29 @@ async fn a_mend_that_breaks_its_reader_checks_is_refused() {
         json!([{"id":"note-a","seq":115931,"kind":"assign","from":"coordinator"}]);
     refuse(&p, &c, bad_end, 2, "end admits note after mend start").await;
 
-    // An older index entry with an invalid mend is excluded on full replay.
+    // An older index entry with an invalid mend is excluded on full replay:
+    // it neither appears in the timeline nor clears the owed push wait.
     let (_, c) = context();
-    let mut indexed = round_end_done;
-    indexed["env"]["id"] = json!("bad-mend-indexed");
+    apply_owed(&Projector::default(), &c).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "push");
     c.hub
         .doc_create(
-            "doc.state.event.00000000000000000001",
-            json!({"message": msg(indexed, 1).to_json()}),
+            "doc.state.event.00000000000000000002",
+            json!({"message": msg(round_end_done, 2).to_json()}),
         )
         .await
         .unwrap();
-    apply(&Projector::default(), &c, mend_turn("started"), 2).await;
-    assert_eq!(get(&c, "task.demo.12").await["folded"]["place"], 2);
+    let p = Projector::default();
+    apply(&p, &c, mend_turn("started"), 3).await;
+    apply(&p, &c, mend_turn("ended"), 4).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "push");
+    let places: Vec<_> = get(&c, "timeline.demo.12").await["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["place"].as_u64())
+        .collect();
+    assert_eq!(places, vec![Some(1), Some(3), Some(4)]);
 }
 
 fn park_for(cause: &str) -> Value {

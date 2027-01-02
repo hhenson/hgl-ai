@@ -977,7 +977,9 @@ fn host_a(root: &std::path::Path) -> Settings {
     cfg
 }
 
-/// hgl-ai#4090: the host file has a bad table, and a request waits already.
+/// hgl-ai#4090: the host file has a bad `[builder.waits]` table, and a request waits already.
+/// `restore_waits` finishes before `up`, while the kit's standby returns requests after
+/// `[kit] return_after_s`.
 #[tokio::test(start_paused = true)]
 async fn a_standby_returns_its_first_request_after_the_last_good_wait() {
     use hgl_ai_kit::hub::memory::Ev;
@@ -985,9 +987,14 @@ async fn a_standby_returns_its_first_request_after_the_last_good_wait() {
     hub.unit("bridge", "bridge", true);
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("host.toml");
-    std::fs::write(&file, "[builder.waits]\nstandby_return = '0s'\n").unwrap();
+    std::fs::write(
+        &file,
+        "[kit]\nreturn_after_s = 9\n[builder.waits]\nstandby_return = '0s'\n",
+    )
+    .unwrap();
     let mut cfg = host_a(root.path());
     cfg.waits = Live::of(file);
+    let waits = cfg.waits.clone();
     let lock = root.path().join("builder.lock");
     let _other = crate::lock::FileLock::try_lock(&lock).unwrap().unwrap();
     let builder = Arc::new(hub.connect("builder.host-a"));
@@ -1021,6 +1028,7 @@ async fn a_standby_returns_its_first_request_after_the_last_good_wait() {
         () = hub.until(|h| !h.events(&place).is_empty()) => {}
     }
     let wait = std::time::Duration::from_secs(9);
+    assert_eq!(waits.get().standby_return, wait);
     assert_eq!(hub.events(&place), [Ev::Nak(wait)]);
     asked.abort();
 }
@@ -1074,6 +1082,111 @@ async fn a_standby_refreshes_the_host_baseline_before_following_rules() {
     assert_eq!(applied["host_file"]["alive_for"], "300s");
     assert_eq!(applied["in_force"]["alive_for"], "300s");
     assert_eq!(applied["in_force"]["alive_every"], "90s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ordinary_start_never_reports_standby_and_a_standby_keeps_its_id_at_takeover() {
+    async fn health(operator: &dyn Hub) -> Value {
+        let until = operator.clock().now() + chrono::Duration::hours(1);
+        let ask = Draft::new("req.builder.health", json!({})).host("host-a");
+        let Answer::Reply(reply) = operator.request(ask, until).await.unwrap() else {
+            panic!("no health reply")
+        };
+        Reply::of(&reply.body).unwrap().1.value.unwrap()
+    }
+    fn checks(report: &Value) -> Vec<String> {
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+    fn up_id(hub: &hgl_ai_kit::hub::memory::MemoryHub) -> Value {
+        hub.stored()
+            .into_iter()
+            .find(|s| s.subject == "evt.builder.up")
+            .unwrap()
+            .decode()
+            .unwrap()
+            .body["id"]
+            .clone()
+    }
+
+    // Ordinary start: `builder.lock` is free, so health after `evt.builder.up` is never `standby`.
+    let (mem, _) = hub();
+    mem.only("req.builder.health", &["operator"]);
+    let operator = mem.connect("operator");
+    let root = tempfile::tempdir().unwrap();
+    let builder = Arc::new(mem.connect("builder.host-a"));
+    let (stop, stops) = futures::channel::mpsc::unbounded();
+    let mut served = std::pin::pin!(serve(
+        builder,
+        host_a(root.path()),
+        stops,
+        Default::default()
+    ));
+    tokio::select! {
+        ended = &mut served => panic!("{ended:?}"),
+        () = mem.until(|h| h.stored().iter().any(|s| s.subject == "evt.builder.up")) => {}
+    }
+    let id = up_id(&mem);
+    let report = tokio::select! {
+        ended = &mut served => panic!("{ended:?}"),
+        report = health(&operator) => report,
+    };
+    assert_eq!(report["id"], id);
+    let names = checks(&report);
+    assert!(!names.iter().any(|n| n == "standby"), "{names:?}");
+    assert!(names.iter().any(|n| n == "executor"), "{names:?}");
+    stop.unbounded_send(()).unwrap();
+    served.await.unwrap();
+
+    // Standby start: reports `standby` until `builder.lock` is released, then `executor` with the
+    // same `up` ID and no `standby`.
+    let (mem, _) = hub();
+    mem.only("req.builder.health", &["operator"]);
+    let operator = mem.connect("operator");
+    let root = tempfile::tempdir().unwrap();
+    let lock = crate::lock::FileLock::try_lock(&root.path().join("builder.lock"))
+        .unwrap()
+        .unwrap();
+    let builder = Arc::new(mem.connect("builder.host-a"));
+    let (stop, stops) = futures::channel::mpsc::unbounded();
+    let mut served = std::pin::pin!(serve(
+        builder.clone(),
+        host_a(root.path()),
+        stops,
+        Default::default()
+    ));
+    tokio::select! {
+        ended = &mut served => panic!("{ended:?}"),
+        () = mem.until(|h| h.stored().iter().any(|s| s.subject == "evt.builder.up")) => {}
+    }
+    let id = up_id(&mem);
+    let before = tokio::select! {
+        ended = &mut served => panic!("{ended:?}"),
+        report = health(&operator) => report,
+    };
+    assert_eq!(before["id"], id);
+    assert!(checks(&before).iter().any(|n| n == "standby"));
+
+    let mut signs = builder.doc_watch("doc.builder.sign.host-a").await.unwrap();
+    drop(lock);
+    tokio::select! {
+        ended = &mut served => panic!("{ended:?}"),
+        sign = signs.next() => sign.unwrap().unwrap(),
+    };
+    let after = tokio::select! {
+        ended = &mut served => panic!("{ended:?}"),
+        report = health(&operator) => report,
+    };
+    assert_eq!(after["id"], id);
+    let names = checks(&after);
+    assert!(!names.iter().any(|n| n == "standby"), "{names:?}");
+    assert!(names.iter().any(|n| n == "executor"), "{names:?}");
+    stop.unbounded_send(()).unwrap();
+    served.await.unwrap();
 }
 
 /// hgl-ai#3027, hgl-ai#3940
