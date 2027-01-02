@@ -27,11 +27,17 @@ const TREE_CLONE: &str = r#"tree_clone() {
 if tree_clone 2>/dev/null; then set -- "$@" --readable "$common"; fi
 "#;
 
+/// Exit code and stdout marker used by [`ShellExecutor::copy_program_checked`] when the
+/// remote source is proven absent (as opposed to an unreadable path, copy failure, or
+/// hashing error).
+const ABSENT_EXIT: i32 = 44;
+const ABSENT_MARK: &str = "hgl-ai-checks-absent:";
+
 /// Outcome of copying the installed checks program over SSH.
 pub(crate) enum CopyError {
-    /// The remote copy exited cleanly (`< 128`) with no live writer left behind.
+    /// The remote source is proven absent with no live writer left behind.
     Absent(String),
-    /// A transport, cancellation, or lost-reply error where a writer may still run.
+    /// A transport, cancellation, copy, hashing, or lost-reply error.
     Host(HostError),
 }
 
@@ -39,6 +45,20 @@ pub(crate) enum CopyError {
 fn summed(out: &Out) -> Option<String> {
     let sum = out.stdout.split_whitespace().next()?;
     (out.ok && sum.len() == 64).then(|| sum.to_owned())
+}
+
+fn copy_result(from: &str, to: &str, out: &Out) -> Result<String, CopyError> {
+    if let Some(sum) = summed(out) {
+        return Ok(sum);
+    }
+    let why = format!("cannot copy {from} to {to}: {}", failure(out));
+    let absent =
+        out.code == Some(ABSENT_EXIT) && out.stdout.lines().any(|line| line == ABSENT_MARK);
+    if absent {
+        Err(CopyError::Absent(why))
+    } else {
+        Err(CopyError::Host(HostError::Failed(why)))
+    }
 }
 
 impl ShellExecutor {
@@ -286,9 +306,8 @@ impl ShellExecutor {
             })
     }
 
-    /// Copy the program `from` into `dir` as `name`, distinguishing a proven clean copy
-    /// failure (exit `< 128`, session proven empty) from a host or lost-reply error where a
-    /// remote writer may still be running.
+    /// Copy the program `from` into `dir` as `name`, distinguishing a proven absent source
+    /// (session proven empty) from a host, copy, hashing, or lost-reply error.
     pub(crate) fn copy_program_checked(
         &self,
         from: &str,
@@ -298,20 +317,33 @@ impl ShellExecutor {
         let to = format!("{dir}/{name}");
         let [source, parent, copy] = [from, dir, &to].map(|path| self.dialect.quote(path));
         let script = format!(
-            "mkdir -p {parent} && rm -f -- {copy} && cp -- {source} {copy} && sha256sum < {copy}"
+            "mkdir -p {parent} && rm -f -- {copy} || exit 1\n\
+             cp -- {source} {copy}\n\
+             rc=$?\n\
+             if [ \"$rc\" -ne 0 ]; then\n\
+               if [ \"$rc\" -lt 128 ] && [ ! -e {source} ] && [ ! -L {source} ]; then\n\
+                 d=$(dirname -- {source})\n\
+                 ok=1\n\
+                 while [ ! -e \"$d\" ] && [ \"$d\" != / ] && [ \"$d\" != . ]; do\n\
+                   if [ -L \"$d\" ]; then ok=0; break; fi\n\
+                   p=$(dirname -- \"$d\")\n\
+                   [ \"$p\" = \"$d\" ] && break\n\
+                   d=$p\n\
+                 done\n\
+                 if [ \"$ok\" -eq 1 ] && [ -d \"$d\" ] && [ -x \"$d\" ]; then\n\
+                   printf '%s\\n' '{ABSENT_MARK}'\n\
+                   exit {ABSENT_EXIT}\n\
+                 fi\n\
+               fi\n\
+               if [ \"$rc\" -eq {ABSENT_EXIT} ]; then exit 1; fi\n\
+               exit \"$rc\"\n\
+             fi\n\
+             sha256sum < {copy} || exit 1"
         );
         let out = self
             .exec_recorded("checks", &[dir.to_owned()], &script, GIT_TIMEOUT)
             .map_err(CopyError::Host)?;
-        if let Some(sum) = summed(&out) {
-            return Ok(sum);
-        }
-        let why = format!("cannot copy {from} to {to}: {}", failure(&out));
-        if out.code.is_some_and(|code| code < 128) {
-            Err(CopyError::Absent(why))
-        } else {
-            Err(CopyError::Host(HostError::Failed(why)))
-        }
+        copy_result(from, &to, &out)
     }
     pub(crate) fn upload_tree(&self, src: &Path, dest: &str) -> Result<(), HostError> {
         let stopped = self.transfer_stopped();
@@ -343,6 +375,78 @@ impl ShellExecutor {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_result_treats_only_proven_absence_as_absent() {
+        let digest = "a".repeat(64);
+        let ok = Out {
+            ok: true,
+            code: Some(0),
+            stdout: format!("{digest}  -\n"),
+            stderr: String::new(),
+        };
+        assert_eq!(copy_result("from", "to", &ok).ok(), Some(digest));
+
+        let sha_failed = Out {
+            ok: false,
+            code: Some(1),
+            stdout: String::new(),
+            stderr: "sha256sum: read error\n".into(),
+        };
+        assert!(matches!(
+            copy_result("from", "to", &sha_failed),
+            Err(CopyError::Host(_))
+        ));
+
+        let bad_digest = Out {
+            ok: true,
+            code: Some(0),
+            stdout: "short\n".into(),
+            stderr: String::new(),
+        };
+        assert!(matches!(
+            copy_result("from", "to", &bad_digest),
+            Err(CopyError::Host(_))
+        ));
+
+        let unmarked_exit = Out {
+            ok: false,
+            code: Some(ABSENT_EXIT),
+            stdout: String::new(),
+            stderr: "failed\n".into(),
+        };
+        assert!(matches!(
+            copy_result("from", "to", &unmarked_exit),
+            Err(CopyError::Host(_))
+        ));
+
+        let signaled = Out {
+            ok: false,
+            code: Some(137),
+            stdout: format!("{ABSENT_MARK}\n"),
+            stderr: String::new(),
+        };
+        assert!(matches!(
+            copy_result("from", "to", &signaled),
+            Err(CopyError::Host(_))
+        ));
+
+        let absent = Out {
+            ok: false,
+            code: Some(ABSENT_EXIT),
+            stdout: format!("{ABSENT_MARK}\n"),
+            stderr: "cp: cannot stat 'from': No such file or directory\n".into(),
+        };
+        assert!(matches!(
+            copy_result("from", "to", &absent),
+            Err(CopyError::Absent(_))
+        ));
     }
 }
 

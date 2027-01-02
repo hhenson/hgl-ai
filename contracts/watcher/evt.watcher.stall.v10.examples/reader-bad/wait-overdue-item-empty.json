@@ -1,0 +1,25 @@
+{
+  "env": {
+    "id": "stall-wait-overdue-unnamed",
+    "kind": "evt.watcher.stall",
+    "v": 10,
+    "time": "20270102T120000Z",
+    "sender": "watcher",
+    "about": {
+      "repo": "demo",
+      "issue": 15
+    }
+  },
+  "body": {
+    "kind": "wait_overdue",
+    "key": "wait:coordinator:task.demo.15",
+    "unit": "coordinator",
+    "item": {},
+    "cause": "unnamed",
+    "since": "20270102T113000Z",
+    "limit": {
+      "name": "wait.unnamed",
+      "seconds": 900
+    }
+  }
+}

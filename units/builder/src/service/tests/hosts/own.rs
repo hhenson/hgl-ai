@@ -1276,3 +1276,179 @@ async fn an_authors_build_does_not_hang_on_a_zero_slot_host_without_a_pair() {
         Some(LINUX)
     );
 }
+
+/// hgl-ai#8806: a manual iterate request addressed to a 0-TEST-slot host via `env.host`
+/// alone is admitted and queued there, just like naming that host in `body.host`. A shared
+/// or kit-passed request is still rejected on the 0-slot host while a peer has slots.
+#[tokio::test(start_paused = true)]
+async fn a_manual_iterate_request_addressed_by_env_host_is_admitted_without_test_slots() {
+    let (memory, _) = setup();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    let _busy = busy(&a.worker).await;
+    offer(&memory, LINUX, json!(["demo"]), 0).await;
+    offer(&memory, MAC, json!(["demo"]), 0).await;
+    slots(&memory, &[&a.worker, &b.worker], &[(LINUX, 0), (MAC, 1)]).await;
+
+    let manual = |id: &str, sender: &str, role: Option<&str>| {
+        let mut ask = open(id, &"a".repeat(40));
+        ask.env.id = format!("ask-{id}");
+        ask.env.sender = sender.into();
+        ask.env.role = role.map(String::from);
+        ask.body["worktree_trigger"] = "manual".into();
+        ask.body["steps"] = json!(["lint"]);
+        ask
+    };
+
+    // Addressed to A using only `env.host`: both operator and author on A are queued on A.
+    for (id, sender, role) in [
+        (FIRST, "operator", None),
+        (SECOND, "bridge.host-a", Some("implementor")),
+    ] {
+        let mut ask = manual(id, sender, role);
+        ask.env.host = Some(LINUX.into());
+        a.worker.request(a.h.clone(), &ask).await.unwrap();
+        let row = get(a.h.as_ref(), id).await.unwrap().value;
+        assert_eq!(row["host"], LINUX, "{sender}: {row}");
+        assert_eq!(row["status"], "queued", "{sender}: {row}");
+        a.worker
+            .validate_local(a.h.as_ref(), &row["asked"], None, None)
+            .await
+            .unwrap();
+    }
+
+    // Naming A in `body.host` behaves the same.
+    let mut in_body = manual(THIRD, "operator", None);
+    in_body.body["host"] = LINUX.into();
+    a.worker.request(a.h.clone(), &in_body).await.unwrap();
+    let row = get(a.h.as_ref(), THIRD).await.unwrap().value;
+    assert_eq!(row["host"], LINUX, "{row}");
+    assert_eq!(row["status"], "queued", "{row}");
+
+    // A kit-passed copy of an unaddressed request still refuses 0-slot A while B has a slot.
+    let shared = manual(NEW, "operator", None);
+    let mut deliveries = a.h.addressed_requests("builder").await.unwrap();
+    b.h.pass(&shared, LINUX).await.unwrap();
+    let passed = deliveries
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .message
+        .clone()
+        .unwrap();
+    assert_eq!(passed.env.host.as_deref(), Some(LINUX));
+    let mut wrong = a
+        .worker
+        .initial(a.h.as_ref(), NEW, json!({"request":passed.to_json()}));
+    assert!(
+        a.worker
+            .admit_request(a.h.as_ref(), &passed, &mut wrong)
+            .await
+            .is_err()
+    );
+    a.worker.quiesce();
+    a.worker.drained().await;
+}
+
+/// hgl-ai#8806: fallback placement skips superseded iterate builds when counting TEST slots
+/// (and author named-step slots), matching pair placement (`own.rs`).
+#[tokio::test(start_paused = true)]
+async fn fallback_placement_skips_superseded_work_when_counting_test_slots() {
+    for named_only in [false, true] {
+        let (memory, _) = setup();
+        let a = Site::new(&memory, LINUX).await;
+        let b = Site::new(&memory, MAC).await;
+        offer(&memory, LINUX, json!(["demo"]), 0).await;
+        offer(&memory, MAC, json!(["demo"]), 0).await;
+        if named_only {
+            limits(
+                &memory,
+                &[&a.worker],
+                LINUX,
+                &json!({"test_slots":2,"author_step_slots":1}),
+            )
+            .await;
+            limits(
+                &memory,
+                &[&b.worker],
+                MAC,
+                &json!({"test_slots":2,"author_step_slots":2}),
+            )
+            .await;
+        } else {
+            slots(&memory, &[&a.worker, &b.worker], &[(LINUX, 1), (MAC, 2)]).await;
+        }
+        // Mark B as busier (1 running slot) while A is idle (0 running slots).
+        let b_hub = memory.connect(&format!("builder.{MAC}"));
+        let b_res = format!("doc.builder.resources.{MAC}");
+        let mut shown = b_hub.doc_get(&b_res).await.unwrap().unwrap().value;
+        shown["in_force"]["figures"]["slots"] = 4.into();
+        shown["used"] = 1.into();
+        owner::replace(&b_hub, &b_res, shown).await.unwrap();
+        let a_res = format!("doc.builder.resources.{LINUX}");
+        let mut shown = a.h.doc_get(&a_res).await.unwrap().unwrap().value;
+        shown["in_force"]["figures"]["slots"] = 4.into();
+        shown["used"] = 0.into();
+        owner::replace(a.h.as_ref(), &a_res, shown).await.unwrap();
+
+        // A holds a queued author build for issue 12 that has already been superseded by a
+        // running build of a newer head on B, before cleanup removes A's build.
+        let h = a.h.as_ref();
+        let mut old_ask = open(FIRST, &"a".repeat(40));
+        old_ask.env.id = "old-12".into();
+        old_ask.place = hgl_ai_kit::Place::new("REQ", 1);
+        if named_only {
+            old_ask.body["worktree_trigger"] = "manual".into();
+            old_ask.body["steps"] = json!(["lint"]);
+        }
+        let mut old = a
+            .worker
+            .initial(h, FIRST, json!({"request":old_ask.to_json()}));
+        a.worker.stamp(h, &mut old).await.unwrap();
+        a.worker.note_order(h, &old_ask, &mut old).await.unwrap();
+        old["host"] = LINUX.into();
+        old["status"] = "queued".into();
+        h.doc_create(&key(FIRST), old).await.unwrap();
+
+        let mut new_ask = open(SECOND, &"b".repeat(40));
+        new_ask.env.id = "new-12".into();
+        new_ask.place = hgl_ai_kit::Place::new("REQ", 2);
+        if named_only {
+            new_ask.body["worktree_trigger"] = "manual".into();
+            new_ask.body["steps"] = json!(["lint"]);
+        }
+        let mut newer =
+            b.worker
+                .initial(b.h.as_ref(), SECOND, json!({"request":new_ask.to_json()}));
+        b.worker.stamp(b.h.as_ref(), &mut newer).await.unwrap();
+        b.worker
+            .note_order(b.h.as_ref(), &new_ask, &mut newer)
+            .await
+            .unwrap();
+        newer["host"] = MAC.into();
+        newer["status"] = "running".into();
+        b.h.doc_create(&key(SECOND), newer).await.unwrap();
+
+        // Another task asks for an iterate build via fallback placement (`ready_placement` off,
+        // sender outside the two hosts so `own_builder` does not pin either).
+        let mut other = open(THIRD, &"c".repeat(40));
+        other.env.id = "other-13".into();
+        other.env.about.as_mut().unwrap().issue = Some(13);
+        other.body["issue"] = 13.into();
+        if named_only {
+            other.env.sender = "bridge.host-c".into();
+            other.body["worktree_trigger"] = "manual".into();
+            other.body["steps"] = json!(["lint"]);
+        } else {
+            other.env.sender = "operator".into();
+            other.env.role = None;
+        }
+        let chosen = a.worker.route(h, &other).await.unwrap();
+        assert_eq!(
+            chosen.as_deref(),
+            Some(LINUX),
+            "named_only={named_only}: idle A must be preferred over busier B when A's only slot holds superseded work"
+        );
+    }
+}
