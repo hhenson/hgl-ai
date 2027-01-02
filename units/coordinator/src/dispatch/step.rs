@@ -1196,6 +1196,8 @@ impl Handling<'_> {
             self.kept.publish(hub, decision).await?;
         }
         j.row.last_note = id;
+        // What the author does next can have that note for its reason.
+        j.row.routing.other_reason();
         Ok(Handled::Done)
     }
 }
