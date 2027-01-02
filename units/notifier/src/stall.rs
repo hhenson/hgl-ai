@@ -2,7 +2,10 @@
 //! (`evt.scheduler.tick.v1`): initial urgent push, deduplication, doubling repeat wait,
 //! current-state verification via `doc.state.*`, and clearing once resolved.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use chrono::Duration;
 use hgl_ai_kit::{
@@ -30,7 +33,7 @@ pub const RECORD: &str = "doc.notifier.stalls";
 /// Content-addressed exact row-tag sets for stalls whose matching rows exceed `MAX_FIELDS_BYTES`.
 pub const ROWS_PREFIX: &str = "doc.notifier.stall-rows.";
 /// One for each crossing that is told once, `{ "key", "since", "at", "tasks" }`, by [`told_id`].
-/// `at` is when it was told.
+/// `at` is when it was told. Only `turns_at_limit` has `tasks`.
 pub const TOLD_PREFIX: &str = "doc.notifier.stall-told.";
 /// Days for which the hub holds an event.
 const HUB_DAYS: i64 = 14;
@@ -41,6 +44,7 @@ const MAX_FIELDS_BYTES: usize = 1024;
 const MAX_IDS: usize = 64;
 const GB: u64 = 1_000_000_000;
 const BUCKET: &str = "bucket_size";
+const HUB_STORE: &str = "hub_store";
 /// One day: how often a `bucket_size` repeats where the rules have no `bucket_alert_every`.
 const BUCKET_EVERY_SECS: u64 = 86_400;
 /// The watcher counts from its own clock, so its repeat can come this much early.
@@ -545,19 +549,33 @@ pub(crate) fn reader_check(msg: &Message) -> Result<(), &'static str> {
                 return Err("fewer messages than keys");
             }
         }
+        HUB_STORE => {
+            let largest = rows("largest");
+            if largest.len() > 3 {
+                return Err("more than three streams");
+            }
+            if !largest.is_sorted_by_key(|s| Reverse(s["bytes"].as_u64())) {
+                return Err("the streams are not largest first");
+            }
+            if parse_stamp(text(b, "since")).is_none() {
+                return Err("since is no time");
+            }
+        }
         _ => {}
     }
     Ok(())
 }
 
-/// A count that was reached is no state that lasts: each crossing is told once, and has no
-/// reminder. The watcher reports the next one after the count was below the number, mostly
-/// under another key ([`told_id`]).
+/// Each crossing of these is told once, and has no reminder. A count that was reached is no
+/// state that lasts, and the watcher reports the next one after the count was below the number,
+/// mostly under another key ([`told_id`]). A level of the hub's store is reported once while it
+/// holds, and no document and no event says when it is over.
 pub(crate) fn is_told_once(b: &Value) -> bool {
-    text(b, "kind") == "turns_at_limit"
+    matches!(text(b, "kind"), "turns_at_limit" | HUB_STORE)
 }
 
-/// The ID of one crossing. Its key is the host and the turn, but a turn whose end the watcher no
+/// The ID of one crossing. The key of a store's level is the same at each crossing, and `since`
+/// tells these apart. The key of `turns_at_limit` is the host and the turn, but a turn whose end the watcher no
 /// longer has on record can count again, and then reach the number again (ruling on hgl-ai#7400).
 /// `since` tells these apart: the hub took the second end later. Each report of one crossing has
 /// the same. It is no key alone, as two turns can end in one second.
@@ -570,7 +588,7 @@ fn told_name(b: &Value) -> String {
 }
 
 /// Whether an event that the hub took at `at` is too late to be told: the hub no longer holds
-/// the end of the turn that it is about. So no event of a crossing is told that comes after
+/// what it took at the crossing, such as the end of the turn. So no event of a crossing is told that comes after
 /// this, and a record has to outlast only those that came before ([`prune_told`]).
 fn is_late(b: &Value, at: Time) -> bool {
     parse_stamp(text(b, "since")).is_none_or(|since| at - since > Duration::days(HUB_DAYS))
@@ -580,9 +598,10 @@ async fn record_told(hub: &dyn Hub, key: &str, body: &Value) -> hub::Result<()> 
     let now = hub.clock().now();
     // Never before `since`, by which `is_late` judges.
     let at = parse_stamp(text(body, "since")).map_or(now, |since| since.max(now));
-    let value = json!({
-        "key": key, "since": body["since"], "at": utc_stamp(at), "tasks": body["tasks"],
-    });
+    let mut value = json!({ "key": key, "since": body["since"], "at": utc_stamp(at) });
+    if let Some(tasks) = body.get("tasks") {
+        value["tasks"] = tasks.clone();
+    }
     match hub.doc_create(&told_name(body), value).await {
         Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
         Err(e) => Err(e),
@@ -1788,6 +1807,7 @@ pub fn key(b: &Value) -> String {
             num(b, "figure")
         ),
         BUCKET => format!("{BUCKET}:{}:{}", text(b, "unit"), text(&b["limit"], "name")),
+        HUB_STORE => format!("{HUB_STORE}:{}:{}", text(b, "store"), text(b, "level")),
         // Two crossings can fall in one second, so `since` is no key.
         "turns_at_limit" => format!("turns_at_limit:{}:{}", text(b, "host"), text(b, "turn")),
         other => format!("other:{other}"),
@@ -2119,8 +2139,54 @@ fn detail(on: &str, b: &Value) -> String {
                 text(b, "since")
             )
         }
+        HUB_STORE => hub_store(b),
         other => format!("{other} on {on}"),
     }
+}
+
+/// The streams are last: where the title is cut, they go first.
+fn hub_store(b: &Value) -> String {
+    let count = |field: &str| b[field].as_u64().unwrap_or_default();
+    let (used, limit) = (count("used_bytes"), count("limit_bytes"));
+    // Rounded down, so that it never shows a share that is not reached.
+    let percent = u128::from(used) * 100 / u128::from(limit.max(1));
+    let growth = &b["growth_bytes_per_hour"];
+    let growth = match (growth.as_u64(), growth.as_i64()) {
+        (Some(0), _) => "not growing".to_owned(),
+        (Some(n), _) => format!("grows {} an hour", size(n)),
+        (None, Some(n)) => format!("shrinks {} an hour", size(n.unsigned_abs())),
+        (None, None) => "growth not measured yet".to_owned(),
+    };
+    let mut out = format!(
+        "hub {} store {}: {percent}% of {} used, {growth}",
+        text(b, "store"),
+        text(b, "level"),
+        size(limit)
+    );
+    match b["hours_left"].as_u64() {
+        Some(_) if used >= limit => out += ", full",
+        Some(0) => out += ", less than 1h left",
+        Some(hours) => out += &format!(", {}h left", grouped(hours)),
+        None => {}
+    }
+    let largest = joined(&b["largest"], |s| {
+        let bytes = s["bytes"].as_u64().unwrap_or_default();
+        format!("{} {}", text(s, "stream"), size(bytes))
+    });
+    if !largest.is_empty() {
+        out += &format!("; largest: {largest}");
+    }
+    out
+}
+
+/// `bytes` in the largest decimal unit that it fills, to the nearest tenth.
+fn size(bytes: u64) -> String {
+    let units = [(GB, "GB"), (1_000_000, "MB"), (1000, "kB")];
+    let Some((unit, name)) = units.into_iter().find(|(unit, _)| bytes >= *unit) else {
+        return format!("{bytes} B");
+    };
+    let tenths = bytes.saturating_add(unit / 20) / (unit / 10);
+    format!("{}.{} {name}", grouped(tenths / 10), tenths % 10)
 }
 
 /// `n` with a comma before each group of three digits.
@@ -2211,6 +2277,20 @@ mod tests {
             (2_021_160, "2,021,160"),
         ] {
             assert_eq!(grouped(n), want);
+        }
+    }
+
+    #[test]
+    fn sizes_are_in_the_largest_unit_that_they_fill() {
+        for (bytes, want) in [
+            (0, "0 B"),
+            (999, "999 B"),
+            (1000, "1.0 kB"),
+            (1_250_000, "1.3 MB"),
+            (68_719_476_736, "68.7 GB"),
+            (1_234_000_000_000, "1,234.0 GB"),
+        ] {
+            assert_eq!(size(bytes), want);
         }
     }
 
