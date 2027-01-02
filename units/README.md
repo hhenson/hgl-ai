@@ -34,9 +34,10 @@ and files.
      files and touch nothing else.
    - A row of `units/checks/one-area.tsv` names paths that may change together. Its one
      row, of `recipes/`, is v2's and has nothing left to match.
-   - A change of a unit may also add or remove its own name in the list of users of
-     `libs/<name>/lib.toml`, and nothing else there.
-     It gates that unit and the library.
+   - A change of a unit or a library may also add or remove its own name in the list of
+     users of `libs/<name>/lib.toml`, for a library that it starts or stops using, and nothing else there.
+     It gates both, and follows the users of each library to the end (rule 2).
+     Example: the library `engine` starts to use the library `recipe`, and adds `engine` to that list in the same change.
 2. **A unit or a library builds against the contracts and the libraries that list it,**
    by path in its own tree, and against nothing else of ours (V4, `design/v3/2-architecture.md`).
    The kit is the library whose list is every unit.
