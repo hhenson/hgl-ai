@@ -1076,6 +1076,10 @@ impl Wanted {
              out --unit and --platform"
         );
         ensure!(
+            self.at.is_none(),
+            "--at is an implementor's: a debugger's build is of its own edits"
+        );
+        ensure!(
             self.steps.is_empty(),
             "--steps is an implementor's: name steps of tests.toml with --tests"
         );

@@ -2,6 +2,9 @@
 //! service writes it as it starts and then every `alive_every`, in a task of its own, so
 //! that a long unit of work does not hold it up. A write that fails is tried at the next
 //! beat and stops nothing.
+//!
+//! setting Every alive_every: 60s | file | rules: fallback for kit.alive_every
+//! setting Count silent_after: 3 | file | rules: fallback for kit.silent_after
 
 use std::ops::RangeInclusive;
 use std::path::PathBuf;

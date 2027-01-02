@@ -324,20 +324,27 @@ async fn a_rule_that_changes_during_a_turn_holds_from_the_next() {
 async fn the_rules_say_whether_a_builder_has_a_place_for_the_author_s_builds() {
     let p = Place::new();
     let slots = |of: Value| Ok(json!({"builder":{"test_slots":of}}));
-    for (rules, places) in [
-        (Ok(json!({})), Some(false)),
-        (slots(json!({"host-a":{"demo":0,"other":2}})), Some(false)),
+    for (rules, places, own) in [
+        (Ok(json!({})), Some(false), Some(false)),
+        (
+            slots(json!({"host-a":{"demo":0,"other":2}})),
+            Some(false),
+            Some(false),
+        ),
         (
             slots(json!({"host-a":{"demo":0},"host-b":{"demo":1}})),
             Some(true),
+            Some(false),
         ),
-        (Err("denied".to_owned()), None),
+        (slots(json!({"host-a":{"demo":1}})), Some(true), Some(true)),
+        (Err("denied".to_owned()), None, None),
     ] {
         let job = Job::parse(&example("assign")).unwrap();
         let (_replies, rx) = tokio::sync::mpsc::channel(1);
         let mut control = Control::new(&job, rx);
         base::load(&p.env, &job, rules, &[], &mut control).await;
         assert_eq!(job.build_places(), places);
+        assert_eq!(job.own_places.get().copied(), own);
     }
 }
 

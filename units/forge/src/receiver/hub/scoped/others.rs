@@ -162,11 +162,15 @@ impl Tasks {
         };
         let gate = |text: &str| {
             let is = |b: &Bound, prefix: &str| b.subject.strip_prefix(prefix) == Some(text);
-            bounds
-                .iter()
-                .any(|b| is(b, "$KV.doc_builder.build.") || is(b, "$KV.doc_tester.run."))
+            bounds.iter().any(|b| {
+                is(b, "$KV.doc_builder.build.")
+                    || is(b, "$KV.doc_builder.compile.")
+                    || is(b, "$KV.doc_tester.run.")
+            })
         };
         if !published(m)
+            || (self.compile.is_some() && self.compile_events.is_empty())
+            || self.compile_events.contains(&m.env.id)
             || !names.numbers.iter().all(|n| clear(n))
             || !names.repos.iter().all(|r| same(r))
             || names.commits.iter().any(|sha| self.commits.contains(*sha))

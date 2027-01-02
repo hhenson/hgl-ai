@@ -210,7 +210,7 @@ fn build_draft(c: &Context<'_>) -> Draft {
     } else {
         Vec::new()
     };
-    context_draft(s, resumed_texts, j, c.limits, c.elsewhere, false)
+    context_draft(s, resumed_texts, j, c.limits, (c.elsewhere, c.build), false)
 }
 
 /// What a worker can ask of the builder, the tester and the helpers. It comes with the
@@ -385,7 +385,7 @@ fn tests_draft(j: &Job, open: &Open, limits: &Limits, relay: bool) -> Draft {
         s.push_str(&groups.told(&NAMED));
     }
     s.push_str(&crate::open::told(j, limits));
-    context_draft(s, Vec::new(), j, limits, &BTreeMap::new(), false)
+    context_draft(s, Vec::new(), j, limits, (&BTreeMap::new(), None), false)
 }
 
 /// A conflicted file of the merge that waits, as the worker is told of it.
@@ -532,7 +532,7 @@ fn review_draft(
     } else {
         Vec::new()
     };
-    context_draft(s, resumed_texts, j, limits, &BTreeMap::new(), true)
+    context_draft(s, resumed_texts, j, limits, (&BTreeMap::new(), None), true)
 }
 
 /// The key of a text in [`Given`], and the SHA-256 of what it says. For a comment that is its
@@ -722,7 +722,7 @@ fn signoff_draft(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: boo
         s.push_str(&installed(j, &crate::relay::commands(&j.role, limits)));
     }
     s.push_str(&crate::open::told(j, limits));
-    context_draft(s, Vec::new(), j, limits, &BTreeMap::new(), true)
+    context_draft(s, Vec::new(), j, limits, (&BTreeMap::new(), None), true)
 }
 
 /// How a control seat asks the owner (hgl-ai#3867).
@@ -833,7 +833,7 @@ fn debug_draft(
     if j.resume().is_none() && j.thread.is_none() {
         s.push_str("The text of the task is not at hand.\n");
     }
-    context_draft(s, Vec::new(), j, limits, &BTreeMap::new(), false)
+    context_draft(s, Vec::new(), j, limits, (&BTreeMap::new(), None), false)
 }
 
 /// A control seat's turn without a checkout (`escalate`, `main_failure`, `place`, or `said`).
@@ -930,7 +930,7 @@ fn controller_draft(
     s.push_str(&crate::open::told(j, limits));
     s.push_str(ASK);
     text_rules(j, &mut s);
-    context_draft(s, Vec::new(), j, limits, &BTreeMap::new(), false)
+    context_draft(s, Vec::new(), j, limits, (&BTreeMap::new(), None), false)
 }
 
 /// The controller's rules. No other role has any.
@@ -1015,7 +1015,7 @@ fn said_draft(j: &Job, limits: &Limits, relay: bool) -> Draft {
     if j.role == "controller" {
         text_rules(j, &mut s);
     }
-    context_draft(s, Vec::new(), j, limits, &BTreeMap::new(), false)
+    context_draft(s, Vec::new(), j, limits, (&BTreeMap::new(), None), false)
 }
 
 /// The layers come before all else of a prompt. The same text gives the same bytes in every
@@ -1445,7 +1445,7 @@ fn distil_draft(j: &Job, place: &crate::distil::Place, has: bool, limits: &Limit
     );
     s.push_str(&installed(j, &crate::relay::lookups()));
     s.push_str(&crate::open::told(j, limits));
-    context_draft(s, Vec::new(), j, limits, &BTreeMap::new(), false)
+    context_draft(s, Vec::new(), j, limits, (&BTreeMap::new(), None), false)
 }
 
 /// The triage seat's pass over the open issues of one repository (hgl-ai#4555). `commit` is
@@ -1529,7 +1529,7 @@ fn read_draft(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) 
         s.push_str(&installed(j, &crate::relay::commands(&j.role, limits)));
     }
     s.push_str(&crate::open::told(j, limits));
-    context_draft(s, Vec::new(), j, limits, &BTreeMap::new(), true)
+    context_draft(s, Vec::new(), j, limits, (&BTreeMap::new(), None), true)
 }
 
 fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
@@ -1603,13 +1603,14 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
     }
 }
 
-/// `elsewhere` has a line for the results of Readys, by the note's place.
+/// `elsewhere` has a line for the results of Readys, by the note's place, and `asked` is the
+/// author's own build.
 fn context_draft(
     mut before_texts: String,
     mut texts: Vec<TextSection>,
     j: &Job,
     limits: &Limits,
-    elsewhere: &BTreeMap<u64, String>,
+    (elsewhere, asked): (&BTreeMap<u64, String>, Option<&crate::run_build::Asked>),
     review: bool,
 ) -> Draft {
     let mut state_and_hold = String::new();
@@ -1667,7 +1668,9 @@ fn context_draft(
         );
         if matches!(e["kind"].as_str(), Some("note.build" | "note.test")) && item.matched.is_some()
         {
-            let _ = writeln!(tail, "{}", crate::note_send::work_result(item));
+            let earlier = asked.and_then(|asked| asked.result_at(item));
+            let result = earlier.unwrap_or_else(|| crate::note_send::work_result(item));
+            let _ = writeln!(tail, "{result}");
             if item.note["body"]["status"] == "not-run" {
                 let why = item.note["body"]["reason"].as_str().unwrap_or("not stated");
                 let _ = writeln!(
