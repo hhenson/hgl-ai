@@ -18,6 +18,8 @@ use std::time::Duration;
 pub struct Figures {
     /// The address is tried again after this.
     pub look_again_ms: u32,
+    /// setting: ignored | no | retired: compatibility only
+    pub return_after_s: Option<u32>,
     /// At a stop, the webhooks that are being answered have this long to end.
     pub drain_s: u32,
 }
@@ -26,6 +28,7 @@ impl Default for Figures {
     fn default() -> Self {
         Self {
             look_again_ms: 200,
+            return_after_s: None,
             drain_s: 10,
         }
     }
@@ -90,6 +93,7 @@ impl Standby {
         let Figures {
             look_again_ms,
             drain_s,
+            ..
         } = figures;
         let shown = format!("look_again_ms {look_again_ms}, drain_s {drain_s}");
         match wrong {

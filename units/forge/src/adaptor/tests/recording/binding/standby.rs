@@ -11,6 +11,7 @@ struct Rig {
     clock: hgl_ai_kit::ScriptedClock,
     state: Arc<StdMutex<Forge>>,
     ingress: Arc<Ingress>,
+    dir: tempfile::TempDir,
     /// What an attempt to bind meets. None: the address is free.
     taken: StdMutex<Option<ErrorKind>>,
     tries: watch::Sender<usize>,
@@ -22,11 +23,14 @@ impl Rig {
         let (bus, clock) = MemoryHub::scripted();
         bus.only("req.forge.*", &["operator"]);
         let state = Arc::new(StdMutex::new(Forge::default()));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("host.toml"), "[kit]\nreturn_after_s = 2\n").unwrap();
         Self {
             ingress: start(&bus, &state),
             bus,
             clock,
             state,
+            dir,
             taken: StdMutex::new(Some(ErrorKind::AddrInUse)),
             tries: watch::Sender::new(0),
             stop: Notify::new(),
@@ -37,6 +41,7 @@ impl Rig {
         Service::new(ROLE, "test", hub)
             .boot(self.clock.now(), None)
             .started(self.clock.now())
+            .host_file(&self.dir.path().join("host.toml"))
     }
 
     /// The second adaptor, until it has the address.
@@ -267,6 +272,21 @@ async fn an_address_that_is_free_or_cannot_be_bound_makes_no_standby() {
     *rig.taken.lock().unwrap() = Some(ErrorKind::PermissionDenied);
     assert!(rig.second().await.is_err());
     assert!(rig.bus.stored().is_empty(), "no `up` of a standby");
+}
+
+#[test]
+fn the_retired_request_return_is_accepted_without_effect() {
+    let retired = toml::from_str::<StandbyFigures>("return_after_s = 17")
+        .unwrap()
+        .valid()
+        .unwrap();
+    assert_eq!(
+        retired,
+        StandbyFigures {
+            return_after_s: Some(17),
+            ..StandbyFigures::default()
+        }
+    );
 }
 
 #[test]
