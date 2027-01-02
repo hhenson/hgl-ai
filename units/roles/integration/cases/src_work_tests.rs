@@ -2891,11 +2891,12 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
     }
 
     // 10. Non-lease fallback end-to-end through `merge_main` and `drop_merge`:
-    // Clean undo retains archives and still reconciles interrupted duplicate links.
+    // Clean undo forgets archive entries, retains their scratch files, and reconciles
+    // interrupted duplicate links.
     #[cfg(target_os = "linux")]
     {
         use std::io::{Seek as _, Write as _};
-        // (a) Clean undo retains every archived original.
+        // (a) Clean undo forgets every archived original's journal entry.
         let e = env();
         commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
         commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
@@ -2910,8 +2911,8 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         assert!(!archived.is_empty());
         aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap());
         assert_eq!(e.record().merging, None);
-        for (name, entry) in archived {
-            assert_eq!(e.record().archived.get(&name), Some(&entry));
+        assert!(e.record().archived.is_empty());
+        for (name, _) in archived {
             assert!(e.dir.join(aside::ARCHIVES).join(name).is_file());
         }
 
@@ -2942,7 +2943,7 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         write_work(&e.dir, &rec).unwrap();
         aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap());
         assert_eq!(e.record().merging, None);
-        assert!(e.record().archived.contains_key(arch_name));
+        assert!(e.record().archived.is_empty());
         assert!(arch_path.is_file());
         assert!(!undo.exists());
 
@@ -2980,23 +2981,44 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         let arch_path = e.dir.join(aside::ARCHIVES).join(arch_name);
         let mut writer = holder.lock().unwrap().take().unwrap();
         aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap());
-        assert!(e.record().archived.contains_key(arch_name));
+        assert!(e.record().archived.is_empty());
         writer.set_len(0).unwrap();
         writer.seek(std::io::SeekFrom::Start(0)).unwrap();
         writer.write_all(b"late-fallback-edit\n").unwrap();
         writer.flush().unwrap();
         drop(writer);
         assert_eq!(std::fs::read(&arch_path).unwrap(), b"late-fallback-edit\n");
-        // A fresh commit checks the archive before moving HEAD or owing a commit.
+        // Reclaiming the finished merge's entry does not destroy a later write. A fresh
+        // commit no longer treats that scratch file as a live merge original.
         let head_before = e.head();
         std::fs::write(&target, b"resolved\n").unwrap();
-        let err = aside::run_without_lease(|| e.turn_end().unwrap_err());
-        let msg = format!("{err:?}");
-        assert!(msg.contains(&arch_path.display().to_string()), "{msg}");
-        assert_eq!(e.head(), head_before);
+        aside::run_without_lease(|| e.turn_end().unwrap());
+        assert_ne!(e.head(), head_before);
         let after = e.record();
         assert!(after.committing.is_none() && after.pending.is_none());
-        assert!(after.archived.contains_key(arch_name));
+        assert!(after.archived.is_empty());
+        assert_eq!(std::fs::read(&arch_path).unwrap(), b"late-fallback-edit\n");
+
+        // (d) Committing a resolved merge reclaims its entries too.
+        let e = env();
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let merged = aside::run_without_lease(|| {
+            e.trees
+                .merge_main(&e.dir, &base, MergeFor::SentBack)
+                .unwrap()
+        });
+        assert_eq!(merged, Merged::Yes);
+        e.write("both.txt", "resolved\n");
+        let archived = e.record().archived;
+        assert!(!archived.is_empty());
+        aside::run_without_lease(|| e.turn_end().unwrap());
+        assert_eq!(e.record().merging, None);
+        assert!(e.record().archived.is_empty());
+        for name in archived.keys() {
+            assert!(e.dir.join(aside::ARCHIVES).join(name).is_file());
+        }
     }
 }
 
@@ -3047,7 +3069,8 @@ fn a_journaled_commit_retry_stops_if_a_retained_conflict_original_changed() {
 #[cfg(feature = "integration")]
 fn follow_offer(e: &Env, main: &str) -> follow::Offer {
     follow::Offer::parse(&json!({"repo":"demo","issue":7,"pr":8,"offer_revision":31,
-        "head":e.head(),"main":main})).unwrap()
+        "head":e.head(),"main":main}))
+    .unwrap()
 }
 
 #[cfg(feature = "integration")]
@@ -3062,7 +3085,10 @@ fn follow_cleans_conflicts_and_names_only_changes_to_the_conflicting_path() {
     let before = e.head();
     let offer = follow_offer(&e, &main);
     let result = e.trees.follow(&e.dir, &e.file, &offer).now().unwrap();
-    assert_eq!(result, json!({"outcome":"conflict","paths":["both.txt"],"causes":[cause]}));
+    assert_eq!(
+        result,
+        json!({"outcome":"conflict","paths":["both.txt"],"causes":[cause]})
+    );
     assert_eq!(e.status(), "");
     assert_eq!(e.head(), before);
     assert_eq!(e.origin(), Some(before));
@@ -3078,7 +3104,10 @@ fn pruned_follow(e: &Env) -> follow::Offer {
     let before = e.head();
     let current = follow_offer(e, &e.file.start);
     let run = |offer: &follow::Offer| e.trees.follow(&e.dir, &e.file, offer).now();
-    assert_eq!(run(&current).unwrap(), json!({"outcome":"current","head":before}));
+    assert_eq!(
+        run(&current).unwrap(),
+        json!({"outcome":"current","head":before})
+    );
     commit(&e.git, &e.seed, "other.txt", "other\n", "on main");
     let main = e.land(&[]);
     let offer = follow_offer(e, &main);
@@ -3089,7 +3118,12 @@ fn pruned_follow(e: &Env) -> follow::Offer {
     assert!(e.record().pending.is_none());
     let journal = json!(e.record());
     let saved = journal["follow"]["merge"].as_str().unwrap();
-    let exists = || e.git.output(&e.src(), ["cat-file", "-e", saved]).unwrap().ok;
+    let exists = || {
+        e.git
+            .output(&e.src(), ["cat-file", "-e", saved])
+            .unwrap()
+            .ok
+    };
     assert!(exists());
     e.git.run(&e.src(), ["prune"]).unwrap();
     assert!(!exists());
@@ -3181,7 +3215,10 @@ fn follow_lease_refuses_even_a_concurrent_rewind_to_an_ancestor() {
     commit(&e.git, &e.seed, "other.txt", "other\n", "on main");
     let main = e.land(&[]);
     let offer = follow_offer(&e, &main);
-    e.at("push", &e.user_git(&format!("push origin +{}:refs/heads/topic", e.file.start)));
+    e.at(
+        "push",
+        &e.user_git(&format!("push origin +{}:refs/heads/topic", e.file.start)),
+    );
     let result = e.trees.follow(&e.dir, &e.file, &offer).now().unwrap();
     assert_eq!(result, json!({"outcome":"stale_head","head":e.file.start}));
     assert_eq!(e.origin().as_deref(), Some(e.file.start.as_str()));

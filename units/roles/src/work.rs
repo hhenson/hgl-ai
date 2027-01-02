@@ -190,7 +190,8 @@ pub struct WorkRecord {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub given: BTreeMap<String, Given>,
     /// Originals kept in `tmp/orig.<hash>*` on platforms without kernel lease exclusivity,
-    /// keyed by filename in `tmp/` and retained independently of `merging` (hgl-ai#5681).
+    /// keyed by filename in `tmp/`. Their entries go when the merge ends; a scratch file
+    /// without writer exclusion stays until task tree removal (hgl-ai#5681).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub archived: BTreeMap<String, Archived>,
 }
@@ -4688,8 +4689,9 @@ fn check_archived(dir: &Path, rec: &WorkRecord) -> Result<()> {
     Ok(())
 }
 
-/// Remove untouched archives only with writer exclusion. Keep the remaining originals
-/// and their journal entries until task tree removal, reporting any changed originals.
+/// Forget untouched archives once their merge is over. Without writer exclusion the original
+/// stays in scratch until task tree removal, so a late writer does not lose its file. Keep
+/// changed originals and their journal entries, reporting each one.
 fn cleanup_archived(dir: &Path, rec: &mut WorkRecord) -> Result<()> {
     if rec.archived.is_empty() {
         return Ok(());
@@ -4701,11 +4703,8 @@ fn cleanup_archived(dir: &Path, rec: &mut WorkRecord) -> Result<()> {
     for (name, entry) in entries {
         let path = archive_dir.join(&name);
         match aside::cleanup_archive(&archive_fd, &name, &path, &entry.print)? {
-            aside::ArchiveCleanup::Removed => {
+            aside::ArchiveCleanup::Removed | aside::ArchiveCleanup::Retained => {
                 rec.archived.remove(&name);
-            }
-            aside::ArchiveCleanup::Retained => {
-                tracing::warn!(path = %path.display(), "retaining archived original without writer exclusion");
             }
             aside::ArchiveCleanup::Changed => {
                 kept.push(format!("{} is in {}", entry.path, path.display()));
