@@ -428,7 +428,7 @@ async fn a_stranded_reservation_does_not_hide_the_newer_build() {
 
 impl Site {
     /// The builder of host-a, which packs what has landed.
-    async fn of_landings() -> Self {
+    pub(super) async fn of_landings() -> Self {
         let mut site = Self::new(LINT).await;
         site.memory.unit("builder", "builder", true);
         site.h = Arc::new(site.memory.connect("builder.host-a"));
@@ -441,7 +441,7 @@ impl Site {
         site
     }
 
-    fn packaging(&self, id: &str, seq: u64) -> Value {
+    pub(super) fn packaging(&self, id: &str, seq: u64) -> Value {
         let mut r = self.ask(id);
         r["asked"]["request"]["body"]["purpose"] = "artifact".into();
         r["purpose"] = "artifact".into();

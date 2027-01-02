@@ -1483,7 +1483,13 @@ impl Worker {
             }
             // A producer needs the checkout and a slot too, so wait without them.
             if row.doc.value["unit"] == "release"
-                && let Some(input) = self.replaced_input(h, &row.doc.value).await?
+                && let Some(input) = listed!(
+                    self,
+                    h,
+                    row.doc,
+                    cancel,
+                    self.replaced_input(h, &row.doc.value)
+                )
             {
                 drop(peer_turn.take());
                 let ended = async {
@@ -1529,7 +1535,14 @@ impl Worker {
             // An input can have been replaced while this waited, and its new build needs
             // both of these.
             if row.doc.value["unit"] == "release"
-                && self.replaced_input(h, &row.doc.value).await?.is_some()
+                && listed!(
+                    self,
+                    h,
+                    row.doc,
+                    cancel,
+                    self.replaced_input(h, &row.doc.value)
+                )
+                .is_some()
             {
                 drop((tree, slot));
                 deadline::queued();
@@ -1542,7 +1555,7 @@ impl Worker {
                 self.save(h, row.doc).await?;
             }
             if fleet || row.doc.value["landing"].is_u64() {
-                let decision = self.unit_turn(h, row.doc).await?;
+                let decision = listed!(self, h, row.doc, cancel, self.unit_turn(h, row.doc));
                 row.doc
                     .value
                     .as_object_mut()

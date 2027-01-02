@@ -1,5 +1,6 @@
 //! The worker on a scripted hub, checkout, executor and clock.
 mod gates;
+mod listed;
 mod merged;
 mod newer;
 mod programs;
@@ -277,39 +278,6 @@ impl Requests for Site {
     fn parts(&self) -> (&Worker, &Bus, &str) {
         (&self.worker, &self.h, HEAD)
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_build_waits_for_a_changing_history_and_then_runs() {
-    let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let h = Faulty::at(&site.h, "hold", PREFIX, Fault::Changing, 2);
-    site.worker.submit(h, site.ask(FIRST)).await.unwrap();
-
-    let mut rows = site.h.doc_watch(&key(FIRST)).await.unwrap();
-    let waiting = loop {
-        let row = rows.next().await.unwrap().unwrap().value;
-        if row["phase"] == "read: build history" {
-            break row;
-        }
-    };
-    assert_eq!(waiting["status"], "running", "{waiting}");
-    assert!(
-        waiting["reason"]
-            .as_str()
-            .unwrap()
-            .contains("the hub answered, but its list of builds changed while it was read"),
-        "{waiting}"
-    );
-    assert!(site.script.tree.lock().unwrap().makes.is_empty());
-
-    let retry = chrono::Duration::from_std(crate::waits::Waits::default().result_retry).unwrap();
-    while site.armed.recv().await.unwrap() != retry {}
-    site.clock.advance(retry);
-    let row = site.ended_after_tries(FIRST).await;
-    assert_eq!(row["status"], "pass", "{row}");
-    assert!(row["reason"].is_null(), "{row}");
-    assert_eq!(site.script.tree.lock().unwrap().makes.len(), 1);
-    site.worker.drained().await;
 }
 
 /// hgl-ai#3024
@@ -1584,7 +1552,8 @@ async fn release_git_runs_as_a_writer_after_the_hub_reads() {
         .prepare(&input, &[], &Default::default())
         .unwrap();
     input["unit"] = "release".into();
-    let resolve = worker.prepare_packages(site.h.as_ref(), &input, job);
+    let (cancel, told) = (Cancel::default(), tokio::sync::mpsc::unbounded_channel().0);
+    let resolve = worker.prepare_packages(site.h.as_ref(), &input, job, &cancel, &told);
     stops_as_a_writer(&site, &site.script.release, resolve).await;
 }
 

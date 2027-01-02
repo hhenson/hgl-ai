@@ -76,6 +76,8 @@ mod inventory;
 mod landing;
 pub(crate) mod left;
 pub(crate) use landing::{CLAIMS, claim_doc};
+mod listed;
+use listed::listed;
 mod owner;
 mod programs;
 pub(crate) use crate::waits::follow_waits;
@@ -450,76 +452,17 @@ impl Worker {
     /// reads only the records written since the last look, and none one by one. The first look,
     /// and one that cannot go on in the same bucket, reads them all in one stream. A change
     /// copies the map while a caller still has the last one.
-    async fn history_once(&self, h: &dyn Hub) -> Result<hgl_ai_kit::HeldDocs> {
-        let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
-        Ok(held.newest().await?)
-    }
-
-    async fn history_with(
-        &self,
-        h: &dyn Hub,
-        mut row: Option<&mut Row<'_>>,
-        cancel: &Cancel,
-    ) -> Result<hgl_ai_kit::HeldDocs> {
-        const WAIT: &str = "the hub answered, but its list of builds could not be read whole; waiting to read it again";
-        loop {
-            let read = self.history_once(h);
-            tokio::pin!(read);
-            let read = tokio::select! {
-                () = cancelled(cancel) => bail!("ended"),
-                () = cancelled(&self.fenced) => bail!("successor took over"),
-                result = &mut read => result,
-            };
-            match read {
-                Err(error) if is_away(&error) => {
-                    tracing::warn!(%error, "build history could not be read whole; waiting to retry");
-                    if let Some(row) = row.as_deref_mut() {
-                        self.state(h, row, |r| {
-                            deadline::progress(h, r, "read: build history");
-                            r["reason"] = WAIT.into();
-                        })
-                        .await;
-                    }
-                    tokio::select! {
-                        () = cancelled(cancel) => bail!("ended"),
-                        () = cancelled(&self.fenced) => bail!("successor took over"),
-                        () = self.result_pause(h) => {}
-                    }
-                }
-                result => {
-                    if result.is_ok()
-                        && let Some(row) = row.as_deref_mut()
-                    {
-                        self.state(h, row, |r| {
-                            if r["reason"] == WAIT {
-                                r.as_object_mut().unwrap().remove("reason");
-                                deadline::clear(r);
-                            }
-                        })
-                        .await;
-                        let id = field(&row.doc.value, "id")?.to_owned();
-                        self.settle_done(h, &id, row).await?;
-                    }
-                    return result;
-                }
-            }
-        }
-    }
-
     async fn history(&self, h: &dyn Hub) -> Result<hgl_ai_kit::HeldDocs> {
-        let cancel = self.shutdown.clone();
-        self.history_with(h, None, &cancel).await
+        let read = async {
+            let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
+            held.newest().await
+        };
+        read.await
+            .map_err(|error| match listed::Unlisted::of(&error) {
+                Some(unlisted) => anyhow::Error::new(error).context(unlisted),
+                None => error.into(),
+            })
     }
-
-    async fn history_for(
-        &self,
-        h: &dyn Hub,
-        row: &mut Row<'_>,
-        cancel: &Cancel,
-    ) -> Result<hgl_ai_kit::HeldDocs> {
-        self.history_with(h, Some(row), cancel).await
-    }
-
     pub fn with_admin(mut self, admin: Arc<dyn Admin>) -> Self {
         self.admin = admin;
         self
@@ -576,10 +519,12 @@ impl Worker {
             }
         }
     }
+
     async fn pause_submission(&self, h: &dyn Hub, id: &str, error: &anyhow::Error) {
         tracing::warn!(%id, %error, "retrying build submission");
         self.result_pause(h).await;
     }
+
     async fn submit(&self, h: Bus, mut r: Value) -> Result<Reply> {
         let id = field(&r, "id")?.to_owned();
         let mut creation = Creation::New;
@@ -819,7 +764,6 @@ impl Worker {
             }
             "req.builder.artifact" => match self.replies.taken(h.as_ref(), m) {
                 Some(gone) => Ok(gone),
-
                 None => self.read(h.as_ref(), m).await,
             },
             "req.builder.program" => match self.replies.taken(h.as_ref(), m) {

@@ -53,7 +53,7 @@ checks and the compressed archive size ceiling.
 | `alive_for` | `2m` | twice `alive_every` to 1 h | how long a sign of life holds; it goes with the sign, so the peers use this builder's value |
 | `absent_for` | `45m` | 0 s to 7 days | how long another builder may be away, counted from the end of its last sign of life, before this one takes over its builds ([Placement](placement.md#placement)); 0: never |
 | `rules_retry` | `30s` | 1 s to 1 h | before the rules document is watched again after its watch ended, and between two tries to show the step figures in force |
-| `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to free a taken reply, to tell a fault of main and to serve requests again, after the hub did not take a write, as with its storage full |
+| `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to read the list of builds for a start, to free a taken reply, to tell a fault of main and to serve requests again, after the hub did not take a write, as with its storage full |
 | `artifact_cache` | 16 | positive integer | recent build inventories kept for artifact requests |
 | `reply_refusals` | 5 | positive integer | refusals before giving up on freeing a reply, excluding outages |
 | `reply_sweep_floor` | 1000 | positive integer | minimum sweep threshold for taken pieces |
