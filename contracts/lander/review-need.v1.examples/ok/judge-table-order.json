@@ -18,7 +18,7 @@
     "early": []
   },
   "refused": [
-    {"seq": 40, "seat": "worker.review-demo-12", "cause": {"order": {"seq": 40, "after": {"stage": "first", "seq": 41}}}},
-    {"seq": 45, "seat": "worker.review-demo-12", "cause": {"finding": {"seq": 45, "finding": 50}}}
+    {"seq": 40, "seat": "worker.review.demo.12", "cause": {"order": {"seq": 40, "after": {"stage": "first", "seq": 41}}}},
+    {"seq": 45, "seat": "worker.review.demo.12", "cause": {"finding": {"seq": 45, "finding": 50}}}
   ]
 }

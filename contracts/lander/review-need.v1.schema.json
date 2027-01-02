@@ -35,7 +35,10 @@
           "description": "Globs per receipt key. The keys are the closed set seat, family, model, effort and runtime; each list has 1 to 32 one-line globs of at most 128 bytes (reader check for the count).",
           "type": "object",
           "properties": {
-            "seat": {"$ref": "#/properties/accepts/properties/who/properties/family"},
+            "seat": {
+              "description": "Globs over kit seat keys (Seat::key): worker.<role>.<repo>.<issue>, control.<name>, or topic.<name>.<repo>.<issue>.",
+              "$ref": "#/properties/accepts/properties/who/properties/family"
+            },
             "family": {
               "type": "array",
               "items": {
@@ -103,7 +106,7 @@
             "properties": {
               "by": {"$ref": "#/properties/accepts/properties/family_not/items/properties/by"},
               "names": {
-                "description": "Fact<Vec<String>> of seats, or why they are not known.",
+                "description": "Fact<Vec<String>> of kit seat keys, or why they are not known: worker.<role>.<repo>.<issue>, control.<name>, or topic.<name>.<repo>.<issue>.",
                 "type": "object",
                 "properties": {
                   "known": {"type": "array", "items": {"type": "string"}},
@@ -166,7 +169,7 @@
         "properties": {
           "seq": {"type": "integer", "minimum": 1},
           "seat": {
-            "description": "The seat of the refused receipt. Empty where its seat is not authenticated.",
+            "description": "The refused receipt's kit seat key: worker.<role>.<repo>.<issue>, control.<name>, or topic.<name>.<repo>.<issue>. Empty where its seat is not authenticated.",
             "type": "string"
           },
           "cause": {
@@ -250,7 +253,10 @@
                 "type": "object",
                 "required": ["seat", "by"],
                 "properties": {
-                  "seat": {"type": "string"},
+                  "seat": {
+                    "description": "The refused receipt's kit seat key in worker, control or topic form.",
+                    "type": "string"
+                  },
                   "by": {"$ref": "#/properties/accepts/properties/family_not/items/properties/by"}
                 }
               },

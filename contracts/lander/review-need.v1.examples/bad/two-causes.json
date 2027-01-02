@@ -18,6 +18,6 @@
     "early": []
   },
   "refused": [
-    {"seq": 7, "seat": "worker.review-demo-12", "cause": {"verdict": "findings", "writer": "gpt"}}
+    {"seq": 7, "seat": "worker.review.demo.12", "cause": {"verdict": "findings", "writer": "gpt"}}
   ]
 }

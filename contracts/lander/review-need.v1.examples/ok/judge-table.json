@@ -6,7 +6,7 @@
   "last": true,
   "accepts": {
     "who": {
-      "seat": ["worker.review-*"],
+      "seat": ["worker.review*"],
       "family": ["gpt", "gemini"],
       "model": ["*-astra"],
       "effort": ["high", "xhigh"],
@@ -20,8 +20,8 @@
       {"by": "stage:first", "names": {"known": ["gpt"]}}
     ],
     "seat_not": [
-      {"by": "contributors", "names": {"known": ["worker.review-demo-12"]}},
-      {"by": "stage:first", "names": {"known": ["worker.review-demo-12"]}}
+      {"by": "contributors", "names": {"known": ["worker.review.demo.12"]}},
+      {"by": "stage:first", "names": {"known": ["worker.review.demo.12"]}}
     ],
     "main": "stacked",
     "carry": ["same-patch", "delta"],
@@ -30,12 +30,12 @@
     "early": [31, 40, 42]
   },
   "refused": [
-    {"seq": 30, "seat": "worker.review-demo-12", "cause": {"verdict": "findings"}},
-    {"seq": 31, "seat": "worker.review-demo-12", "cause": "early"},
-    {"seq": 32, "seat": "worker.review-demo-12", "cause": {"writer": "gpt"}},
-    {"seq": 33, "seat": "worker.review-demo-12", "cause": {"proof": {"proven": {"kind": "stamp", "note": "no review registry configured"}}}},
-    {"seq": 34, "seat": "worker.review-demo-12", "cause": {"who": {"key": "model", "value": {"known": "gpt-6.2-sol"}}}},
-    {"seq": 35, "seat": "worker.review-demo-12", "cause": {"main": {"published": {"not_disjoint": "main changed a reviewed file"}}}},
-    {"seq": 38, "seat": "worker.review-demo-12", "cause": {"seat": {"seat": "worker.review-demo-12", "by": "contributors"}}}
+    {"seq": 30, "seat": "worker.review.demo.12", "cause": {"verdict": "findings"}},
+    {"seq": 31, "seat": "worker.review.demo.12", "cause": "early"},
+    {"seq": 32, "seat": "worker.review.demo.12", "cause": {"writer": "gpt"}},
+    {"seq": 33, "seat": "worker.review.demo.12", "cause": {"proof": {"proven": {"kind": "stamp", "note": "no review registry configured"}}}},
+    {"seq": 34, "seat": "worker.review.demo.12", "cause": {"who": {"key": "model", "value": {"known": "gemini-3-neon"}}}},
+    {"seq": 35, "seat": "worker.review.demo.12", "cause": {"main": {"not_carried": "main changed a reviewed file"}}},
+    {"seq": 38, "seat": "worker.review.demo.12", "cause": {"seat": {"seat": "worker.review.demo.12", "by": "contributors"}}}
   ]
 }

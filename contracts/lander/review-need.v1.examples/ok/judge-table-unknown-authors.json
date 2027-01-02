@@ -18,6 +18,6 @@
     "early": []
   },
   "refused": [
-    {"seq": 39, "seat": "worker.review-demo-12", "cause": {"unknown": {"fact": "authors", "why": "ledger unread"}}}
+    {"seq": 39, "seat": "worker.review.demo.12", "cause": {"unknown": {"fact": "authors", "why": "ledger unread"}}}
   ]
 }
