@@ -20,7 +20,13 @@ pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
 pub(crate) mod figures;
 pub mod known;
-pub(crate) mod peaks;
+pub(crate) mod peaks {
+    /// The builds that `build` is measured with. This host builds for one platform, so it is
+    /// not named.
+    pub(crate) fn scope(build: &serde_json::Value) -> String {
+        serde_json::json!([build["repo"], build["unit"], build["purpose"]]).to_string()
+    }
+}
 #[cfg(test)]
 mod reserve;
 mod schedule;
