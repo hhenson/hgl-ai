@@ -11,6 +11,8 @@ pub(super) struct Seen {
     pub cargo: bool,
     /// A listed script.
     pub script: bool,
+    /// A shell goes on before one of its commands ends.
+    pub background: bool,
     /// A program that the list does not have gets a file that `find` found.
     found: bool,
     /// The words looked at so far.
@@ -57,6 +59,7 @@ impl Seen {
         let (within, expands) = (self.within, self.expands);
         self.within = expands;
         self.expands |= call.expands;
+        self.background |= call.background;
         self.simple(call, depth)?;
         (self.split, self.within, self.expands) = (split, within, expands);
         Ok(())
@@ -318,7 +321,9 @@ impl Seen {
             if !text.chars().all(plain) {
                 return Err(Unreadable);
             }
-            for call in shell::read(&text)? {
+            for mut call in shell::read(&text)? {
+                // Here `&` only parts two commands.
+                call.background = false;
                 let first = call.words.first().map(|word| folded(word));
                 if matches!(first.as_deref(), Some("if" | "for")) {
                     return Err(Unreadable);
@@ -959,10 +964,13 @@ fn runs_tests(program: &str, arguments: &[String], expanded: bool) -> bool {
         Sight::Visible
     };
     let arguments: Vec<_> = arguments.iter().map(|word| unescaped(word)).collect();
+    if is_program(program, "cmake") {
+        return cmake_tests(&arguments).unwrap_or(expanded);
+    }
     let target = rows("target").any(|row| {
-        row.split_once(' ').is_some_and(|(name, target)| {
+        row.split_once(' ').is_some_and(|(name, tests)| {
             is_program(program, name)
-                && (targets(name, &arguments).any(|word| word == target)
+                && (targets(name, &arguments).any(|word| tests.split(' ').any(|test| word == test))
                     || expanded && arguments.iter().any(|word| is_expanded(word)))
         })
     });
@@ -1000,6 +1008,104 @@ fn runs_tests(program: &str, arguments: &[String], expanded: bool) -> bool {
                 || !options.any(|word| word == flag)
                 || !ends.is_empty() && !expanded && !is_own(name, rest, flag)
         })
+}
+
+/// Whether CMake builds a target that runs tests. `None` where a build has a form that the
+/// `cmake-` rows do not have, or where the text does not show whether it is a build.
+fn cmake_tests(arguments: &[String]) -> Option<bool> {
+    let [mode, rest @ ..] = arguments else {
+        return Some(false);
+    };
+    if is_expanded(mode) || arguments.iter().any(|word| is_several(word)) {
+        return None;
+    }
+    if mode != "--build" {
+        // A workflow can have a step that runs tests, and its preset is in a file.
+        let builds = |word: &String| word.starts_with("--build") || word.starts_with("--workflow");
+        return (!arguments.iter().any(builds)).then_some(false);
+    }
+    // `--preset` can stand for the directory. It names targets in a file.
+    let [directory, rest @ ..] = rest else {
+        return None;
+    };
+    if directory.starts_with('-') {
+        return None;
+    }
+    let (mut tests, mut words) = (false, rest);
+    while let [word, rest @ ..] = words {
+        words = rest;
+        let (name, value) = match word.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (&word[..], None),
+        };
+        if word == "--" {
+            // The rest is for the build program.
+            while let [word, rest @ ..] = words {
+                words = match after_count("cmake-native", word, rest) {
+                    Some(rest) => rest,
+                    None if is_cmake_test(word)? => {
+                        tests = true;
+                        rest
+                    }
+                    None => return None,
+                };
+            }
+        } else if in_set("cmake-targets", name) {
+            if let Some(value) = value {
+                tests |= is_cmake_test(value)?;
+                continue;
+            }
+            let count = rest
+                .iter()
+                .take_while(|word| !word.starts_with('-'))
+                .count();
+            if count == 0 {
+                return None;
+            }
+            for target in &rest[..count] {
+                tests |= is_cmake_test(target)?;
+            }
+            words = &rest[count..];
+        } else if in_set("cmake-values", name) {
+            if value.is_none() {
+                words = rest.get(1..)?;
+            }
+        } else if !in_set("cmake-flags", word) {
+            words = after_count("cmake-jobs", word, rest)?;
+        }
+    }
+    Some(tests)
+}
+
+/// The words after an option of this row and its count, if any: `-j`, `-j8`, `-j=8` or
+/// `-j 8`. `None` if the word is no such option.
+fn after_count<'a>(sort: &str, word: &str, rest: &'a [String]) -> Option<&'a [String]> {
+    let is_count = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    if in_set(sort, word) {
+        return Some(match rest {
+            [count, rest @ ..] if is_count(count) => rest,
+            _ => rest,
+        });
+    }
+    let mut options = rows(sort).flat_map(|row| row.split(' '));
+    let counted = options.any(|option| {
+        let count = word.strip_prefix(option);
+        count.is_some_and(|count| is_count(count.strip_prefix('=').unwrap_or(count)))
+    });
+    counted.then_some(rest)
+}
+
+/// Whether one of these targets, parted by `;`, runs tests. It can be that of a directory,
+/// as in `sub/test`, and Makefiles have `test/fast` too. `None` where the shell expands it.
+fn is_cmake_test(targets: &str) -> Option<bool> {
+    let is_test = |target: &str| {
+        let target = target.strip_suffix("/fast").unwrap_or(target);
+        let name = target.rsplit('/').next().unwrap_or(target);
+        options_of("target", "cmake")
+            .iter()
+            .any(|test| name.eq_ignore_ascii_case(test))
+    };
+    (!is_expanded(targets)).then(|| targets.split(';').any(is_test))
 }
 
 /// The option as the `go` rows have it: `--run` and `-test.run` are `-run`.

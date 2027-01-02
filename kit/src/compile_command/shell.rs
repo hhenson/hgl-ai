@@ -18,6 +18,8 @@ pub(super) struct Call {
     pub split: HashSet<String>,
     /// A word holds an expansion, also in double quotes.
     pub expands: bool,
+    /// The shell goes on before it ends. After a block the call has no words.
+    pub background: bool,
 }
 
 /// The text has an open quote or block, or a form that this reader does not follow, such
@@ -60,6 +62,8 @@ struct Open {
     braces: usize,
     /// The next word is the target of a redirection.
     target: Option<Target>,
+    /// It has a block, as in `(a) &`.
+    block: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +79,12 @@ impl Open {
 
     fn add(&mut self, text: &str) {
         self.word.get_or_insert_default().push_str(text);
+    }
+
+    /// At the start of a command `&` calls a program in PowerShell.
+    fn is_begun(&self) -> bool {
+        let call = &self.call;
+        self.block || self.word.is_some() || !call.words.is_empty() || call.redirected
     }
 
     fn end_word(&mut self) {
@@ -118,8 +128,8 @@ impl Reader<'_> {
                 '\'' => self.single(&mut open)?,
                 '"' => self.double(&mut open)?,
                 '\\' => self.escape(&mut open)?,
-                // PowerShell continues a line so.
-                '`' if self.text.next_if_eq(&'\n').is_some() => {}
+                // PowerShell continues a line so, and for `sh` it starts a substitution.
+                '`' if self.text.peek() == Some(&'\n') => return Err(Unreadable),
                 '`' => {
                     open.split = true;
                     self.ticks(&mut open)?;
@@ -135,6 +145,7 @@ impl Reader<'_> {
                 ' ' | '\t' | '\r' => open.end_word(),
                 '(' => {
                     self.list(Some(')'))?;
+                    open.block = true;
                     if open.word.is_some() || !open.call.words.is_empty() {
                         open.add("()");
                         open.split = true;
@@ -142,6 +153,7 @@ impl Reader<'_> {
                 }
                 '{' if open.word.as_ref().is_none_or(|word| word.ends_with("()")) => {
                     self.list(Some('}'))?;
+                    open.block = true;
                     if open.word.is_some() || !open.call.words.is_empty() {
                         open.add("{}");
                         open.split = true;
@@ -157,10 +169,15 @@ impl Reader<'_> {
                     open.push(c);
                 }
                 '<' | '>' => self.redirect(c, &mut open)?,
-                '&' if self.text.peek() == Some(&'>') => open.end_word(),
+                // `bash` redirects so, and for `sh` the command goes on in the background.
+                '&' if self.text.peek() == Some(&'>') => return Err(Unreadable),
+                '&' => {
+                    open.call.background = self.text.next_if_eq(&'&').is_none() && open.is_begun();
+                    self.finish(&mut open);
+                }
                 // No block is open, so the word is a pattern of `case`, such as `*)`.
                 ')' if open.call.words.is_empty() => open = Open::default(),
-                ';' | '|' | '&' | '\n' | ')' | '}' => self.finish(&mut open),
+                ';' | '|' | '\n' | ')' | '}' => self.finish(&mut open),
                 _ => {
                     // `@a` is a list in PowerShell.
                     open.split |= matches!(c, '*' | '?' | '[') || c == '@' && open.word.is_none();
@@ -179,7 +196,7 @@ impl Reader<'_> {
     fn finish(&mut self, open: &mut Open) {
         open.end_word();
         let call = std::mem::take(open).call;
-        if !call.words.is_empty() || call.redirected {
+        if !call.words.is_empty() || call.redirected || call.background {
             self.calls.push(call);
         }
     }
@@ -342,12 +359,11 @@ mod tests {
             ("a b;c|d&&e\nf", &["a b", "c", "d", "e", "f"][..]),
             ("a>log", &["a"]),
             ("a 2>&1 b", &["a b"]),
-            ("a &>log b >| c", &["a b"]),
+            ("a >log b >| c", &["a b"]),
             ("a 5 >x", &["a 5"]),
             ("a # b\nc#d", &["a", "c#d"]),
             ("# a \\\nb", &["b"]),
             ("a \\\n b", &["a b"]),
-            ("a `\n b", &["a b"]),
             ("a\\\r\nb", &["ab"]),
             ("'a' \"b\"c '' '#'", &["a bc  #"]),
             ("a \"$(b 'c)')\"", &["b c)", "a $()"]),
@@ -457,6 +473,28 @@ mod tests {
     }
 
     #[test]
+    fn a_command_in_the_background_is_noted() {
+        for (text, expected) in [
+            ("a & b", &[true, false][..]),
+            ("a&", &[true]),
+            ("a >b&", &[true]),
+            ("a 2>&1 & b", &[true, false]),
+            ("(a) &", &[false, true]),
+            ("{ a; }& b", &[false, true, false]),
+            ("a && b", &[false, false]),
+            ("a 2>&1", &[false]),
+            ("& a", &[false]),
+            ("a; & b", &[false, false]),
+            ("a | & b", &[false, false]),
+            ("a '&' \\&", &[false]),
+        ] {
+            let calls = read(text).unwrap();
+            let read: Vec<_> = calls.iter().map(|call| call.background).collect();
+            assert_eq!(read, expected, "{text}");
+        }
+    }
+
+    #[test]
     fn nesting_has_a_limit() {
         for (open, close) in [("(", ")"), ("{ ", "}"), ("$(", ")"), ("\"$(", ")\"")] {
             let nested = |depth: usize| open.repeat(depth) + "a" + &close.repeat(depth);
@@ -479,6 +517,9 @@ mod tests {
             "a $'\\x62'",
             "a ${b:-$(c)}",
             "`a \\`b\\``",
+            "a `\n b",
+            "a `\nb\n`",
+            "a &>b",
         ] {
             assert_eq!(read(text), Err(Unreadable), "{text}");
         }
