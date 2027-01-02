@@ -633,6 +633,9 @@ impl Hub for SlowHub {
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
         self.hub.answer(request, body).await
     }
+    async fn answer_once(&self, request: &Message, body: Value) -> Result<()> {
+        self.hub.answer_once(request, body).await
+    }
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         self.hub.consume(durable, filters).await
     }
@@ -686,6 +689,9 @@ impl Hub for SlowHub {
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
+    }
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> Result<crate::KeyPart> {
+        self.hub.doc_keys_from(prefix, from).await
     }
 }
 
@@ -1815,6 +1821,57 @@ async fn hears_older_programs(f: &dyn Fixture) {
         .unwrap();
     let again = asker.request(ask(), until()).await;
     assert_eq!(reply(again).body, value(id, "second"));
+
+    // Mixed-version router retry on the same record: an older router injects a pass
+    // without a request sequence and stops before ack, then an upgraded router passes
+    // the redelivered original with the sequence-tagged pass ID. Both copies reach the
+    // destination, and `answer_once` keeps the first reply in either order.
+    for (id, old_first) in [
+        ("older-pass-retry-old-first", true),
+        ("older-pass-retry-new-first", false),
+    ] {
+        let ask = || Draft::new("req.per-host.work.item", json!({})).id(id);
+        let serve = async {
+            let original = next(&mut shared).await;
+            let req = original.message.as_ref().unwrap();
+            let old_pass = req.to_host("host-b").unwrap();
+            let old_place = f
+                .inject(&old_pass.env.request_subject(), old_pass.encode())
+                .await;
+            let new_sent = router.pass(req, "host-b").await.unwrap();
+            assert!(!new_sent.duplicate);
+            assert_ne!(new_sent.place, old_place);
+            original.ack().await.unwrap();
+
+            let first_copy = next(&mut copies).await;
+            let second_copy = next(&mut copies).await;
+            let (old_copy, new_copy) = if first_copy.place() == &old_place {
+                (first_copy, second_copy)
+            } else {
+                (second_copy, first_copy)
+            };
+            assert_eq!(old_copy.place(), &old_place);
+            assert_eq!(new_copy.place(), &new_sent.place);
+            let old_msg = old_copy.message.as_ref().unwrap();
+            let new_msg = new_copy.message.as_ref().unwrap();
+            assert_eq!(old_msg.env.origin, None);
+            assert_eq!(new_msg.env.origin, Some(req.place.seq));
+            if old_first {
+                host.answer_once(old_msg, value(id, "old")).await.unwrap();
+                host.answer_once(new_msg, value(id, "new")).await.unwrap();
+            } else {
+                host.answer_once(new_msg, value(id, "new")).await.unwrap();
+                host.answer_once(old_msg, value(id, "old")).await.unwrap();
+            }
+            old_copy.ack().await.unwrap();
+            new_copy.ack().await.unwrap();
+        };
+        let want = if old_first { "old" } else { "new" };
+        let (answer, ()) = tokio::join!(asker.request(ask(), until()), serve);
+        assert_eq!(reply(answer).body, value(id, want));
+        let again = asker.request(ask(), until()).await;
+        assert_eq!(reply(again).body, value(id, want));
+    }
 }
 
 pub async fn rejects_malformed_binding_without_replacing_reply(f: &dyn Fixture) {

@@ -1673,8 +1673,8 @@ impl MemoryClient {
     ) -> Result<SendReceipt> {
         let id = msg.env.id.clone();
         // What it stores is what a reader reads: an envelope that `envelope.v1` refuses is
-        // not sent, nor counted as sent, also under an id already stored. The inbox that a
-        // request is given below is the hub's bounded token.
+        // not sent, nor counted as sent, also under an id already stored. A request's reply
+        // subject is validated again once added below.
         if let Err(why) = Message::decode(&msg.encode(), Place::new(stream, 0)) {
             return Err(HubError::Invalid(format!(
                 "{id} to {subject} cannot be read: {why}"
@@ -1682,7 +1682,6 @@ impl MemoryClient {
         }
         let receipt = {
             let mut state = self.hub.lock();
-            state.sent_calls.push((subject.to_owned(), id.clone()));
             let key = match stream {
                 REQUESTS if msg.env.passed => (stream, msg.pass_id()),
                 REQUESTS => (stream, format!("{}\0{id}", msg.env.kind)),
@@ -1753,7 +1752,13 @@ impl MemoryClient {
                         &id,
                     )),
                 };
+                if let Err(why) = Message::decode(&msg.encode(), Place::new(stream, 0)) {
+                    return Err(HubError::Invalid(format!(
+                        "{id} to {subject} cannot be read: {why}"
+                    )));
+                }
             }
+            state.sent_calls.push((subject.to_owned(), id.clone()));
             match live {
                 Some((place, _)) => SendReceipt {
                     id,
@@ -4598,6 +4603,36 @@ mod tests {
             assert!(matches!(u.publish(draft).await, Err(HubError::Invalid(_))));
         }
         assert_eq!(hub.sent_calls(), [("evt.u.x".to_owned(), "e1".to_owned())]);
+    }
+
+    /// Adding the generated reply subject can push `env.reply` past `envelope.v1`'s
+    /// 256-character limit; the memory hub must reject it before storing or counting it.
+    #[tokio::test]
+    async fn a_request_whose_reply_subject_is_too_long_is_refused_and_not_stored() {
+        let (hub, clock) = MemoryHub::scripted();
+        let long_unit = "a".repeat(220);
+        let long_kind = format!("req.{long_unit}.x");
+        hub.only(&long_kind, &["op"]);
+        let op = hub.connect("op");
+        let err = op
+            .request(Draft::new(&long_kind, json!({})).id("r1"), clock.now())
+            .await;
+        assert!(matches!(err, Err(HubError::Invalid(_))), "{err:?}");
+        assert!(hub.stored().is_empty());
+        assert!(hub.sent_calls().is_empty());
+
+        // `_reply.` (7) + unit (213) + `.` (1) + `op` (2) + `.` (1) + 32 hex = 256.
+        let fit_unit = "a".repeat(213);
+        let fit_kind = format!("req.{fit_unit}.x");
+        hub.only(&fit_kind, &["op"]);
+        let ok = op
+            .request(Draft::new(&fit_kind, json!({})).id("r2"), clock.now())
+            .await;
+        assert_eq!(ok.unwrap(), Answer::NoAnswer { id: "r2".into() });
+        let mut requests = hub.connect(&fit_unit).requests(&fit_unit).await.unwrap();
+        let delivery = requests.next().await.unwrap().unwrap();
+        let msg = delivery.message.unwrap();
+        assert_eq!(msg.env.reply.as_deref().unwrap().chars().count(), 256);
     }
 
     /// Where the units that answer are named, a request to another fails as it is sent,
