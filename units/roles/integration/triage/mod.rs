@@ -8,7 +8,7 @@ use std::{
     io::BufReader,
     net::TcpListener,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -65,14 +65,9 @@ pub fn answer_prepass(bridge: &TcpListener) {
     }
 }
 
-/// Serve `doc.rules`, `doc.state.task.*`, `req.forge.find`, and `req.forge.write` on a played
-/// bridge listener until `ended` says the role finished and a wake connection arrives
-/// (hgl-ai#6134).
-fn serve_triage(
-    listener: &TcpListener,
-    ended: impl Fn() -> bool,
-    mut handle: impl FnMut(&Value) -> Value,
-) {
+/// Serve `doc.rules` and `req.forge.find` on a played bridge listener until `ended` says the
+/// role finished and a wake connection arrives (hgl-ai#6134).
+fn serve_triage(listener: &TcpListener, ended: impl Fn() -> bool) {
     loop {
         let (mut stream, _) = listener.accept().unwrap();
         let mut line = String::new();
@@ -87,19 +82,13 @@ fn serve_triage(
         assert_eq!(request["token"], TOKEN);
         let answer = match request["read"]["doc"].as_str() {
             Some("doc.rules") => json!({"ok":{"revision":7,"value":{"context":{}}}}),
-            _ => handle(&request),
+            _ => default_find_reply(&request),
         };
         writeln!(stream, "{answer}").unwrap();
     }
 }
 
 fn default_find_reply(request: &Value) -> Value {
-    if request["read"]["doc"]
-        .as_str()
-        .is_some_and(|d| d.starts_with("doc.state.task."))
-    {
-        return json!({"ok":{"missing":true}});
-    }
     let body = &request["send"]["body"];
     let value = if body.get("issue").is_some() {
         json!({
@@ -220,22 +209,12 @@ impl Fixture {
 
     /// Run the role of `req` by `turn`, with a bridge serving rules and a default open issue.
     fn with_rules(&self, req: &Value, turn: impl FnOnce(Command) -> Value) -> Value {
-        self.with_bridge(req, default_find_reply, turn)
-    }
-
-    /// Run the role of `req` by `turn`, with a custom bridge request handler.
-    fn with_bridge(
-        &self,
-        req: &Value,
-        handle: impl FnMut(&Value) -> Value + Send,
-        turn: impl FnOnce(Command) -> Value,
-    ) -> Value {
         let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = bridge.local_addr().unwrap();
         let ended = Arc::new(AtomicBool::new(false));
         let flag = ended.clone();
         thread::scope(|s| {
-            s.spawn(|| serve_triage(&bridge, || flag.load(Ordering::SeqCst), handle));
+            s.spawn(|| serve_triage(&bridge, || flag.load(Ordering::SeqCst)));
             let _done = Done {
                 ended,
                 _wake: Wake(address),
@@ -321,119 +300,6 @@ fn a_pass_reads_main_as_the_forge_has_it_and_gives_its_count() {
     assert_eq!(r2["outcome"], "clean", "{r2}");
     f.no_task(&r2, &["evt.roles.done"]);
     assert_eq!(f.run.runs().len(), 1);
-}
-
-#[test]
-fn a_pass_performs_mechanical_cleanup_before_starting_the_model() {
-    let f = Fixture::triage();
-    let req = f.pass("daily");
-    let writes = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let writes_seen = writes.clone();
-    let r = f.with_bridge(
-        &req,
-        move |request| {
-            if let Some(doc) = request["read"]["doc"].as_str() {
-                if doc == "doc.state.task.demo.30" {
-                    return json!({"ok":{"revision":3,"value":{
-                        "repo":"demo","issue":30,"folded":{"place":1,"id":"e1"},
-                        "landed":{"place":2},"pr":{"number":300},
-                        "closed_at":"2026-12-25T05:00:00Z"
-                    }}});
-                }
-                return json!({"ok":{"missing":true}});
-            }
-            if request["send"]["kind"] == "req.forge.write" {
-                let body = request["send"]["body"].clone();
-                writes_seen.lock().unwrap().push(body.clone());
-                let op = body["op"].as_str().unwrap_or_default();
-                let value = match op {
-                    "close_issue" => json!({"op":"close_issue","key":body["key"],"closed":true}),
-                    "post_comment" => json!({"op":"post_comment","key":body["key"],"outcome":"posted"}),
-                    _ => json!({"op":op,"key":body["key"]}),
-                };
-                return json!({"ok":{"id":"req-w","state":"done","value":value}});
-            }
-            let body = &request["send"]["body"];
-            let value = if let Some(issue) = body.get("issue") {
-                match issue["number"].as_u64() {
-                    Some(30) => json!({
-                        "issue": {
-                            "repo":"demo","issue":30,"title":"Landed bundle","state":"closed",
-                            "labels":["bundle"],"created_at":"20261224T000000Z","updated_at":"20261225T050000Z",
-                            "texts":[{"by":"v3-forge","at":"20261224T000000Z","text":"- #31 — member fix\n"}]
-                        },
-                        "as_of":"20261225T060000Z"
-                    }),
-                    Some(300) => json!({
-                        "issue": {
-                            "repo":"demo","issue":300,"title":"Task #30","state":"closed",
-                            "labels":[],"created_at":"20261225T040000Z","updated_at":"20261225T050000Z",
-                            "texts":[{"by":"v3-forge","at":"20261225T040000Z","text":"Closes #30"}]
-                        },
-                        "as_of":"20261225T060000Z"
-                    }),
-                    Some(40) => json!({
-                        "issue": {
-                            "repo":"demo","issue":40,"title":"Waiting issue","state":"open",
-                            "labels":["blocked"],"created_at":"20261224T000000Z","updated_at":"20261224T000000Z",
-                            "texts":[{"by":"v3-forge","at":"20261224T000000Z","text":"Waits for: demo#41"}]
-                        },
-                        "as_of":"20261225T060000Z"
-                    }),
-                    Some(41) => json!({
-                        "issue": {
-                            "repo":"demo","issue":41,"title":"Closed dep","state":"closed",
-                            "labels":[],"created_at":"20261224T000000Z","updated_at":"20261225T010000Z",
-                            "texts":[{"by":"v3-forge","at":"20261224T000000Z","text":"done"}]
-                        },
-                        "as_of":"20261225T060000Z"
-                    }),
-                    _ => unreachable!("unexpected issue fetch: {body}"),
-                }
-            } else if body["state"] == "closed" {
-                json!({
-                    "issues": [{
-                        "repo":"demo","issue":30,"title":"Landed bundle","state":"closed",
-                        "labels":["bundle"],"created_at":"20261224T000000Z","updated_at":"20261225T050000Z"
-                    }],
-                    "as_of":"20261225T060000Z"
-                })
-            } else {
-                json!({
-                    "issues": [
-                        {"repo":"demo","issue":31,"title":"Member fix","state":"open",
-                         "labels":["bundled"],"created_at":"20261224T000000Z","updated_at":"20261224T000000Z"},
-                        {"repo":"demo","issue":40,"title":"Waiting issue","state":"open",
-                         "labels":["blocked"],"created_at":"20261224T000000Z","updated_at":"20261224T000000Z"}
-                    ],
-                    "as_of":"20261225T060000Z"
-                })
-            };
-            json!({"ok":{"id":"req-f","state":"done","value":value}})
-        },
-        |mut role| {
-            let output = role.output().unwrap();
-            f.checked(&req, &PLAIN, output)
-        },
-    );
-    assert_eq!(r["outcome"], "clean", "{r}");
-    let writes = writes.lock().unwrap();
-    assert!(
-        writes
-            .iter()
-            .any(|w| w["op"] == "close_issue" && w["number"] == 31)
-    );
-    assert!(
-        writes
-            .iter()
-            .any(|w| w["op"] == "remove_label" && w["number"] == 40 && w["label"] == "blocked")
-    );
-    let prompt = f.kept("prompt");
-    assert!(
-        prompt.contains("closed member #31 of landed bundle #30 (PR #300)"),
-        "{prompt}"
-    );
-    assert!(prompt.contains("removed `blocked` from #40"), "{prompt}");
 }
 
 #[test]

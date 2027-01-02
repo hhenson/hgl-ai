@@ -1,5 +1,5 @@
 - Collect related open issues into bundles, so that no time goes on many small tasks.
-- Begin with the bundles that landed since the last pass: code already closes still-open members where the pull request leaves none out, and lists any remaining open members below. Check those against main, close what is corrected with a link to the landing, and take `bundled` off the rest.
+- Begin with the bundles that landed since the last pass: the closed issues with the label `bundle`. Check each member that is still open against main. Close what is corrected, with a link to the landing, and take `bundled` off the rest.
 - A bundle is one issue for one author and one pull request, or one stack that is gated once. What belongs together: first the same cause, then the same function or file, then the same rules. The same label alone is not enough. In a repository with units a bundle stays inside one unit.
 - Its size is what one author does well in one task. Start with {least} to {most} issues, fewer where one is complex. After a week, report which size landed fastest.
 - Before an issue goes in, check on main that it still happens. Close what no longer does, and link duplicates.

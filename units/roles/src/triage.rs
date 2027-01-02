@@ -1,12 +1,10 @@
 //! The triage seat's turn for one `note.triage` (hgl-ai#4555, hgl-ai#8826): a pass over the
 //! open issues of one repository. It has no task, so no tree, no topic and no round end.
-//! Before the model starts, code fetches the issue list, runs mechanical cleanups (closed
-//! bundle members, landed bundles, closed `Waits for:` dependencies), remembers issues left
-//! alone across passes, and hands the model ready-made material so it does not re-read the
-//! whole list on every pass. What it settles goes out through the relay while it runs, and its
-//! count goes out after it. It reads the code of `main` in its private directory.
+//! Before the model starts, code gathers ready-made material from the forge copy, remembers
+//! issues left alone across passes, and skips the model turn when nothing changed. What it
+//! settles goes out through the relay while it runs, and its count goes out after it. It
+//! reads the code of `main` in its private directory.
 mod memory;
-mod parse;
 mod prepare;
 
 pub use memory::{Memory, TurnWrites};
@@ -152,7 +150,7 @@ pub fn record_model_write(j: &Job, body: &Value, reply_line: &[u8]) {
                 writes.touched.insert(n);
                 if let Some(at) = ok["value"]["created_at"]
                     .as_str()
-                    .and_then(parse::compact_stamp)
+                    .and_then(prepare::compact_stamp)
                 {
                     writes
                         .comment_at
@@ -247,65 +245,38 @@ pub async fn turn(
         }
     };
     if let Some((why, ending)) = control.ended() {
-        if !prepared.actions.is_empty()
-            && let Err(e) = memory.save(env, j.repo())
-        {
-            tracing::warn!("could not save triage memory after automatic actions: {e:#}");
-        }
         let mut result = json!({"messages":[]});
         fail(j, &mut result, &why, Some(ending));
         draft.finish(j, &mut result, "", &cwd, None);
         return Ok(result);
     }
 
-    // Persist mechanical progress before starting the model so a failed model run does not
-    // re-run completed mechanical notifications.
-    if !prepared.actions.is_empty()
-        && let Err(e) = memory.save(env, j.repo())
-    {
-        tracing::warn!("could not save triage memory after automatic actions: {e:#}");
-    }
-
-    // If preparation succeeded and nothing needs judgement, finish cleanly without a model turn.
+    // If preparation succeeded and nothing changed since the last pass, finish cleanly
+    // without launching a model.
     if prepared.nothing_for_model() {
-        let mut auto_writes = TurnWrites::default();
-        auto_writes.touched.extend(&prepared.auto_touched);
-        let refreshed = if let Some(bridge) = control.bridge.clone()
-            && !prepared.auto_touched.is_empty()
-        {
-            let mut backend = prepare::BridgeBackend::new(&bridge, control);
-            prepare::refresh_updated_at(
-                &mut backend,
-                j.repo(),
-                &prepared.auto_touched,
-                prepared.as_of.as_deref(),
-            )
-            .await
-        } else {
-            BTreeMap::new()
-        };
         memory.record_clean_pass(
             &prepared.open_updated_map(),
             &prepared.cold_rest,
             &prepared.bundle_members_set(),
             &prepared.open_bundles,
             &BTreeSet::new(),
+            &TurnWrites::default(),
             &BTreeMap::new(),
-            &auto_writes,
-            &refreshed,
             prepared.as_of.as_deref(),
         );
         if let Err(e) = memory.save(env, j.repo()) {
             tracing::warn!("could not save triage memory: {e:#}");
         }
-        let done = j.told(json!({
-            "kind": "evt.roles.done",
-            "body": {"text": prepared.auto_done_text()}
-        }));
+        let text = format!(
+            "0 new or changed issues ({} open, {} left-alone omitted).\n",
+            prepared.open.len(),
+            prepared.omitted_left_alone
+        );
+        let done = j.told(json!({"kind": "evt.roles.done", "body": {"text": text}}));
         let mut result = json!({"outcome": "clean", "messages": [done]});
         draft.finish(j, &mut result, "", &cwd, None);
         result["record"]["summary"] =
-            json!("No new or changed issues; completed automatically without running a model.");
+            json!("No new or changed issues; completed without running a model.");
         return Ok(result);
     }
 
@@ -334,8 +305,7 @@ pub async fn turn(
             fail(j, &mut result, NO_COUNT, None);
         } else {
             if prepared.unavailable.is_none() {
-                let mut writes = j.triage.as_ref().map(Pass::take_writes).unwrap_or_default();
-                writes.touched.extend(&prepared.auto_touched);
+                let writes = j.triage.as_ref().map(Pass::take_writes).unwrap_or_default();
                 let open_written = writes.open_written();
                 let refreshed = if let Some(bridge) = control.bridge.clone()
                     && !open_written.is_empty()
@@ -357,7 +327,6 @@ pub async fn turn(
                     &prepared.bundle_members_set(),
                     &prepared.open_bundles,
                     &rendered.shown_in_full,
-                    &rendered.shown_closed_bundles,
                     &writes,
                     &refreshed,
                     prepared.as_of.as_deref(),
