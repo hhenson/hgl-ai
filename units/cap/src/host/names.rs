@@ -463,7 +463,7 @@ pub fn sandbox_admission() -> SandboxAdmission {
     let allowed = |marker: &str| {
         CString::new(marker)
             .ok()
-            .is_some_and(|name| probe::denies_service(&name) == Ok(false))
+            .is_some_and(|name| matches!(probe::denies_service(&name), Ok(false)))
     };
     if allowed(ADMISSION_HELD_MARKER) {
         SandboxAdmission::Held
