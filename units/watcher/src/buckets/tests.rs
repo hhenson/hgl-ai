@@ -85,7 +85,8 @@ impl Farm {
         assert_eq!(*how, Handled::Done);
     }
 
-    async fn tick(&mut self) {
+    /// Send one tick and wait until it is handled.
+    async fn round(&mut self) {
         let id = self.send_tick().await;
         self.handled(&id).await;
     }
@@ -93,7 +94,7 @@ impl Farm {
     /// One tick at each hour, the first now.
     async fn hours(&mut self, n: usize) {
         for _ in 0..n {
-            self.tick().await;
+            self.round().await;
             self.clock.advance(TimeDelta::hours(1));
         }
     }
@@ -192,7 +193,7 @@ async fn a_day_of_ticks_and_a_restart_ask_for_each_bucket_24_times() {
             farm.running.stop().await.unwrap();
             farm.running = start(&farm.mem).await;
         }
-        farm.tick().await;
+        farm.round().await;
         farm.clock.advance(TimeDelta::minutes(5));
     }
     let hub = farm.mem.connect("watcher");
