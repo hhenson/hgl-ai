@@ -403,6 +403,14 @@ mod tests {
             r.steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
             ["checks-change", "checks-units", "compile"]
         );
+        assert_eq!(
+            r.steps[0].run_for(Platform::Linux),
+            Some("\"$HGL_AI_CHECKS\" change --base main")
+        );
+        assert_eq!(
+            r.steps[1].run_for(Platform::Linux),
+            Some("\"$HGL_AI_CHECKS\" units --base main")
+        );
         let mut unjudged = Recipe::parse(include_str!("../../../../recipe.toml")).unwrap();
         let home = json!({"purpose":"gate","repo":crate::unit::HOME,"compile_only":{"quick_steps":["checks-change","checks-units"]}});
         assert!(super::select(&mut unjudged, &home, Platform::Linux, None, false).is_err());

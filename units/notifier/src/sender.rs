@@ -505,7 +505,30 @@ impl Sender {
                             self.queue.set_deferred(name, true);
                             return Ok(());
                         }
-                        stall::StateCheck::Active { .. } | stall::StateCheck::Unknown => {}
+                        stall::StateCheck::Active { detail, suffix, .. } => {
+                            if matches!(s.target, stall::StateTarget::TrainHeld { .. })
+                                && let Some(detail) = detail
+                            {
+                                let want = stall::reminder_title(
+                                    &detail,
+                                    suffix.as_deref(),
+                                    settings.tuning.title_chars as usize,
+                                );
+                                if item.title != want {
+                                    item.title = want;
+                                    let value = to_value(&item).expect("an item is JSON");
+                                    match self.hub.doc_update(name, value, doc.revision).await {
+                                        Ok(rev) => {
+                                            self.queue.retitle(name, &item);
+                                            doc.revision = rev;
+                                        }
+                                        Err(HubError::Conflict { .. }) => continue,
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                            }
+                        }
+                        stall::StateCheck::Unknown => {}
                     }
                 }
                 if self.queue.epoch() != epoch {
