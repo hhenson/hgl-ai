@@ -472,12 +472,14 @@ fn summary(value: &Value) -> Value {
     brief
 }
 
+type Evicted = BTreeMap<(String, String), Entry>;
+
 #[derive(Default)]
 struct State {
     at: u64,
     docs: BTreeMap<String, Entry>,
     /// Ended records evicted for each source and host, by end and name; the latest returns first.
-    reserve: BTreeMap<(&'static str, String), BTreeMap<(String, String), Entry>>,
+    reserve: BTreeMap<(&'static str, String), Evicted>,
     changes: VecDeque<(u64, String)>,
     /// Readers before this change must start again.
     discarded: u64,
