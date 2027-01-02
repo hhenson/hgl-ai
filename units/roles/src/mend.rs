@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 /// A branch name that the forge adaptor and tree commands accept, and never `main`.
+// new-copy: exception: independent unit without kit change; matches forge branch_ok
 pub fn branch_ok(branch: &str) -> bool {
     !branch.is_empty()
         && branch != "main"

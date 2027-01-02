@@ -142,6 +142,20 @@ fn mend_request(head: &str, life: Option<u64>) -> Value {
     req
 }
 
+/// Assert that a turn succeeded cleanly, emitted one Ready on `CLAIMED`, and updated the
+/// checkout, tree record, handoff and origin ref to `CLAIMED`.
+fn assert_claimed_ready(f: &Fixture, result: &Value) {
+    assert_eq!(result["outcome"], "clean", "{result}");
+    assert_eq!(result["round_end"]["pushed"], true, "{result}");
+    let head = result["round_end"]["head"].as_str().unwrap();
+    let ready = find(result, "evt.roles.ready").expect("one Ready emitted");
+    assert_eq!(ready["body"]["branch"], CLAIMED, "{ready}");
+    assert_eq!(result["handoff"]["role"]["branch"], CLAIMED, "{result}");
+    assert_eq!(current_branch(f), CLAIMED);
+    assert_eq!(registered_branch(f), CLAIMED);
+    assert_eq!(f.on_forge(CLAIMED), head);
+}
+
 /// Red before the change: a copy on another name (`q12-assign`), work on top of the task's
 /// branch (`v3/q12-task`), gets one Ready on `v3/q12-task` at round end with no second turn.
 #[test]
@@ -154,16 +168,7 @@ fn copy_on_wrong_branch_mends_at_round_end_and_sends_one_ready() {
     // Stack flow publishes evt.roles.ready directly on push so we verify the Ready's branch in one turn.
     req["flow"] = json!({"id": "stack", "rev": 1, "needs": []});
     let (result, _) = f.bound(&req, prepared::accept);
-
-    assert_eq!(result["outcome"], "clean", "{result}");
-    assert_eq!(result["round_end"]["pushed"], true, "{result}");
-    let head = result["round_end"]["head"].as_str().unwrap();
-    let ready = find(&result, "evt.roles.ready").expect("one Ready emitted");
-    assert_eq!(ready["body"]["branch"], CLAIMED, "{ready}");
-    assert_eq!(result["handoff"]["role"]["branch"], CLAIMED, "{result}");
-    assert_eq!(current_branch(&f), CLAIMED);
-    assert_eq!(registered_branch(&f), CLAIMED);
-    assert_eq!(f.on_forge(CLAIMED), head);
+    assert_claimed_ready(&f, &result);
 }
 
 /// Red before the change: a wrong-branch Ready refusal is mended without a model turn and
@@ -236,17 +241,7 @@ fn reopen_and_moved_host_use_forges_claimed_branch_over_stale_records() {
         req["flow"] = json!({"id": "stack", "rev": 1, "needs": []});
         req["target"]["resume_head"] = json!(work_head);
         let (result, _) = f.bound(&req, prepared::accept);
-
-        assert_eq!(result["outcome"], "clean", "{result}");
-        let ready = find(&result, "evt.roles.ready").expect("one Ready emitted");
-        assert_eq!(ready["body"]["branch"], CLAIMED, "{ready}");
-        assert_eq!(result["handoff"]["role"]["branch"], CLAIMED, "{result}");
-        assert_eq!(current_branch(&f), CLAIMED);
-        assert_eq!(registered_branch(&f), CLAIMED);
-        assert_eq!(
-            f.on_forge(CLAIMED),
-            result["round_end"]["head"].as_str().unwrap()
-        );
+        assert_claimed_ready(&f, &result);
     }
 
     // Case 2: fresh host without a record, handoff carries WRONG from another host.
@@ -273,17 +268,7 @@ fn reopen_and_moved_host_use_forges_claimed_branch_over_stale_records() {
         req["target"]["resume_head"] = json!(work_head);
         req["handoff"] = moved(&work_head, WRONG);
         let (result, _) = f.bound(&req, prepared::accept);
-
-        assert_eq!(result["outcome"], "clean", "{result}");
-        let ready = find(&result, "evt.roles.ready").expect("one Ready emitted");
-        assert_eq!(ready["body"]["branch"], CLAIMED, "{ready}");
-        assert_eq!(result["handoff"]["role"]["branch"], CLAIMED, "{result}");
-        assert_eq!(current_branch(&f), CLAIMED);
-        assert_eq!(registered_branch(&f), CLAIMED);
-        assert_eq!(
-            f.on_forge(CLAIMED),
-            result["round_end"]["head"].as_str().unwrap()
-        );
+        assert_claimed_ready(&f, &result);
     }
 }
 
