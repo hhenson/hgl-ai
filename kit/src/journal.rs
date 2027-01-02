@@ -55,6 +55,8 @@ struct Kept {
     grown: u64,
     /// Inputs that were being stored when that was given up: the next write drops them.
     left: Vec<String>,
+    /// Target lane keys that this lane handed entries to since the last check.
+    handed_to: Vec<String>,
 }
 
 /// One lane, held by its owner.
@@ -237,17 +239,7 @@ impl Lane {
 
     /// The step of the first entry is over, or the entry is set aside.
     pub async fn done(&self) -> Result<()> {
-        self.flush().await?;
-        let now = self.hub.clock().now();
-        self.write(true, |r| {
-            let doc = r.entries.pop_front().and_then(Entry::doc);
-            doc.into_iter().for_each(|doc| r.out.discard(doc, now));
-            r.hold = None;
-            r.rest();
-        })
-        .await?;
-        self.send().await?;
-        self.sweep().await.map(drop)
+        self.finish(None).await
     }
 
     /// The first entry cannot go on, and the lane with it, until the entry is done.
@@ -261,6 +253,67 @@ impl Lane {
         let kept = self.kept();
         let doubt = kept.record.out.doubt.as_ref().map(|d| d.why.clone());
         doubt.or_else(|| kept.record.hold.clone())
+    }
+
+    pub(crate) async fn skip_done(&self, request: &str, aside: Option<&str>) -> Result<()> {
+        self.finish(Some((request, aside))).await
+    }
+
+    async fn finish(&self, skip: Option<(&str, Option<&str>)>) -> Result<()> {
+        self.flush().await?;
+        let now = self.hub.clock().now();
+        self.write(true, |r| {
+            if let Some((request, _)) = skip
+                && r.skipped.as_ref().is_some_and(|(req, _)| req == request)
+            {
+                return;
+            }
+            let doc = r.entries.pop_front().and_then(Entry::doc);
+            doc.into_iter().for_each(|doc| r.out.discard(doc, now));
+            r.hold = None;
+            if let Some((request, aside)) = skip {
+                r.skipped = Some((request.to_owned(), aside.map(str::to_owned)));
+            }
+            r.rest();
+        })
+        .await?;
+        self.send().await?;
+        self.sweep().await.map(drop)
+    }
+
+    pub(crate) fn skipped_by(&self, request: &str) -> Option<Option<String>> {
+        let kept = self.kept();
+        let (req, aside) = kept.record.skipped.as_ref()?;
+        (req == request).then(|| aside.clone())
+    }
+
+    pub(crate) fn has_entry(&self) -> bool {
+        !self.kept().record.entries.is_empty()
+    }
+
+    pub(crate) fn head_evt_seq(&self) -> Option<u64> {
+        match self.kept().record.entries.front()? {
+            Entry::Message(w) if w.place.stream == EVENTS => Some(w.place.seq),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_waits(&self) -> bool {
+        let out = &self.kept().record.out;
+        !out.asks.is_empty() || !out.wakes.is_empty() || !out.watches.is_empty()
+    }
+
+    pub(crate) fn gone(&self) -> bool {
+        self.kept().revision.is_none()
+    }
+
+    pub(crate) fn take_handed_to(&self) -> Vec<String> {
+        std::mem::take(&mut self.kept().handed_to)
+    }
+
+    pub(crate) async fn refresh(&self) -> Result<()> {
+        let _one = self.writing.lock().await;
+        self.reload().await
     }
 
     fn kept(&self) -> MutexGuard<'_, Kept> {

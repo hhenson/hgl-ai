@@ -9,6 +9,7 @@ use tokio::time::Instant;
 
 use super::{Ctx, Fence, Handled, Status, Unit};
 use crate::hub::{Message, Place};
+use crate::journal::{Cause, Lane};
 use crate::way::Check;
 
 /// How many messages the row of an ordinary `health` names.
@@ -84,6 +85,31 @@ impl Run {
         }
     }
 
+    pub(super) fn new_step(
+        unit: &str,
+        fence: Fence,
+        cause: &Cause,
+        status: watch::Sender<Status>,
+        keep: usize,
+    ) -> Self {
+        let fence = Arc::new(fence);
+        let of = match cause {
+            Cause::Message(m) => Some((m.place.clone(), m.env.id.clone(), m.env.kind.clone())),
+            _ => None,
+        };
+        Self {
+            ctx: Ctx {
+                unit: unit.to_owned(),
+                hub: fence.clone(),
+            },
+            fence,
+            status,
+            keep,
+            time: Mutex::default(),
+            of,
+        }
+    }
+
     /// The unit's handler, whose run begins as this is first polled.
     pub(super) async fn handle(&self, unit: &impl Unit, m: &Message) -> Handled {
         *self.time() = Some(Ran {
@@ -91,6 +117,15 @@ impl Run {
             ..Ran::default()
         });
         unit.handle(&self.ctx, m).await
+    }
+
+    /// One lane step, whose run begins as this is first polled.
+    pub(super) async fn step(&self, unit: &impl Unit, lane: &Lane, cause: &Cause) -> Handled {
+        *self.time() = Some(Ran {
+            since: Some(Instant::now()),
+            ..Ran::default()
+        });
+        unit.step(&self.ctx, lane, cause).await
     }
 
     /// The kit does not poll the handler from here to [`Self::resume`].

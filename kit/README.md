@@ -829,6 +829,15 @@ that write, so after a stop it is the same one that is sent again.
 - A closed lane's document stays until the hub has the acknowledgement of its messages, and
   the lanes that handed to it know that they did. `sweep` deletes it then: call it after
   the last acknowledgement, and for each closed lane at the start and from time to time.
+- In a `Service`, a unit that implements `Unit::lane` gives each message its lane key;
+  `None` keeps the unit's shared serial path. Keyed messages are appended to
+  `doc.<unit>.lane.<key>` and acknowledged immediately, and steps run through `Unit::step`
+  (defaulting to `Unit::handle` for messages) in EVT order up to `[kit] lanes_at_once`
+  (default `1`, from `1` to `64`). A held lane stops only itself and retries on `retry`;
+  while the shared lane is held no lane starts a step. `skip` and `unskip` act on a held
+  lane entry. At start the service lists `doc.<unit>.lane.` once to resume open lanes.
+  `health` includes a `lanes` check once lanes are used, failing when a lane is held and
+  warning above `[kit] lane_warn` (default `100`, reread on health).
 
 ## A service that starts beside the one it replaces
 

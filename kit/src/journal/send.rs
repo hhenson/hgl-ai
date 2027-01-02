@@ -62,7 +62,17 @@ impl Lane {
                 }
             }
             let due = {
-                let Kept { record, sent, .. } = &mut *self.kept();
+                let Kept {
+                    record,
+                    sent,
+                    handed_to,
+                    ..
+                } = &mut *self.kept();
+                if let Some(target) = one.handed_lane()
+                    && !handed_to.iter().any(|k| k == target)
+                {
+                    handed_to.push(target.to_owned());
+                }
                 let before = record.out.due(sent).len();
                 sent.insert(one.number);
                 record.out.due(sent).len() > before
@@ -95,7 +105,7 @@ impl Lane {
         self.send().await?;
         let _one = self.writing.lock().await;
         loop {
-            let (revision, taken, handed) = {
+            let (revision, taken, handed, skipped) = {
                 let Kept {
                     record,
                     revision,
@@ -111,8 +121,19 @@ impl Lane {
                 if busy || owing || record.hold.is_some() {
                     return Ok(false);
                 }
-                (revision, record.taken.clone(), record.handed.clone())
+                (
+                    revision,
+                    record.taken.clone(),
+                    record.handed.clone(),
+                    record.skipped.clone(),
+                )
             };
+            if let Some((req, _)) = &skipped {
+                let rec = format!("doc.{}.override.{req}", self.unit);
+                if self.hub.doc_get(&rec).await?.is_none() {
+                    return Ok(false);
+                }
+            }
             for mark in taken.values() {
                 let (who, durable) = (self.hub.identity(), &self.unit);
                 if !self.hub.settled(who, durable, &mark.place).await? {
