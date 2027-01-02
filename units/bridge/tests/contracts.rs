@@ -23,6 +23,8 @@ mod bounds;
 #[path = "contracts/outage.rs"]
 #[cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
 mod outage;
+#[path = "support/paging.rs"]
+mod paging;
 #[path = "contracts/place.rs"]
 mod place;
 #[path = "contracts/replies.rs"]
@@ -438,7 +440,7 @@ fn not_started(hub: &MemoryHub) -> Option<String> {
 }
 
 /// The failure reason where a turn crashed with no command result (either the command did
-/// not start or it exited without giving a result).
+/// not start or it exited without giving a result). One that exited can have said why.
 fn turn_crashed(hub: &MemoryHub) -> Option<String> {
     not_started(hub).or_else(|| {
         let stored = hub.stored().into_iter();
@@ -446,11 +448,15 @@ fn turn_crashed(hub: &MemoryHub) -> Option<String> {
             let Ok(turn) = turn.decode() else {
                 continue;
             };
-            if turn.body["phase"] == "failed"
-                && turn.body["ending"] == json!({"kind": "crashed"})
-                && turn.body.get("error").is_none()
-            {
-                return Some(format!("turn {} crashed with no result", turn.body["id"]));
+            if turn.body["phase"] == "failed" && turn.body["ending"] == json!({"kind": "crashed"}) {
+                let id = &turn.body["id"];
+                match turn.body.get("error").map(Value::as_str) {
+                    None => return Some(format!("turn {id} crashed with no result")),
+                    Some(Some(error)) if error.starts_with("roles turn failed") => {
+                        return Some(format!("turn {id} crashed with no result: {error}"));
+                    }
+                    Some(_) => {}
+                }
             }
         }
         None
@@ -536,7 +542,7 @@ impl H {
         }
         let roles = CommandPlayer::new(
             &[contracts()],
-            "cmd.roles.turn.v2",
+            "cmd.roles.turn.v3",
             &dir.path().join("player"),
         )
         .unwrap();
@@ -1514,7 +1520,7 @@ fn event_turn(h: &mut H, message: Value) {
 /// has the runs; `h.roles` stays as it was.
 #[cfg(feature = "integration")]
 fn turn_result(h: &mut H, field: &str, value: Value) -> CommandPlayer {
-    let id = "cmd.roles.turn.v2";
+    let id = "cmd.roles.turn.v3";
     let root = h._dir.path().join("event");
     let ok = root.join(format!("{id}.examples/ok"));
     std::fs::create_dir_all(&ok).unwrap();

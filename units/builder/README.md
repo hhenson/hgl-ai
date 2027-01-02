@@ -145,6 +145,7 @@ size limit can reduce the available budget.
 
 [Order](../../design/v3/hosts.md#order) says which waiting build starts first.
 [Until it is built](../../design/v3/hosts.md#until-it-is-built) has the defaults and settings of today.
+Two builder rules apply there too: a fixed `main` build never ages and always comes last (behind foreground builds), and with `queue_order` set to `[]` gates still go by fewer running gates of the repository before arrival (with no priority or age).
 
 `build list` shows the position and reason in QUEUE. `build status` shows
 them in the queue and reason lines. A blocked build names what it needs.

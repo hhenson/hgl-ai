@@ -108,11 +108,11 @@ pub struct Waits {
     pub claim_late: Duration,
     /// How long an author's own build may wait for a place before it ends with that answer.
     /// 0: for good, and the coordinator asks again for one that the operator ended.
-    /// setting: 0s | file | move: service policy, by host #7614
+    /// setting: 0s | file | rules: fallback for builder.waits.*.author_wait
     #[serde(with = "text")]
     pub author_wait: Duration,
     /// How long the oldest of them may wait before `health` warns.
-    /// setting: 1800s | file | move: service policy, by host #7614
+    /// setting: 1800s | file | rules: fallback for builder.waits.*.author_late
     #[serde(with = "text")]
     pub author_late: Duration,
     /// Between two looks for the places of finished tasks that nothing removes any more,
@@ -605,6 +605,27 @@ mod tests {
         let text = format!("[builder]\nhost = 'host-a'\n{waits}");
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    /// hgl-ai#8629: the list of settings names each wait that a live rule can change.
+    #[test]
+    fn the_list_of_settings_has_each_live_wait() {
+        let schema = include_str!("../../../contracts/rules/doc.rules.v2.schema.json");
+        let schema: Value = serde_json::from_str(schema).unwrap();
+        let waits = schema
+            .pointer("/properties/builder/properties/waits/additionalProperties/properties")
+            .and_then(Value::as_object)
+            .unwrap();
+        let listed: Vec<Vec<&str>> = include_str!("../settings.tsv")
+            .lines()
+            .map(|line| line.split('\t').collect())
+            .collect();
+        for key in waits.keys() {
+            let name = format!("builder.waits.*.{key}");
+            let row = listed.iter().find(|row| row[1] == name);
+            let row = row.unwrap_or_else(|| panic!("{name} is not listed"));
+            assert_eq!(row[3..5], ["rules", "yes"], "{name}");
+        }
     }
 
     #[test]

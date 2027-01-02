@@ -1,7 +1,7 @@
 //! What a worker's note, its asks and its debts come to through a fault, a
 //! restart or a bind (review 12494).
 use super::*;
-use hgl_ai_kit::hub::{self, NoteInbox, Revision, Revisions, SendReceipt};
+use hgl_ai_kit::hub::{self, KeyPart, NoteInbox, Revision, Revisions, SendReceipt};
 use hgl_ai_kit::{Deliveries, Doc, Hub, HubError, Time};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
@@ -26,6 +26,15 @@ impl Lossy {
         Arc::new(Self {
             hub: Arc::new(w.h.p.hub.connect(&format!("bridge.{host}"))),
             gone,
+            read: Default::default(),
+            made: watch::Sender::new(false),
+            open: watch::Sender::new(true),
+        })
+    }
+    fn over(hub: Arc<dyn Hub>) -> Arc<Self> {
+        Arc::new(Self {
+            hub,
+            gone: Vec::new(),
             read: Default::default(),
             made: watch::Sender::new(false),
             open: watch::Sender::new(true),
@@ -81,6 +90,9 @@ impl Hub for Lossy {
     }
     async fn answer(&self, request: &Message, body: Value) -> hub::Result<()> {
         self.hub.answer(request, body).await
+    }
+    async fn answer_once(&self, request: &Message, body: Value) -> hub::Result<()> {
+        self.hub.answer_once(request, body).await
     }
     async fn consume(&self, durable: &str, filters: &[String]) -> hub::Result<Deliveries> {
         self.hub.consume(durable, filters).await
@@ -170,6 +182,14 @@ impl Hub for Lossy {
     async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
     }
+    async fn doc_keys_from(&self, prefix: &str, from: Option<&str>) -> hub::Result<KeyPart> {
+        self.hub.doc_keys_from(prefix, from).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lossy_forwards_answer_once_and_doc_keys_from() {
+    crate::outage::check_forwarded_once_and_paging(|inner| Lossy::over(inner)).await;
 }
 
 impl W {

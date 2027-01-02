@@ -436,7 +436,9 @@ takes minutes on a host with many trees.
 Even the quick listing waits for each place that another command of tree has. So until a
 listing has told, a turn that is to start has its own tree alone asked for: a `tree free`
 in the name of a turn that never was frees nothing, and its `in-use` names who is there.
-A turn there that runs no more is freed as one from the listing. Where tree does not say,
+A turn there that runs no more is freed as one from the listing. A reader can have two
+trees under one key (the task's and its own), so after freeing what the probe named it
+asks again until no ended turn remains (#8711). Where tree does not say,
 the turn waits, the check `claims` warns, and tree is asked again at each beat until it
 says or a listing has told. An answer that comes after the listing counts for nothing.
 Where tree refuses the question itself (`bad-request`), asking again would not help: that
@@ -1121,6 +1123,13 @@ The bridge guesses no head.
 
 A turn whose command could not start, as the host has no process or descriptor left or
 the program is not there, ends as `crashed` with that reason in `error`.
+One whose command exits with a failure ends so too. Its `error` is then `roles turn failed:`
+and the `error` of the last line that roles printed, masked, on one line and cut to the 512
+characters of the event; the log says the same. Where roles printed none, the end has no
+`error`. The coordinator counts stated reasons on turns with notes: a reviewer that fails twice
+with the same one is reported and not asked again. An implementor's crash on this path has no
+result and states no `end_head`, so it does not reach that stop even where both start heads
+match.
 
 Both halves of a turn keep the saved binding, head and `can_write`. The end
 of a turn that never prepared is decided with its start in one write: both
@@ -1437,7 +1446,7 @@ An ask's row keeps `role`, `expected` (`build`, `release` or `custom`), `for` an
 `of_build`; roles does not see them. A successful build that awaits tests keeps
 its wait. A row from before has none of these and is checked against the saved
 request in the record. An admitting turn keeps `claim` until the wait is
-retired, and `matched` by note, which `cmd.roles.turn.v2` states. A topic that
+retired, and `matched` by note, which `cmd.roles.turn.v3` states. A topic that
 takes the reply to its control seat's own ask retires that row under the
 parent's lock. Such an older wait and the topic's own for the same task each let
 the other's reply pass. Each turn is told of the asks

@@ -54,6 +54,35 @@ fn a_checkout_of_clean_units_passes() {
 }
 
 #[test]
+fn the_versions_that_units_name_are_compared_with_the_base_that_git_has() {
+    let repo = repo();
+    let manifest = |unit: &str, lists: &str| {
+        format!("name = \"{unit}\"\njob = \"x\"\nplatforms = [\"linux-x86_64\"]\n{lists}\n")
+    };
+    repo.write("contracts/tree/evt.tree.changed.v2.schema.json", "{}");
+    let reader = manifest("cap", "consumes = [\"evt.tree.changed.v1\"]");
+    repo.write("units/cap/unit.toml", &reader);
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+    let writer = manifest("tree", "provides = [\"evt.tree.changed.v2\"]");
+    repo.write("units/tree/unit.toml", &writer);
+    repo.commit();
+    let check = |args: &[&str]| {
+        let rule = ["--rule", "reader-behind"];
+        repo.check("units", &[args, &rule[..]].concat())
+    };
+    let behind = ["units/tree/unit.toml: reader-behind: "];
+    // By name, and by `main` where none is named.
+    assert_output(check(&["--base", "main"]), 3, &behind);
+    assert_output(check(&[]), 3, &behind);
+    assert_output(check(&["--base", "HEAD"]), 0, &[]);
+    assert_output(check(&["--base", "gone"]), 1, &[]);
+    // A checkout without main is judged by the rules that need no base, and says so.
+    repo.git(&["branch", "-q", "-D", "main"]);
+    assert_output(check(&[]), 0, &["no base"]);
+}
+
+#[test]
 fn untracked_release_workflow_is_ignored_until_added() {
     let repo = repo();
     let path = ".github/workflows/release.yml";

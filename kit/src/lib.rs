@@ -26,6 +26,7 @@ pub mod failure_log;
 pub mod files;
 mod glob;
 pub mod hub;
+pub mod journal;
 pub mod kept_gate;
 pub mod landing;
 pub mod lease;
@@ -37,6 +38,7 @@ pub mod powershell;
 pub mod rank;
 pub mod ready;
 pub mod redact;
+pub mod replaced;
 #[cfg(any(feature = "schedule", test))]
 pub mod schedule;
 pub mod service;

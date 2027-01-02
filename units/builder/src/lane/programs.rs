@@ -6,7 +6,7 @@ use crate::{
     exec::resource,
     recipe::Need,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, os::unix::fs::PermissionsExt as _};
 
 /// A row of `turn_programs` (`doc.rules.v2`), without what only the prompt needs.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -261,6 +261,50 @@ fn failure(s: &Summary) -> String {
     }
 }
 
+/// Stage, verify execute permission, copy the row's artifacts and pack the tar.
+#[allow(clippy::too_many_arguments)]
+fn pack(
+    store: &Store,
+    id: &str,
+    row: &Row,
+    step: &StepSummary,
+    from: &Path,
+    limit: u64,
+    tree: String,
+    recipe_rev: u64,
+) -> Result<Built> {
+    let (dir, _writer) = store.stage(id)?;
+    let files = dir.path().join("files");
+    let paths = taken(row, step)?;
+    // The turn starts it by its path, and the tar keeps what the step gave it.
+    ensure!(
+        from.join(&row.file).metadata()?.permissions().mode() & 0o111 != 0,
+        "{} of step {} is not executable",
+        row.file,
+        row.step
+    );
+    for path in paths {
+        ensure!(
+            path.split('/').all(|p| !matches!(p, "" | "." | "..")),
+            "unsafe artifact"
+        );
+        let to = files.join(path);
+        fs::create_dir_all(to.parent().context("no directory")?)?;
+        fs::copy(from.join(path), to)?;
+    }
+    let tar = dir.path().join(TAR);
+    resource::tar(dir.path(), "files", &tar, limit)?;
+    fs::remove_dir_all(files)?;
+    Ok(Built {
+        size: tar.metadata()?.len(),
+        digest: resource::sha256(&tar)?,
+        tree,
+        recipe_rev,
+        dir,
+        _writer,
+    })
+}
+
 impl Maker for Lane {
     fn look(&self, repo: &str, commits: &[String], rows: &[Row]) -> Result<Seen> {
         self.with_main(repo, |src, tip| {
@@ -388,29 +432,18 @@ impl Lane {
         let step = summary.steps.iter().find(|s| s.name == row.step);
         let step = step.filter(|s| s.status == StepStatus::Pass);
         let step = step.with_context(|| format!("step {} did not run", row.step))?;
-        let (dir, _writer) = Store::new(&self.cfg.root).stage(id)?;
+        let store = Store::new(&self.cfg.root);
         let from = job.opts.log_dir.join("artifacts").join(&step.name);
-        let files = dir.path().join("files");
-        for path in taken(row, step)? {
-            ensure!(
-                path.split('/').all(|p| !matches!(p, "" | "." | "..")),
-                "unsafe artifact"
-            );
-            let to = files.join(path);
-            fs::create_dir_all(to.parent().context("no directory")?)?;
-            fs::copy(from.join(path), to)?;
-        }
-        let tar = dir.path().join(TAR);
-        resource::tar(dir.path(), "files", &tar, job.opts.artifact_limit.get())?;
-        fs::remove_dir_all(files)?;
-        Ok(Built {
-            size: tar.metadata()?.len(),
-            digest: resource::sha256(&tar)?,
-            tree: job.tree.clone(),
-            recipe_rev: job.meta.recipe_rev.context("no recipe revision")?,
-            dir,
-            _writer,
-        })
+        pack(
+            &store,
+            id,
+            row,
+            step,
+            &from,
+            job.opts.artifact_limit.get(),
+            job.tree.clone(),
+            job.meta.recipe_rev.context("no recipe revision")?,
+        )
     }
 }
 

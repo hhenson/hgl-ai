@@ -1,7 +1,7 @@
 //! hgl-ai#8069: an author's own build goes to a host with room, and its next one to the host
 //! that has compiled the change before, while the wait there is short.
 use super::absent::{later, patience, rescuer};
-use super::away::stop;
+use super::away::{holds, stop};
 use super::newer::{NEW, of_author};
 use super::ready_placement::{
     accept, answer, answer_by, enable, installs, look, offer, pairs, setup,
@@ -464,6 +464,242 @@ async fn an_overdue_retry_leaves_the_answer_to_another_build() {
         assert_eq!(ended["note_owed"] == true, owes, "{other}: {ended}");
         assert_eq!(notes(&memory, &id), usize::from(owes), "{other}");
     }
+}
+
+/// hgl-ai#8629: the bridge takes a note only from the host that the record and the note name.
+/// So a builder that tells of the end of another one's build has the record first.
+#[tokio::test(start_paused = true)]
+async fn whoever_tells_of_an_end_has_the_record() {
+    let wait = std::time::Duration::from_secs(1200);
+    for case in ["retired", "no place", "left untold"] {
+        let (memory, clock) = setup();
+        let a = with_deadline(&memory, wait).await;
+        let b = Site::new(&memory, MAC).await;
+        b.worker.lane.cfg.waits.set(Waits {
+            ready_placement: true,
+            author_wait: wait,
+            ..Waits::default()
+        });
+        let (h, ask) = (b.h.as_ref(), of_a_seat(FIRST, &"a".repeat(40)));
+        let mut row = a
+            .worker
+            .initial(a.h.as_ref(), FIRST, json!({"request":ask.to_json()}));
+        row["taking_tree"] = true.into();
+        match case {
+            "retired" => {
+                a.h.doc_create(&key(FIRST), row).await.unwrap();
+                let control = format!("doc.builder.control.{LINUX}");
+                owner::replace(h, &control, json!({"state":"retired"}))
+                    .await
+                    .unwrap();
+                clock.advance(holds());
+                end(&b, FIRST).await;
+            }
+            "no place" => {
+                assert_eq!(accept(&a, &ask).await.unwrap(), FIRST);
+                clock.advance(chrono::Duration::seconds(1200));
+                assert!(look(&b, FIRST).await.unwrap());
+            }
+            _ => {
+                crate::service::authors::answer(a.h.as_ref(), &mut row, "no place");
+                a.h.doc_create(&key(FIRST), row).await.unwrap();
+                let (peer, _busy) = rescuer(&b).await;
+                later(&clock, &b, patience()).await;
+                absent::look(&peer, &b.h).await;
+                stop(&peer).await;
+            }
+        }
+        let row = get(h, FIRST).await.unwrap().value;
+        assert_eq!(row["note_owed"], true, "{case}: {row}");
+        assert_eq!(row["host"], MAC, "{case}: {row}");
+        assert_eq!(row["away"], LINUX, "{case}: {row}");
+        assert!(had(&row, LINUX), "{case}: {row}");
+        assert!(row["taking_tree"].is_null(), "{case}: {row}");
+        assert_eq!(row["published"], true, "{case}: {row}");
+        let stored = memory.stored().into_iter().map(|m| m.decode().unwrap());
+        let told: Vec<_> = stored.filter(|m| m.env.kind == "note.build").collect();
+        assert_eq!(told.len(), 1, "{case}");
+        assert_eq!(told[0].env.id, format!("build-{FIRST}"), "{case}");
+        assert_eq!(told[0].env.sender, format!("builder.{MAC}"), "{case}");
+        assert_eq!(told[0].body["host"], MAC, "{case}");
+        // The same ask, given to the former builder again, is still this build.
+        assert_eq!(accept(&a, &ask).await.unwrap(), FIRST, "{case}");
+    }
+}
+
+/// The build [`FIRST`] of host-a, which has ended and owes its author a note that is not out.
+/// The sign of host-a has run out.
+async fn untold(memory: &MemoryHub, clock: &ScriptedClock) -> (Site, Site, Value) {
+    let a = Site::new(memory, LINUX).await;
+    let b = Site::new(memory, MAC).await;
+    let ask = of_a_seat(FIRST, &"a".repeat(40));
+    let mut row = a
+        .worker
+        .initial(a.h.as_ref(), FIRST, json!({"request":ask.to_json()}));
+    crate::service::authors::answer(a.h.as_ref(), &mut row, "no place");
+    a.h.doc_create(&key(FIRST), row.clone()).await.unwrap();
+    clock.advance(holds());
+    (a, b, row)
+}
+
+/// Do `tell` up to its next `point`, and no further: its builder dies there.
+async fn dies_at(memory: &MemoryHub, point: &str, tell: impl Future) {
+    let gate = memory.gate(point);
+    tokio::select! {
+        biased;
+        () = gate.reached() => {}
+        _ = tell => panic!("{point} was not reached"),
+    }
+}
+
+/// The record names the one whose note the hub has, and there is one note, whose ID tells
+/// the state which build it is of (hgl-ai#8306).
+async fn told_by(memory: &MemoryHub, host: &str, case: &str) {
+    let hub = memory.connect("builder.host-b");
+    let row = get(&hub, FIRST).await.unwrap().value;
+    assert_eq!(row["host"], host, "{case}: {row}");
+    assert_eq!(row["published"], true, "{case}: {row}");
+    let stored = memory.stored().into_iter().map(|m| m.decode().unwrap());
+    let told: Vec<_> = stored.filter(|m| m.env.kind == "note.build").collect();
+    assert_eq!(told.len(), 1, "{case}");
+    assert_eq!(told[0].env.id, format!("build-{FIRST}"), "{case}");
+    assert_eq!(told[0].env.sender, format!("builder.{host}"), "{case}");
+    assert_eq!(told[0].body["host"], host, "{case}");
+}
+
+/// hgl-ai#8629: a builder that is gone may have told of the end, or not.
+#[tokio::test(start_paused = true)]
+async fn an_end_left_by_a_gone_builder_is_of_the_one_whose_note_is_out() {
+    let mark = format!("put:{}", key(FIRST));
+    for (case, host) in [("note", LINUX), ("event", MAC), ("nothing", MAC)] {
+        let (memory, clock) = setup();
+        let (a, b, row) = untold(&memory, &clock).await;
+        let tell = publish(a.h.as_ref(), &row, &a.worker.lane);
+        match case {
+            "note" => dies_at(&memory, &mark, tell).await,
+            "event" => {
+                let note = row["notify_parts"].clone();
+                let seat: Seat = serde_json::from_value(note).unwrap();
+                memory.cut(&format!("note.{}", seat.key().unwrap()), 0);
+                tell.await.unwrap_err();
+            }
+            _ => drop(tell),
+        }
+        b.worker.publish_ended(b.h.as_ref(), FIRST).await.unwrap();
+        told_by(&memory, host, case).await;
+    }
+}
+
+/// The second builder dies too, before its note or after it. Its next start knows by the
+/// event that the note is its own.
+#[tokio::test(start_paused = true)]
+async fn a_builder_that_dies_as_it_tells_for_another_goes_on() {
+    let mark = format!("put:{}", key(FIRST));
+    for writes in [1, 2] {
+        let (memory, clock) = setup();
+        let (_a, b, _) = untold(&memory, &clock).await;
+        let tell = b.worker.publish_ended(b.h.as_ref(), FIRST);
+        if writes == 2 {
+            // The gate of the first write is open when it comes.
+            memory.gate(&mark).open();
+        }
+        dies_at(&memory, &mark, tell).await;
+        assert_eq!(notes(&memory, FIRST), writes - 1);
+        b.worker.publish_ended(b.h.as_ref(), FIRST).await.unwrap();
+        told_by(&memory, MAC, &format!("{writes} writes")).await;
+    }
+}
+
+/// The former builder comes back while another one takes its record, and its note is first.
+#[tokio::test(start_paused = true)]
+async fn the_first_note_settles_who_has_the_record() {
+    let mark = format!("put:{}", key(FIRST));
+    let (memory, clock) = setup();
+    let (a, b, row) = untold(&memory, &clock).await;
+    let (claim, marks) = (memory.gate(&mark), memory.gate(&mark));
+    let back = publish(a.h.as_ref(), &row, &a.worker.lane);
+    let back = async {
+        claim.reached().await;
+        back.await.unwrap();
+    };
+    let other = async {
+        marks.reached().await;
+        assert_eq!(notes(&memory, FIRST), 1);
+        claim.open();
+    };
+    let other_tells = async {
+        b.worker.publish_ended(b.h.as_ref(), FIRST).await.unwrap();
+        // It took the record, and only then the former builder writes.
+        assert_eq!(get(b.h.as_ref(), FIRST).await.unwrap().value["host"], MAC);
+        marks.open();
+    };
+    tokio::join!(other_tells, back, other);
+    told_by(&memory, LINUX, "back").await;
+}
+
+/// A builder that answers tells of its own end, so another one leaves it alone.
+#[tokio::test(start_paused = true)]
+async fn an_end_of_a_builder_that_answers_is_its_own_to_tell() {
+    let (memory, clock) = setup();
+    let (a, b, row) = untold(&memory, &clock).await;
+    sign(a.h.as_ref(), LINUX).await;
+    let left = b.worker.publish_ended(b.h.as_ref(), FIRST).await.unwrap();
+    assert_eq!(left.value, row);
+    assert_eq!(notes(&memory, FIRST), 0);
+    later(&clock, &b, holds()).await;
+    b.worker.publish_ended(b.h.as_ref(), FIRST).await.unwrap();
+    told_by(&memory, MAC, "gone").await;
+}
+
+/// The former builder goes on with an end whose record another one has: it neither sends a
+/// note, which would keep the right one from the hub, nor marks the end as told.
+#[tokio::test(start_paused = true)]
+async fn a_former_builder_does_not_tell_of_an_end() {
+    let (memory, clock) = setup();
+    let (a, b, mut row) = untold(&memory, &clock).await;
+    row["host"] = MAC.into();
+    owner::replace(b.h.as_ref(), &key(FIRST), row.clone())
+        .await
+        .unwrap();
+    publish(a.h.as_ref(), &row, &a.worker.lane).await.unwrap();
+    let lost = a.worker.end_lost(a.h.as_ref(), FIRST).await.unwrap();
+    assert_eq!(lost.unwrap().value, row);
+    assert_eq!(notes(&memory, FIRST), 0);
+    b.worker.publish_ended(b.h.as_ref(), FIRST).await.unwrap();
+    told_by(&memory, MAC, "taken").await;
+}
+
+/// hgl-ai#8629: two retries with no event between them. Each owes its note, and that
+/// of the last one counts, so the records have to tell which that is.
+#[tokio::test(start_paused = true)]
+async fn two_retries_before_the_next_event_have_an_order() {
+    let wait = std::time::Duration::from_secs(1200);
+    let (memory, clock) = setup();
+    let a = with_deadline(&memory, wait).await;
+    let h = a.h.as_ref();
+    let (ask, _) = retried_beside(&a, "not-run").await;
+    let mut ids = Vec::new();
+    for (seq, sender) in [(101, "coordinator"), (102, "operator")] {
+        let mut again = by_coordinator(&ask);
+        again.env.id = format!("again-{sender}");
+        again.env.sender = sender.into();
+        again.place = hgl_ai_kit::Place::new("REQ", seq);
+        ids.push(accept(&a, &again).await.unwrap());
+    }
+    end(&a, &ids[1]).await;
+    clock.advance(chrono::Duration::seconds(1200));
+    assert!(look(&a, &ids[0]).await.unwrap());
+    let mut places = Vec::new();
+    for id in &ids {
+        let row = get(h, id).await.unwrap().value;
+        assert_eq!(row["note_owed"], true, "{row}");
+        assert_eq!(notes(&memory, id), 1);
+        places.push(row["admitted"].clone());
+    }
+    for k in ["evt", "seen"] {
+        assert_eq!(places[0][k], places[1][k], "{k}");
+    }
+    assert_eq!([&places[0]["req"], &places[1]["req"]], [101, 102]);
 }
 
 /// Without the setting the retry is placed, whatever became of the other build.

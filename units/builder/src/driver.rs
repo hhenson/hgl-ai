@@ -27,6 +27,8 @@ mod schedule;
 mod step;
 mod weights;
 use step::StepContext;
+#[cfg(test)]
+pub(crate) use step::collect_artifacts;
 
 pub use crate::selection::Trigger;
 

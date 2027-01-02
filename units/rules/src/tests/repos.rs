@@ -124,3 +124,27 @@ async fn a_revert_brings_back_no_name_that_is_not_in_repos() {
     )
     .await;
 }
+
+/// `hosts.order` has each class once (hgl-ai#8599).
+#[tokio::test]
+async fn a_class_stands_once_in_the_order_of_hosts() {
+    let (_, ctx) = fixture();
+    let order = |id: &str, names: &[&str]| set(id, "hosts", json!({"order":names}));
+    ok(&ctx, &order("once", &["gate", "ready"])).await;
+    let twice = order("twice", &["gate", "ready", "gate"]);
+    refused(&ctx, &twice, "hosts.order names gate twice").await;
+    assert_eq!(
+        current(&ctx).await["hosts"],
+        json!({"order":["gate","ready"]})
+    );
+}
+
+#[tokio::test]
+async fn a_stored_class_that_comes_twice_blocks_nothing_else() {
+    let (_, ctx) = fixture();
+    let stored = json!({"hosts":{"order":["gate","gate"]}});
+    ctx.hub.doc_create(RULES, stored).await.unwrap();
+    ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    ok(&ctx, &set("closed", "hosts.closed.host-a", json!(["demo"]))).await;
+    ok(&ctx, &set("fixed", "hosts", json!({"order":["gate"]}))).await;
+}

@@ -2,7 +2,8 @@
 //! Keep the lane's real preparation, admission, driver, collection and packing paths.
 use super::*;
 use crate::exec::{
-    ArtifactTarget, Checkout, Collected, HostError, Lines, Out, Prep, Probe, StepRun, StepSpec,
+    ArtifactTarget, Checkout, Collected, HostError, Lines, Out, Prep, Probe, RawOut, StepRun,
+    StepSpec,
 };
 use std::{
     collections::BTreeSet,
@@ -548,14 +549,12 @@ impl Script {
                     ""
                 }
             }
-            ["cat-file", "blob", path] if *path == head_tests => {
-                file = fs::read_to_string(Path::new(src).join(&tests))
+            ["cat-file", "blob", path] if [head_tests.as_str(), &head_pack].contains(path) => {
+                file = fs::read_to_string(Path::new(src).join(path.trim_start_matches("HEAD:")))
                     .map_err(|error| HostError::Failed(error.to_string()))?;
                 &file
             }
-            ["show", path]
-                if [head_tests.as_str(), &head_pack, "HEAD:tests.toml"].contains(path) =>
-            {
+            ["show", path] if [head_tests.as_str(), "HEAD:tests.toml"].contains(path) => {
                 file = fs::read_to_string(Path::new(src).join(path.trim_start_matches("HEAD:")))
                     .map_err(|error| HostError::Failed(error.to_string()))?;
                 &file
@@ -666,6 +665,25 @@ impl Executor for Script {
             crate::exec::MERGES,
             Lines::Each(&crate::exec::merge_lines(merges)),
         )
+    }
+    fn git_bytes(&self, src: &str, args: &[&str]) -> Result<RawOut, HostError> {
+        self.asked.lock().unwrap().push(args.join(" "));
+        let unit = self.unit();
+        let head_tests = format!("HEAD:{}", crate::unit::path(unit, "tests.toml"));
+        let head_pack = format!("HEAD:{}", crate::unit::path(unit, "pack.sh"));
+        if let ["cat-file", "blob", path] = args
+            && [head_tests.as_str(), head_pack.as_str()].contains(path)
+        {
+            let stdout = fs::read(Path::new(src).join(path.trim_start_matches("HEAD:")))
+                .map_err(|error| HostError::Failed(error.to_string()))?;
+            return Ok(RawOut {
+                ok: true,
+                code: Some(0),
+                stdout,
+                stderr: String::new(),
+            });
+        }
+        Err(HostError::Failed(format!("unexpected raw git {args:?}")))
     }
     fn git_input(&self, src: &str, args: &[&str], lines: Lines<'_>) -> Result<Out, HostError> {
         self.asked.lock().unwrap().push(args.join(" "));
