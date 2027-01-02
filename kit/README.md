@@ -17,6 +17,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `hub::relay` | The hub of a command in a control seat's turn: its bridge's relay. |
 | `contract` | `read`: a record by its contract, the schema check and then the type. `Contract` is such a type, and `Refused` names paths and rules and holds nothing of the record: no value, and `*` for a map's key. Also `Message::read`, `Doc::read` and `Draft::of`. `contract::schema` is the schema check, also under `testing::schema`. |
+| `journal` | The lane of a unit's work, `doc.<unit>.lane.<key>`: state and effects in one write, each effect once. |
 | `landing` | Replay pull request visits and format individual landing exceptions for status and PR comments. `cancellation` reads and checks the lander's saved stop of one build. |
 | `rank` | Who goes first: a `Rank`, the class order and wait of the live rules, and one pure `key` to sort by. The caller decides what can start and counts the running gates. |
 | `ready` | Match platform alternatives and check the asking seat and notification target of a Ready build. |
@@ -669,7 +670,8 @@ serial durable, stop all holders and prevent legacy restarts, drain pulls
 and outstanding deliveries, then have the hub administrator update the
 wait in place to match the new setting before restarting. Keep the cursor.
 A filter change or rollback can restore 300 s. Request readers
-and seat and control inboxes remain uncapped with their existing 300 s wait.
+remain uncapped, with `ack_wait` (below) in a service and 300 s without one. Seat and
+control inboxes remain uncapped with their existing 300 s wait.
 
 ## A hub that is slow to answer
 
@@ -712,7 +714,79 @@ pull_for = "2s"   # how long the hub keeps one pull: the default; from 1s to 30s
 - A service waits for the readers that its own task holds, through a hub that a unit puts
   around the kit's too. A reader in another task, as a bridge's inboxes, gives back in the
   background: keep the runtime for it.
-- A process that is killed gives nothing back.
+- A process that is killed gives nothing back: a request comes again after `ack_wait`
+  (below), an event or a note after its reader's wait, 300 s or `serial_ack_wait`.
+
+## A message that is worked on, or put off
+
+```toml
+[kit]
+ack_wait = "300s"   # of requests: the default and the most; from 90s
+retry = "30s"       # the default and the most; from 1s
+```
+
+- From the first read for a message or a request to its settlement the service tries to
+  extend its delivery every 30 s, and that of a stuck message while it waits. So work may
+  take longer than the wait, which is how long the hub waits for a process that was killed:
+  `ack_wait` for a request. The reader of events or notes has a wait of its own, and extends
+  what it holds too (`serial_ack_wait`, `serial_progress`, above).
+- That is no promise of one delivery. Where the runtime stalls, the hub does not get the
+  extensions or a settlement is slow, the message can come again while its work runs. A
+  unit still has to bear that.
+- `Delivery::keep_while` is the same for a unit that reads by itself, with its own interval
+  and its own way with a try that failed.
+- `retry`: how long a stuck message, a deferred reply or an override left waiting takes
+  before it is tried again. `Service::retry` takes its place.
+- Both are read as the service starts. A bad value gives a line in the log and the default.
+- The hosts of a unit share the consumer of its requests: the last one to open it sets its
+  wait.
+- A reader of requests that a unit opens without a service, and each note inbox, keep
+  `ACK_WAIT` (300 s): nothing extends their deliveries for them.
+
+## The journal
+
+`journal::Lane` is one line of a unit's work, as a task, in one document. `commit` writes the
+state and what is to go out in one put-if-revision, then sends it. Each send has its id from
+that write, so after a stop it is the same one that is sent again.
+
+- The order of an owner: `open` each of `lanes` at the start; `take` a message, then
+  acknowledge it; for each `cause` its step, then `done`; `wait` for answers, wakes,
+  changes and what another lane hands over.
+- A step that did not reach `done` is given again. It sees the state that its commits left,
+  and does by it only what is left.
+- After an error drop the lane and open it again: the write may have been made.
+- One process owns a lane. Where another one moved it on, the first has `HubError::Conflict`
+  and sends nothing.
+- `take` keeps the message whole, one over 4 KiB in a document of its own under
+  `doc.<unit>.lane-input.<key>.`, so a held lane has it for longer than the hub's 14 days.
+  The lane names that document before it is written, so a stop at any point leaves none
+  behind: `done`, the next `open` or `sweep` deletes it. It is written by
+  `Hub::doc_create_new`, which the hub refuses after the deletion, however late it comes
+  within half a day. A hub that a unit puts around the kit's passes that call on.
+- An effect that no write says is sent goes again by its age, from its commit:
+
+  | Age | |
+  | --- | --- |
+  | to 23 h | Sent again under its id: the hub stores it once. |
+  | to 14 days less 1 h | Looked for by its id, and sent where the hub has none. |
+  | past that, or where the unit may not read what it sent | In doubt. It is kept and not sent, nor is what comes after it. |
+
+- While an effect is in doubt, `held` says so, `doubt` gives the effect, and no step
+  commits. Whoever looked calls `resolve`: `true`, it was sent; `false`, it is sent now.
+  Then the rest goes out in its order. An ask has its turn there too: none goes out before
+  what was committed ahead of it.
+- The journal gives each event and note its id, and `commit` refuses a draft that has one:
+  the hub takes a used id for what it already has. An ask may have its own, for a state
+  that names it. Under the id of an earlier ask it is that ask again, and with another
+  body its cause is `NoAnswer`.
+- An ask waits for 23 h at most. Past its `until` it is not asked again, and its cause is
+  `NoAnswer`, also where an answer came while no process waited for it.
+- `commit` refuses what the hub would never take, as a wrong name, seat or size.
+- `take` knows a message given again by its place, so it is for a serial durable. A message
+  from before the last one taken, as from an `unskip`, is not appended.
+- A closed lane's document stays until the hub has the acknowledgement of its messages, and
+  the lanes that handed to it know that they did. `sweep` deletes it then: call it after
+  the last acknowledgement, and for each closed lane at the start and from time to time.
 
 ## A service that starts beside the one it replaces
 
@@ -742,7 +816,7 @@ return_after_s = 2   # when the hub gives a returned request again: the default;
 `Running::join` takes SIGTERM as `stop` (hgl-ai#4869): the running message or request is
 finished, no other starts, and `join` returns `Ok`. One that is not done within `stop_for`
 is ended where it is, and the hub has it back at once, so the next process gets it without
-`ACK_WAIT`.
+waiting for redelivery.
 
 ```toml
 [kit]
