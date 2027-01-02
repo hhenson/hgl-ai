@@ -13,7 +13,7 @@ mod sample;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_nats::StatusCode;
@@ -727,11 +727,20 @@ enum Fault {
     Drop,
     Interrupt(Arc<tokio::sync::Notify>),
     LoseReply(Arc<tokio::sync::Notify>),
+    /// Drop each listed reply once, in order, notifying on each drop.
+    LoseReplies(Vec<(Vec<u8>, Arc<tokio::sync::Notify>)>),
     DropEnd,
     End,
     CorruptGet,
     /// Answer the request after a batch that ends with the mark with 503.
     NoResponder,
+}
+
+#[derive(Clone)]
+struct UpGate {
+    mark: Vec<u8>,
+    hit: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
 }
 
 /// Drop a delivery, end its pull early, or corrupt a matching raw GET response.
@@ -741,21 +750,36 @@ async fn line(
     goes: Option<(Stream, u64, &'static str)>,
     fault: Fault,
 ) -> (String, Arc<AtomicBool>) {
+    line_gated(url, mark, goes, fault, None).await
+}
+
+async fn line_gated(
+    url: &str,
+    mark: &str,
+    goes: Option<(Stream, u64, &'static str)>,
+    fault: Fault,
+    gate: Option<UpGate>,
+) -> (String, Arc<AtomicBool>) {
     let to = url.strip_prefix("nats://").unwrap().to_owned();
     let mark = match fault {
-        Fault::LoseReply(_) | Fault::DropEnd | Fault::CorruptGet | Fault::NoResponder => {
-            mark.as_bytes().to_vec()
-        }
+        Fault::LoseReply(_)
+        | Fault::LoseReplies(_)
+        | Fault::DropEnd
+        | Fault::CorruptGet
+        | Fault::NoResponder => mark.as_bytes().to_vec(),
         _ => format!("{mark}\r\n").into_bytes(),
     };
     let lost = Arc::new(AtomicBool::new(false));
     let seen = lost.clone();
+    let step = Arc::new(AtomicUsize::new(0));
+    let gated = Arc::new(AtomicBool::new(false));
     let goes = Arc::new(tokio::sync::Mutex::new(goes));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
             let (to, mark, seen) = (to.clone(), mark.clone(), seen.clone());
+            let (step, gated, gate) = (step.clone(), gated.clone(), gate.clone());
             let goes = goes.clone();
             let fault = fault.clone();
             tokio::spawn(async move {
@@ -778,7 +802,9 @@ async fn line(
                             frame.resize(end, 0);
                             from_hub.read_exact(&mut frame[start..]).await?;
                         }
-                        let has = |text: &[u8]| frame.windows(text.len()).any(|w| w == text);
+                        let has = |text: &[u8]| {
+                            !text.is_empty() && frame.windows(text.len()).any(|w| w == text)
+                        };
                         if let Some((stream, seq, _)) = goes
                             .lock()
                             .await
@@ -792,6 +818,21 @@ async fn line(
                             if seen.swap(true, Ordering::SeqCst) {
                                 retry.notify_one();
                             }
+                            continue;
+                        }
+                        if let Fault::LoseReplies(plan) = &fault {
+                            let at = step.load(Ordering::SeqCst);
+                            if let Some((want, notify)) = plan.get(at)
+                                && has(want)
+                            {
+                                step.store(at + 1, Ordering::SeqCst);
+                                if at + 1 == plan.len() {
+                                    seen.store(true, Ordering::SeqCst);
+                                }
+                                notify.notify_one();
+                                continue;
+                            }
+                            to_client.write_all(&frame).await?;
                             continue;
                         }
                         if matches!(fault, Fault::NoResponder) {
@@ -830,16 +871,73 @@ async fn line(
                         to_client.write_all(&frame).await?;
                     }
                 };
-                let up = tokio::io::copy(&mut from_client, &mut to_hub);
+                let up = async {
+                    if let Some(gate) = gate
+                        && !gated.load(Ordering::SeqCst)
+                    {
+                        let mut reader = BufReader::new(&mut from_client);
+                        loop {
+                            let mut line = Vec::new();
+                            if reader.read_until(b'\n', &mut line).await? == 0 {
+                                return Ok(());
+                            }
+                            let hit = line
+                                .windows(gate.mark.len())
+                                .any(|w| w == gate.mark.as_slice())
+                                && !gated.swap(true, Ordering::SeqCst);
+                            if hit {
+                                gate.hit.notify_one();
+                                gate.release.notified().await;
+                                to_hub.write_all(&line).await?;
+                                let buf = reader.buffer().to_vec();
+                                if !buf.is_empty() {
+                                    to_hub.write_all(&buf).await?;
+                                }
+                                break;
+                            }
+                            to_hub.write_all(&line).await?;
+                        }
+                    }
+                    tokio::io::copy(&mut from_client, &mut to_hub)
+                        .await
+                        .map(drop)
+                };
                 // Either end closes both.
                 let _: std::io::Result<()> = tokio::select! {
                     r = down => r,
-                    r = up => r.map(drop),
+                    r = up => r,
                 };
             });
         }
     });
     (format!("nats://{address}"), lost)
+}
+
+/// Connect `id` through a proxy that drops the first reply matching `mark`, and
+/// poll `op` until that reply is lost, returning the hub and the suspended call.
+async fn until_lost_reply<T, F>(
+    f: &Nats,
+    id: &str,
+    mark: &str,
+    op: impl FnOnce(Arc<NatsHub>) -> F,
+) -> (Arc<NatsHub>, std::pin::Pin<Box<F>>)
+where
+    T: std::fmt::Debug,
+    F: Future<Output = T>,
+{
+    let sent = Arc::new(tokio::sync::Notify::new());
+    let (url, _) = line(f.hub.url(), mark, None, Fault::LoseReply(sent.clone())).await;
+    let hub = Arc::new(
+        NatsHub::connect_with(&url, f.hub.credential(id), Arc::new(f.clock.clone()))
+            .await
+            .unwrap(),
+    );
+    let mut running = Box::pin(op(hub.clone()));
+    tokio::select! {
+        _ = sent.notified() => {}
+        result = &mut running => panic!("expected a lost reply matching {mark}, got {result:?}"),
+    }
+    (hub, running)
 }
 
 #[tokio::test]
@@ -1435,17 +1533,10 @@ async fn purge_across_restore(mark: &str, committed: bool) {
     let kept = save_store(&mut f).await;
     assert_eq!(direct.doc_get(name).await.unwrap().unwrap().revision, base);
     let old = direct.doc_update(name, json!(1), base).await.unwrap();
-    let sent = Arc::new(tokio::sync::Notify::new());
-    let (url, _) = line(f.hub.url(), mark, None, Fault::LoseReply(sent.clone())).await;
-    let hub = NatsHub::connect_with(&url, f.hub.credential("watch"), Arc::new(f.clock.clone()))
-        .await
-        .unwrap();
-    let purge = hub.doc_delete(name, old);
-    tokio::pin!(purge);
-    tokio::select! {
-        _ = sent.notified() => {}
-        result = &mut purge => panic!("expected a lost reply matching {mark}, got {result:?}"),
-    }
+    let (hub, purge) = until_lost_reply(&f, "watch", mark, |hub| async move {
+        hub.doc_delete(name, old).await
+    })
+    .await;
     assert_eq!(direct.doc_get(name).await.unwrap().is_none(), committed);
     restore(&mut f, &kept).await;
     assert_eq!(direct.doc_get(name).await.unwrap().unwrap().revision, base);
@@ -2239,34 +2330,124 @@ async fn a_write_whose_answer_was_lost_is_no_conflict() {
     assert_eq!(docs.doc_get(known).await.unwrap(), None);
 }
 
-/// Another writer came between the lost write and its repeat: that is a conflict.
+/// A committed write whose reply was lost recovers its own revision even if
+/// another writer immediately overwrites it with the identical value.
 #[tokio::test]
-async fn a_write_replaced_after_its_answer_was_lost_is_a_conflict() {
+async fn a_lost_write_followed_by_an_identical_update_returns_its_own_revision() {
     let f = Nats::start().await;
     let docs = f.connect("docs").await;
     let name = "doc.docs.known";
     let at = docs.doc_create(name, json!(1)).await.unwrap();
-    let sent = Arc::new(tokio::sync::Notify::new());
     let mark = r#""stream":"KV_doc_docs""#;
-    let (url, _) = line(f.hub.url(), mark, None, Fault::LoseReply(sent.clone())).await;
+    let (_hub, write) = until_lost_reply(&f, "docs", mark, |hub| async move {
+        hub.doc_update(name, json!(2), at).await
+    })
+    .await;
+    let live = docs.doc_get(name).await.unwrap().unwrap();
+    let next = docs
+        .doc_update(name, json!(2), live.revision)
+        .await
+        .unwrap();
+    assert!(next > live.revision);
+    assert_eq!(write.await.unwrap(), live.revision);
+    // A subsequent conditional update at `live.revision` still conflicts against `next`.
+    let conflict = docs.doc_update(name, json!(3), live.revision).await;
+    assert!(
+        matches!(conflict, Err(HubError::Conflict { expected, .. }) if expected == live.revision.0),
+        "{conflict:?}"
+    );
+}
+
+/// Two conditional writers read the same revision and write the identical value.
+/// B wins; A loses the rejection reply to its first send and still gets Conflict.
+#[tokio::test]
+async fn a_lost_rejection_with_an_identical_competing_value_is_a_conflict() {
+    let f = Nats::start().await;
+    let docs = f.connect("docs").await;
+    let name = "doc.docs.same";
+    let at = docs.doc_create(name, json!(1)).await.unwrap();
+    let hit = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = UpGate {
+        mark: b"HPUB JS.HUB.API.$KV.doc_docs.same ".to_vec(),
+        hit: hit.clone(),
+        release: release.clone(),
+    };
+    let (url, lost) = line_gated(
+        f.hub.url(),
+        r#""err_code":10071"#,
+        None,
+        Fault::LoseReply(Arc::default()),
+        Some(gate),
+    )
+    .await;
     let hub = NatsHub::connect_with(&url, f.hub.credential("docs"), Arc::new(f.clock.clone()))
         .await
         .unwrap();
     let write = hub.doc_update(name, json!(2), at);
     tokio::pin!(write);
     tokio::select! {
-        _ = sent.notified() => {}
-        result = &mut write => panic!("expected a lost reply, got {result:?}"),
+        _ = hit.notified() => {}
+        result = &mut write => panic!("expected first write to hit gate, got {result:?}"),
     }
-    let live = docs.doc_get(name).await.unwrap().unwrap();
-    docs.doc_update(name, json!(3), live.revision)
+    let b_rev = docs.doc_update(name, json!(2), at).await.unwrap();
+    release.notify_one();
+    let result = write.await;
+    assert!(lost.load(Ordering::SeqCst));
+    assert!(
+        matches!(result, Err(HubError::Conflict { expected, .. }) if expected == at.0),
+        "{result:?}"
+    );
+    assert_eq!(docs.doc_get(name).await.unwrap().unwrap().revision, b_rev);
+}
+
+/// A reconnect to a restored bucket during readback must return Invalid rather than
+/// Conflict, even when the restored bucket shows a nonmatching revision and value.
+#[tokio::test]
+async fn a_reconnect_during_readback_with_a_nonmatching_value_is_invalid() {
+    let mut f = Nats::start().await;
+    let docs = f.connect("docs").await;
+    let name = "doc.docs.readback";
+    let base = docs.doc_create(name, json!(1)).await.unwrap();
+    let kept = save_store(&mut f).await;
+    let hit = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = UpGate {
+        mark: b"HPUB JS.HUB.API.$KV.doc_docs.readback ".to_vec(),
+        hit: hit.clone(),
+        release: release.clone(),
+    };
+    let readback_lost = Arc::new(tokio::sync::Notify::new());
+    let fault = Fault::LoseReplies(vec![
+        (b"\"err_code\":10071".to_vec(), Arc::default()),
+        (
+            b"Nats-Subject: $KV.doc_docs.readback".to_vec(),
+            readback_lost.clone(),
+        ),
+    ]);
+    let (url, lost) = line_gated(f.hub.url(), "", None, fault, Some(gate)).await;
+    let hub = NatsHub::connect_with(&url, f.hub.credential("docs"), Arc::new(f.clock.clone()))
         .await
         .unwrap();
-    let lost = write.await;
-    assert!(
-        matches!(lost, Err(HubError::Conflict { expected, .. }) if expected == at.0),
-        "{lost:?}"
-    );
+    let write = hub.doc_update(name, json!(2), base);
+    tokio::pin!(write);
+    tokio::select! {
+        _ = hit.notified() => {}
+        result = &mut write => panic!("expected first write to hit gate, got {result:?}"),
+    }
+    docs.doc_update(name, json!(3), base).await.unwrap();
+    release.notify_one();
+    tokio::select! {
+        _ = readback_lost.notified() => {}
+        result = &mut write => panic!("expected readback reply loss, got {result:?}"),
+    }
+    restore(&mut f, &kept).await;
+    // Proves the writer reconnected to the restored bucket (base revision, value 1).
+    let restored = hub.doc_get(name).await.unwrap().unwrap();
+    assert_eq!((restored.revision, restored.value), (base, json!(1)));
+    let result = write.await;
+    assert!(lost.load(Ordering::SeqCst));
+    assert!(matches!(result, Err(HubError::Invalid(_))), "{result:?}");
 }
 
 /// A read of a revision that was lost on its way does not say that it is gone, also where a

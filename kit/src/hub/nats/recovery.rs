@@ -312,6 +312,46 @@ serial_progress = "8s"
         );
     }
 
+    #[test]
+    fn recovery_settings_are_inventoried_as_literal_every_readers() {
+        let keys = [
+            "hub_away",
+            "hub_retry",
+            "hub_retry_max",
+            "serial_ack_wait",
+            "serial_progress",
+        ];
+        let rows: BTreeSet<&str> = include_str!("../../../settings.tsv")
+            .lines()
+            .filter_map(|line| {
+                let cols: Vec<_> = line.split('\t').collect();
+                (cols.len() == 7 && cols[0] == "kit" && cols[6] == "kit/hub/nats/recovery:Every")
+                    .then_some(cols[1])
+            })
+            .collect();
+        let source = include_str!("recovery.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let literal_keys: BTreeSet<&str> = source
+            .split("Every::new(")
+            .skip(1)
+            .filter_map(|call| {
+                call.split(',')
+                    .nth(1)
+                    .map(str::trim)
+                    .and_then(|arg| arg.strip_prefix('"')?.strip_suffix('"'))
+            })
+            .collect();
+        for key in keys {
+            assert!(rows.contains(key), "{key} missing from kit/settings.tsv");
+            assert!(
+                literal_keys.contains(key),
+                "{key} is not passed as a literal to Every::new in recovery.rs"
+            );
+        }
+    }
+
     fn unanswered() -> HubError {
         HubError::Unreachable {
             url: "hub".into(),

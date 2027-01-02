@@ -632,14 +632,15 @@ waiting for a reply. An immediate deadline still sends once without retry.
   retains its own ID across attempts. The layout remembers IDs for a day.
   Tail conditions and first-reply conditions stay on the publish.
 - Document creates compare against zero or the original deletion marker.
-  Updates and purges compare against the supplied live revision. Where a
-  repeat conflicts, the kit reads the document. If it has this very value
-  past that revision, or is gone for a purge, the lost write succeeded.
-  Else it is a conflict. Two writers of the same value are not told apart,
-  so a claim has to name its holder.
-  A reconnect during lookup stops the write before publication. After
-  publication the outcome may be unknown. A restored bucket can reuse a
-  revision, so read the document again before deciding what to do.
+  Updates and purges compare against the supplied live revision. Each write
+  carries a unique `Nats-Msg-Id`. Where a repeat conflicts on the same
+  connection, the kit probes the hub's duplicate index and then checks the
+  live entry's message ID; only that write's own committed revision succeeds,
+  while another writer (even of the identical value) remains a conflict.
+  A reconnect during lookup or readback stops the write with an error rather
+  than reporting a definite conflict. After publication the outcome may be
+  unknown. A restored bucket can reuse a revision, so read the document again
+  before deciding what to do.
 - Consumer creation repeats the same name and settings. A broken batch
   resumes on a fresh reader from verified state.
 - ACK and TERM settle the same delivery. Progress renews its wait. A NAK
