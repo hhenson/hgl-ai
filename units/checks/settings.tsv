@@ -1103,6 +1103,7 @@ forge	secret_file	required	service	no	keys: login or signing material	forge/adap
 forge	standby	type default	service	file	move: service policy #7619	forge/adaptor:Settings
 forge	standby.drain_s	10	service	file	move: service policy #7619	forge/adaptor/standby:Figures
 forge	standby.look_again_ms	200	service	file	move: service policy #7619	forge/adaptor/standby:Figures
+forge	standby.return_after_s	1	service	file	move: service policy #7619	forge/adaptor/standby:Figures
 forge	tier	type default	service	file	move: service policy #7619	forge/adaptor:Settings
 forge	tier.retry_s	30	service	file	move: service policy #7619	forge/adaptor/tiers:Figures
 forge	token_file	required	service	no	keys: login or signing material	forge/adaptor:Settings
