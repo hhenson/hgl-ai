@@ -73,7 +73,6 @@ cargo-flags --locked --release --bins --tests --all-targets --all-features --wor
 script suites pack.sh
 pin pack.sh * 9a552e4beced7bc1cd769450194678882dd9e5adad516348ab6df7cce3763065
 pin pack.sh bridge 03adbc06ccd11ecffd3fc925d11b4ecf6dfc1d861811e61330cfaae39fb2431b
-pin pack.sh bridge 2f1e215eabbd7dfcdbf57ba8ed9d31fcbbf14022db0afa8a44cc15adfb5dfa52
 pin pack.sh checks bb36afc15397f335667234dae3400405af81cb363022c8c73557ad1824a525c0
 pin pack.sh console f51e749017fed1474da440f4edf5a5d00990425ce824fb3e1d957b0023457d76
 pin pack.sh coordinator 0641bf9b3c4d94d55b3e8f87898c58879f2dc8f9aa6ec68ecccdc1b846c753f1
