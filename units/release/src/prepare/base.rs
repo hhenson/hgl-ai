@@ -376,17 +376,7 @@ impl Preparer {
                 Ok(run) if run.state.over() => {
                     abandoned.extend(run.abandoned.iter().map(|a| a.version.clone()));
                 }
-                _ => {
-                    if self.published_state(repo, &doc).await? == super::PublishedState::Published {
-                        return Ok(Err(format!(
-                            "{repo} has a run that is already published: finish publication first"
-                        )));
-                    }
-                    let way = run::way_past(repo, &doc.value);
-                    return Ok(Err(format!(
-                        "{repo} has a run that is not over: `{way}` ends it first"
-                    )));
-                }
+                _ => return Ok(Err(self.open_run_refusal(repo, &doc).await?)),
             }
         }
         let (forge, github) = (self.forge.as_ref(), self.github.as_ref());

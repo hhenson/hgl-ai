@@ -270,22 +270,55 @@ pub(super) enum PublishedState {
     Unknown,
 }
 
+/// Result of inspecting publication evidence for a run document.
+enum Inspection {
+    /// Neither a delivered `evt.release.published` nor a forge tag at the cut was found.
+    NotPublished,
+    /// Concrete proof that the release is already published, with a human-readable explanation.
+    Published(String),
+    /// Publication could not be ruled out because the forge could not be read or the document
+    /// lacks the version needed to check the forge tag.
+    Unchecked(Option<anyhow::Error>),
+}
+
 impl Preparer {
-    /// Inspect publication evidence for operator advice without failing on transient forge errors.
-    /// Hub errors are propagated.
-    pub(super) async fn published_state(&self, repo: &str, doc: &Doc) -> Result<PublishedState> {
+    /// Inspect publication evidence for `doc` of `repo`, using `version` (when supplied by
+    /// `abandon`) or the document's own version. Hub errors are propagated; forge read errors and
+    /// missing version evidence yield [`Inspection::Unchecked`].
+    async fn inspect_published(
+        &self,
+        repo: &str,
+        doc: &Doc,
+        version: Option<&str>,
+    ) -> Result<Inspection> {
         let hub = self.hub.as_ref();
+        // A misplaced document naming another repository says nothing about `repo`.
         if run::is_foreign(repo, &doc.value) {
-            return Ok(PublishedState::No);
+            return Ok(Inspection::NotPublished);
         }
         if let Some(id) = run::id_of(&doc.value)
             && let Some(event) = waits::published_event(hub, repo, id).await?
             && self.published_at(repo, &event).await?.is_some()
         {
-            return Ok(PublishedState::Published);
+            return Ok(Inspection::Published(format!(
+                "the release of {repo} is already published (event {event})"
+            )));
         }
+        let version = version.or_else(|| run::version_of(&doc.value));
+        let tag = self
+            .list
+            .release(repo)
+            .zip(version)
+            .map(|(r, v)| (v, r.how.tag_of(v)));
         if run::is_tagged_on_forge(repo, &doc.value) {
-            return Ok(PublishedState::Published);
+            let detail = match tag {
+                Some((version, tag)) => format!(
+                    "the release {version} of {repo} is already published: the forge has the tag \
+                     {tag}"
+                ),
+                None => format!("the release of {repo} is already published on the forge"),
+            };
+            return Ok(Inspection::Published(detail));
         }
         let check_forge = run::forge_tag_step(repo, &doc.value).is_some()
             || doc
@@ -294,24 +327,68 @@ impl Preparer {
                 .is_ok_and(|run| run.state == State::Publishing)
             || (doc.run.is_err() && run::may_have_tag(&doc.value));
         if !check_forge {
-            return Ok(PublishedState::No);
+            return Ok(Inspection::NotPublished);
         }
-        let (Some(r), Some(version)) = (self.list.release(repo), run::version_of(&doc.value))
-        else {
-            return Ok(PublishedState::No);
+        let Some((version, tag)) = tag else {
+            return Ok(Inspection::Unchecked(None));
         };
-        let tag = r.how.tag_of(version);
-        if self.forge.look(repo).await.is_err() {
-            return Ok(PublishedState::Unknown);
+        if let Err(e) = self
+            .forge
+            .look(repo)
+            .await
+            .context("the forge cannot be read")
+        {
+            return Ok(Inspection::Unchecked(Some(e)));
         }
-        let Ok(at) = self.forge.own_tag(repo, &tag).await else {
-            return Ok(PublishedState::Unknown);
+        let at = match self
+            .forge
+            .own_tag(repo, &tag)
+            .await
+            .context("the tag on the forge cannot be read")
+        {
+            Ok(at) => at,
+            Err(e) => return Ok(Inspection::Unchecked(Some(e))),
         };
         let cut = doc.value["commit"].as_str();
-        match at {
-            Some(at) if cut.is_none_or(|cut| cut == at) => Ok(PublishedState::Published),
-            _ => Ok(PublishedState::No),
+        if let Some(at) = at
+            && cut.is_none_or(|cut| cut == at)
+        {
+            return Ok(Inspection::Published(format!(
+                "the release {version} of {repo} is already published: the forge has the tag \
+                 {tag} at {at}"
+            )));
         }
+        Ok(Inspection::NotPublished)
+    }
+
+    /// Inspect publication evidence for operator advice without failing on transient forge errors.
+    /// Hub errors are propagated.
+    pub(super) async fn published_state(&self, repo: &str, doc: &Doc) -> Result<PublishedState> {
+        Ok(match self.inspect_published(repo, doc, None).await? {
+            Inspection::NotPublished => PublishedState::No,
+            Inspection::Published(_) => PublishedState::Published,
+            Inspection::Unchecked(_) => PublishedState::Unknown,
+        })
+    }
+
+    /// Refusal message for overrides (`base`, `renew`) that require no open run on `repo`.
+    pub(super) async fn open_run_refusal(&self, repo: &str, doc: &Doc) -> Result<String> {
+        Ok(match self.published_state(repo, doc).await? {
+            PublishedState::Published => {
+                format!("{repo} has a run that is already published: finish publication first")
+            }
+            PublishedState::Unknown => {
+                let way = run::way_past(repo, &doc.value);
+                format!(
+                    "{repo} has a run that is not over; whether it is already published on the \
+                     forge could not be checked (if not, `{way}` ends it first)"
+                )
+            }
+            PublishedState::No => {
+                let way = run::way_past(repo, &doc.value);
+                format!("{repo} has a run that is not over: `{way}` ends it first")
+            }
+        })
     }
 
     /// Do what the operator asks of the open run. An error is the hub's, and nothing is known
@@ -410,11 +487,20 @@ impl Preparer {
         doc: &Doc,
         at: &str,
     ) -> Result<Result<Value, String>> {
-        if let Err(why) = may(asked, doc) {
+        let needs_advice = match asked.act {
+            Act::Withdraw => true,
+            Act::Again => doc.run.is_err(),
+            Act::Abandon(_) => asked.run.is_none() && run::id_of(&doc.value).is_none(),
+        };
+        let published = match needs_advice {
+            true => self.published_state(&r.repo, doc).await?,
+            false => PublishedState::No,
+        };
+        if let Err(why) = may(asked, doc, published) {
             return Ok(Err(why));
         }
         if let Act::Abandon(version) = asked.act
-            && let Some(why) = self.published_evidence(r, doc, version).await?
+            && let Some(why) = self.published_evidence(&r.repo, doc, version).await?
         {
             self.wake();
             return Ok(Err(why));
@@ -427,59 +513,15 @@ impl Preparer {
     /// another commit is not evidence that this release is published and still allows `abandon`.
     async fn published_evidence(
         &self,
-        r: &Entry,
+        repo: &str,
         doc: &Doc,
         version: &str,
     ) -> Result<Option<String>> {
-        let (hub, repo) = (self.hub.as_ref(), r.repo.as_str());
-        // A misplaced document naming another repository says nothing about `repo`.
-        if run::is_foreign(repo, &doc.value) {
-            return Ok(None);
+        match self.inspect_published(repo, doc, Some(version)).await? {
+            Inspection::NotPublished | Inspection::Unchecked(None) => Ok(None),
+            Inspection::Published(why) => Ok(Some(why)),
+            Inspection::Unchecked(Some(e)) => Err(e),
         }
-        // Readable runs were reconciled from `evt.release.published` before `acted_on`.
-        if doc.run.is_err()
-            && let Some(id) = run::id_of(&doc.value)
-            && let Some(event) = waits::published_event(hub, repo, id).await?
-            && self.published_at(repo, &event).await?.is_some()
-        {
-            return Ok(Some(format!(
-                "the release of {repo} is already published (event {event})"
-            )));
-        }
-        let tag = r.how.tag_of(version);
-        if run::is_tagged_on_forge(repo, &doc.value) {
-            return Ok(Some(format!(
-                "the release {version} of {repo} is already published: the forge has the tag {tag}"
-            )));
-        }
-        let check_forge = run::forge_tag_step(repo, &doc.value).is_some()
-            || doc
-                .run
-                .as_ref()
-                .is_ok_and(|run| run.state == State::Publishing)
-            || (doc.run.is_err() && run::may_have_tag(&doc.value));
-        if !check_forge {
-            return Ok(None);
-        }
-        self.forge
-            .look(repo)
-            .await
-            .context("the forge cannot be read")?;
-        let at = self
-            .forge
-            .own_tag(repo, &tag)
-            .await
-            .context("the tag on the forge cannot be read")?;
-        let cut = doc.value["commit"].as_str();
-        if let Some(at) = at
-            && cut.is_none_or(|cut| cut == at)
-        {
-            return Ok(Some(format!(
-                "the release {version} of {repo} is already published: the forge has the tag \
-                 {tag} at {at}"
-            )));
-        }
-        Ok(None)
     }
 }
 
@@ -514,7 +556,7 @@ fn apply_act(asked: &Asked<'_>, doc: &Doc, at: &str) -> Value {
 
 /// Whether the run is the one that the sender read, in the state that the command is for. An
 /// error says why not.
-fn may(asked: &Asked<'_>, doc: &Doc) -> Result<(), String> {
+fn may(asked: &Asked<'_>, doc: &Doc, published: PublishedState) -> Result<(), String> {
     let repo = asked.repo;
     let own = run::handle(doc);
     match asked.run {
@@ -523,17 +565,22 @@ fn may(asked: &Asked<'_>, doc: &Doc) -> Result<(), String> {
         }
         // Another can have come in its place, and nothing would show it.
         None if run::id_of(&doc.value).is_none() => {
-            if run::is_tagged_on_forge(repo, &doc.value) {
-                return Err(format!(
-                    "the run of {repo} cannot be read and is already tagged on the forge: repair \
-                     the document to finish publication"
-                ));
-            }
-            return Err(format!(
-                "the run of {repo} has no id that can be read, so the request has to name it as \
-                 {own}. `{}` does",
-                run::way_past(repo, &doc.value)
-            ));
+            return match published {
+                PublishedState::Published => Err(format!(
+                    "the run of {repo} cannot be read and is already published: repair the \
+                     document to finish publication"
+                )),
+                PublishedState::Unknown => Err(format!(
+                    "the run of {repo} has no id that can be read, so the request has to name it \
+                     as {own}; if not already published on the forge, `{}` ends it",
+                    run::way_past(repo, &doc.value)
+                )),
+                PublishedState::No => Err(format!(
+                    "the run of {repo} has no id that can be read, so the request has to name it \
+                     as {own}. `{}` does",
+                    run::way_past(repo, &doc.value)
+                )),
+            };
         }
         _ => {}
     }
@@ -558,24 +605,38 @@ fn may(asked: &Asked<'_>, doc: &Doc) -> Result<(), String> {
         _ => {}
     }
     match (asked.act, &doc.run) {
-        (Act::Again, Err(e)) if run::is_tagged_on_forge(repo, &doc.value) => Err(format!(
-            "the run of {repo} cannot be read: {e:#}. The release is already tagged on the forge, \
-             so it cannot be abandoned: repair the document to finish publication"
-        )),
-        (Act::Again, Err(e)) => Err(format!(
-            "the run of {repo} cannot be read: {e:#}. `{}` ends it",
-            run::way_past(repo, &doc.value)
-        )),
+        (Act::Again, Err(e)) => match published {
+            PublishedState::Published => Err(format!(
+                "the run of {repo} cannot be read: {e:#}. The release is already published, so it \
+                 cannot be abandoned: repair the document to finish publication"
+            )),
+            PublishedState::Unknown => Err(format!(
+                "the run of {repo} cannot be read: {e:#}; if not already published on the forge, \
+                 `{}` ends it",
+                run::way_past(repo, &doc.value)
+            )),
+            PublishedState::No => Err(format!(
+                "the run of {repo} cannot be read: {e:#}. `{}` ends it",
+                run::way_past(repo, &doc.value)
+            )),
+        },
         (Act::Again, Ok(run)) if run.stop.is_none() => Err(format!(
             "the run of {repo} has not stopped: `hgl-ai release status` says what it waits for"
         )),
-        (Act::Withdraw, _) if run::is_tagged_on_forge(repo, &doc.value) => Err(format!(
-            "the release of {repo} is already published on the forge"
-        )),
-        (Act::Withdraw, _) if run::may_have_tag(&doc.value) => Err(format!(
-            "the run of {repo} may have its tag: `{}` ends it",
-            run::way_past(repo, &doc.value)
-        )),
+        (Act::Withdraw, _) if published == PublishedState::Published => {
+            Err(format!("the release of {repo} is already published"))
+        }
+        (Act::Withdraw, _) if run::may_have_tag(&doc.value) => match published {
+            PublishedState::Unknown => Err(format!(
+                "the run of {repo} may have its tag; if not already published on the forge, `{}` \
+                 ends it",
+                run::way_past(repo, &doc.value)
+            )),
+            _ => Err(format!(
+                "the run of {repo} may have its tag: `{}` ends it",
+                run::way_past(repo, &doc.value)
+            )),
+        },
         _ => Ok(()),
     }
 }

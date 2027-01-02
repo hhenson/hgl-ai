@@ -563,17 +563,6 @@ fn idle<'a>(repo: &str, synced: &'a Synced) -> Option<Option<&'a str>> {
     })
 }
 
-/// Whether the service's health check for `repo` already reports that the run is published and
-/// cannot be abandoned.
-fn idle_published(repo: &str, synced: &Synced) -> bool {
-    synced.iter().flatten().any(|c| {
-        c.level != Level::Ok
-            && c.name.strip_prefix(IDLE) == Some(repo)
-            && c.fix.is_none()
-            && c.detail.contains("cannot be abandoned")
-    })
-}
-
 /// Whether `value` (an unreadable run document of `repo`) has a delivered `evt.release.published`
 /// event on the hub by its saved event id in `doc.release.waits.REPO`.
 async fn has_delivered_event(hub: &dyn Hub, repo: &str, value: &Value) -> Result<bool> {
@@ -705,8 +694,7 @@ pub async fn narrowed(
                 value, run: Err(e), ..
             }) => {
                 writeln!(text, "the run cannot be read: {e:#}").unwrap();
-                let published =
-                    has_delivered_event(hub, &repo, &value).await? || idle_published(&repo, synced);
+                let published = has_delivered_event(hub, &repo, &value).await?;
                 let mut stall = unread_run(&repo, &value, &e, published);
                 // One stop, by the document as it is now.
                 if let Some(also) = idle(&repo, synced) {

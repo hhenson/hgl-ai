@@ -39,16 +39,7 @@ impl Preparer {
             Err(why) => Some(why),
             Ok(_) => match run::of(hub, repo).await? {
                 Some(doc) if !doc.run.as_ref().is_ok_and(|run| run.state.over()) => {
-                    if self.published_state(repo, &doc).await? == super::PublishedState::Published {
-                        Some(format!(
-                            "{repo} has a run that is already published: finish publication first"
-                        ))
-                    } else {
-                        let way = run::way_past(repo, &doc.value);
-                        Some(format!(
-                            "{repo} has a run that is not over: `{way}` ends it first"
-                        ))
-                    }
+                    Some(self.open_run_refusal(repo, &doc).await?)
                 }
                 _ => None,
             },

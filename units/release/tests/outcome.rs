@@ -10,12 +10,19 @@ use std::{
 
 use chrono::Duration;
 use futures::FutureExt as _;
-use hgl_ai_kit::{Hub, adaptor::stamp::sha256_hex, command::WithValue, hub::new_id};
+use hgl_ai_kit::{
+    Hub,
+    adaptor::stamp::sha256_hex,
+    command::WithValue,
+    hub::{Revision, new_id},
+    way::{Check, Level},
+};
 use hgl_ai_release::{
     List, formula,
     list::SHA256,
-    prepare::{Act, Asked, Started},
+    prepare::{Act, Asked, Started, Word},
     published::{self, Aim},
+    reviews::Renew,
     run,
     sources::{Forge as _, Publisher as _},
     status,
@@ -1599,7 +1606,8 @@ async fn advice_after_forge_tag_done_never_promises_abandon() {
     .await;
 
     // 4. Unreadable run document with NO steps and a delivered `evt.release.published` omits
-    //    `abandon` in `status` (even without service health checks), `prepare`, and `health`.
+    //    `abandon` in `status` (even without service health checks), `prepare`, `health`,
+    //    `again`, and `withdraw`.
     let case = Case::stop_after_published_event().await;
     case.assert_unread_published_advice(
         json!({ "id": "ask-1", "state": "publishing", "version": 7 }),
@@ -1607,6 +1615,158 @@ async fn advice_after_forge_tag_done_never_promises_abandon() {
         false,
     )
     .await;
+    let unit = case.bench.preparer();
+    let again = Asked {
+        id: "again-unread",
+        repo: COMPILER,
+        run: None,
+        version: None,
+        reason: None,
+        act: Act::Again,
+    };
+    let Started::No(why) = unit.act(&again).await.unwrap() else {
+        panic!("again succeeded on unreadable run with delivered event")
+    };
+    assert!(!why.contains("release abandon"), "{why}");
+    assert!(why.contains("repair the document"), "{why}");
+    let withdraw = Asked {
+        id: "withdraw-unread",
+        repo: COMPILER,
+        run: None,
+        version: None,
+        reason: None,
+        act: Act::Withdraw,
+    };
+    let Started::No(why) = unit.act(&withdraw).await.unwrap() else {
+        panic!("withdraw succeeded on unreadable run with delivered event")
+    };
+    assert!(!why.contains("release abandon"), "{why}");
+    assert!(why.contains("already published"), "{why}");
+
+    // 5. Missing `version` after a push with `forge-tag: open` yields `Unknown` advice: `health`
+    //    omits `abandon`, `prepare`/`base`/`renew` are conditional, and `abandon` with the
+    //    supplied version still checks the forge and refuses.
+    let case = Case::new().await;
+    case.bench.world.forge_tag_at(COMPILER, V, &case.cut);
+    let run_key = run::key(COMPILER).unwrap();
+    let old = case.bench.unit().doc_get(&run_key).await.unwrap().unwrap();
+    case.bench
+        .unit()
+        .doc_update(
+            &run_key,
+            json!({
+                "repo": COMPILER,
+                "id": "ask-1",
+                "state": "publishing",
+                "commit": case.cut,
+                "steps": [{ "name": "forge-tag", "state": "open", "at": "20261224T060100Z" }],
+            }),
+            old.revision,
+        )
+        .await
+        .unwrap();
+    std::fs::write(case.bench.file(), "[release.prepare]\nserves = []\n").unwrap();
+    let unit = case.bench.preparer();
+    unit.advance_all().await;
+    let check = unit
+        .checks()
+        .into_iter()
+        .find(|c| c.name == format!("run-{COMPILER}"))
+        .unwrap();
+    assert_eq!(check.fix, None, "{check:?}");
+    assert!(
+        check.detail.contains("could not be checked"),
+        "{}",
+        check.detail
+    );
+    std::fs::write(
+        case.bench.file(),
+        format!("[release.prepare]\nserves = [{COMPILER:?}]\n"),
+    )
+    .unwrap();
+    let Started::No(why) = unit.start(COMPILER, "ask-5", None).await.unwrap() else {
+        panic!("prepare succeeded on unreadable open forge-tag run")
+    };
+    assert!(why.contains("could not be checked"), "{why}");
+    let Started::No(why) = unit
+        .act(&abandon_compiler("end-missing-ver"))
+        .await
+        .unwrap()
+    else {
+        panic!("abandon succeeded when forge holds tag at cut")
+    };
+    assert!(why.contains("already published"), "{why}");
+
+    // 6. Forge outage on a publishing run (`Unknown`): `base` and `renew` give conditional advice
+    //    instead of unconditionally promising `abandon`.
+    let case = Case::new().await;
+    case.bench.world.down(Some("no route"));
+    let unit = case.bench.preparer();
+    let word = Word {
+        id: "base-1",
+        seq: 1,
+        repo: COMPILER,
+        commit: &case.cut,
+        tag: V,
+    };
+    let why = unit.base(&word).await.unwrap().unwrap_err();
+    assert!(why.contains("could not be checked"), "{why}");
+    let renew = Renew {
+        id: "renew-1",
+        repo: COMPILER,
+        row: "1",
+        at: Revision(1),
+    };
+    let why = unit.renew(&renew).await.unwrap().unwrap_err();
+    assert!(why.contains("could not be checked"), "{why}");
+
+    // 7. A cached health warning from a previous published run does NOT hide the recovery command
+    //    of a different, unrelated unreadable run in `status`.
+    let case = Case::new().await;
+    let old = case.bench.unit().doc_get(&run_key).await.unwrap().unwrap();
+    case.bench
+        .unit()
+        .doc_update(
+            &run_key,
+            json!({ "id": "ask-other", "state": "publishing", "version": "2026.12.12" }),
+            old.revision,
+        )
+        .await
+        .unwrap();
+    let stale_check = Check {
+        name: format!("run-{COMPILER}"),
+        level: Level::Warn,
+        detail: format!(
+            "the run of {COMPILER} waits: `serves` of [release.prepare] does not name \
+             {COMPILER}. The release is already published, so it cannot be abandoned: name it \
+             there to finish publication"
+        ),
+        fix: None,
+    };
+    let operator = case.bench.bus.connect("operator");
+    let shown = status::status(&operator, &case.bench.list, &Ok(vec![stale_check]))
+        .await
+        .unwrap_err();
+    let shown = shown.downcast_ref::<WithValue>().unwrap();
+    let rows = shown.value["releases"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["repo"] == COMPILER).unwrap();
+    let run_stop = row["stops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["step"] == "run")
+        .unwrap();
+    assert_eq!(
+        run_stop["command"],
+        format!("hgl-ai release abandon {COMPILER} 2026.12.12")
+    );
+    assert!(
+        run_stop["reason"]
+            .as_str()
+            .unwrap()
+            .contains("If the release is not already published on the forge"),
+        "{run_stop}"
+    );
 }
 
 // --- The plugin --------------------------------------------------------------------------
