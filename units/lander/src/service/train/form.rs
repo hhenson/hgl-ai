@@ -160,7 +160,19 @@ impl Lander {
         refused_visits: &BTreeSet<u64>,
         formation: Formation<'_>,
     ) -> Result<()> {
-        let (lease, order, active, jobs, answers, recheck, mut reviews, build_ids, saved_positions) = {
+        let compile_ahead = s.compile_ahead.get(&lane.repo);
+        let (
+            lease,
+            order,
+            active,
+            jobs,
+            answers,
+            recheck,
+            mut reviews,
+            build_ids,
+            saved_positions,
+            stopped,
+        ) = {
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             (
@@ -184,6 +196,7 @@ impl Lander {
                     .take_while(|p| !p.jobs.is_empty())
                     .map(|p| p.member.clone())
                     .collect::<Vec<_>>(),
+                journal.ahead().stop(compile_ahead).is_some(),
             )
         };
         let pinned_first = if let Formation::Pinned(first) = formation {
@@ -192,8 +205,9 @@ impl Lander {
         } else {
             false
         };
-        let cfg = s.compile_ahead.get(&lane.repo).copied().filter(|_| {
-            jobs.is_empty()
+        let cfg = compile_ahead.copied().filter(|_| {
+            !stopped
+                && jobs.is_empty()
                 && active.as_ref().is_none_or(|g| g.search.is_none())
                 && lane.train.as_ref().is_some_and(|t| t.live.is_some())
         });

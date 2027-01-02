@@ -1392,3 +1392,56 @@ async fn retry_after_successor_finishes(refused: bool) -> Result<()> {
     assert_eq!(j.ahead(), &Book::default());
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_plan_stops_compiling_ahead_until_the_entry_changes() -> Result<()> {
+    // As the builder writes it, and as one wrote it before it had the cause.
+    let bare = json!({"reason":"no test executable producer"});
+    let caused = json!({
+        "reason":"recipe: no test executable producer", "not_run_cause":"invalid-request"
+    });
+    for said in [bare, caused] {
+        let peer = Peer::open().await?;
+        let (mut j, _) = staged_pair(&peer).await?;
+        let builder = peer.memory.connect("builder.lab1");
+        let job = &j.ahead().rows[0].jobs[0];
+        let id = job.build().to_owned();
+        let mut doc = json!({
+            "id":id, "asked":{"request":{"env":{"id":job.id},"body":job.body}},
+            "status":"not-run"
+        });
+        for (key, value) in said.as_object().unwrap() {
+            doc[key] = value.clone();
+        }
+        let key = format!("doc.builder.build.{id}");
+        builder.doc_create(&key, doc).await?;
+        let mut train = Train::default();
+        peer.drive(&mut j, &mut train, false, &BTreeMap::new(), &[])
+            .await?;
+        assert!(train.again && train.alarm.is_none());
+        j.release().await?;
+        peer.clock
+            .advance(seconds(peer.settings.figures.retry_seconds));
+
+        let mut j = peer.take("replacement").await?;
+        let entry = peer.settings.compile_ahead["demo"];
+        let alarm = j.ahead().stop(Some(&entry)).unwrap().alarm();
+        assert!(alarm.contains(&id) && alarm.contains(NO_PRODUCER));
+        for later in [false, true] {
+            peer.step(&mut j, later, &BTreeMap::new(), &[]).await?;
+            assert_eq!(peer.sent("req.builder.run"), 2);
+        }
+        // What was compiled ahead ends, and the stop outlives it.
+        peer.lander
+            .clean_ahead(&mut j, &peer.settings.figures, true)
+            .await?;
+        assert!(j.ahead().rows.is_empty() && j.ahead().stop(Some(&entry)).is_some());
+        assert!(j.ahead().stop(None).is_none());
+        let changed = CompileAhead {
+            at_once: 1,
+            ..entry
+        };
+        assert!(j.ahead().stop(Some(&changed)).is_none());
+    }
+    Ok(())
+}

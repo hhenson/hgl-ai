@@ -22,6 +22,44 @@ struct RecipeRule {
     max_trains: Option<u32>,
 }
 
+/// The contract has whole entries alone. A field that this reader does not know is left out.
+#[derive(Clone, Copy, Deserialize)]
+struct CompileEntry {
+    checks: bool,
+    at_once: usize,
+    length: usize,
+    keep_seconds: u32,
+    timeout_seconds: u32,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Off {
+    Off,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(untagged)]
+enum CompileRule {
+    Off(Off),
+    Entry(CompileEntry),
+}
+
+impl CompileRule {
+    fn entry(self) -> Option<CompileAhead> {
+        match self {
+            Self::Off(Off::Off) => None,
+            Self::Entry(e) => Some(CompileAhead {
+                checks: e.checks,
+                at_once: e.at_once,
+                length: e.length,
+                keep_seconds: e.keep_seconds,
+                timeout_seconds: e.timeout_seconds,
+            }),
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub(super) struct Operating {
@@ -34,6 +72,8 @@ pub(super) struct Operating {
     hold_labels: BTreeMap<String, Vec<String>>,
     write_version_five: BTreeMap<String, bool>,
     train_repositories: BTreeMap<String, bool>,
+    compile_ahead: BTreeMap<String, CompileRule>,
+    write_scoped: Option<bool>,
 }
 
 impl Operating {
@@ -82,6 +122,7 @@ impl Operating {
 
     pub(super) fn effective(&self, mut host: Settings) -> Result<Settings> {
         host.figures = self.figures(host.figures)?;
+        host.write_scoped = self.write_scoped.unwrap_or(host.write_scoped);
         for repo in self.repositories() {
             if let Some(hours) = self.wide.get(repo).and_then(|row| row.hours.as_deref()) {
                 ensure!(
@@ -100,12 +141,23 @@ impl Operating {
                 "invalid hold_labels with effective write_version_five for {repo}"
             );
             ensure!(
-                !host.compile_ahead.contains_key(repo)
-                    || self.train_repositories.get(repo) != Some(&false),
-                "train membership is required by the service compile_ahead entry for {repo}"
+                !self.compiles_ahead(&host, repo) || self.trains(&host, repo),
+                "train membership is required by the compile_ahead entry for {repo}"
             );
         }
         Ok(host)
+    }
+
+    fn compiles_ahead(&self, host: &Settings, repo: &str) -> bool {
+        match self.compile_ahead.get(repo) {
+            Some(rule) => rule.entry().is_some(),
+            None => host.compile_ahead.contains_key(repo),
+        }
+    }
+
+    fn trains(&self, host: &Settings, repo: &str) -> bool {
+        let rule = self.train_repositories.get(repo).copied();
+        rule.unwrap_or_else(|| host.train_repositories.contains(repo))
     }
 
     pub(super) fn repositories(&self) -> BTreeSet<&str> {
@@ -116,6 +168,7 @@ impl Operating {
             .chain(self.hold_labels.keys())
             .chain(self.write_version_five.keys())
             .chain(self.train_repositories.keys())
+            .chain(self.compile_ahead.keys())
             .map(String::as_str)
             .collect()
     }
@@ -159,6 +212,12 @@ impl Operating {
                 settings.train_repositories.remove(repo);
             }
             None => {}
+        }
+        if let Some(rule) = self.compile_ahead.get(repo) {
+            match rule.entry() {
+                Some(entry) => settings.compile_ahead.insert(repo.into(), entry),
+                None => settings.compile_ahead.remove(repo),
+            };
         }
     }
 }

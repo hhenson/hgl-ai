@@ -256,7 +256,7 @@ impl Lander {
             (Some(wait), Some(other)) => Some(beside(&wait, &other)),
             (wait, other) => wait.or(other),
         };
-        self.note(&lane.repo, why);
+        self.note(&lane.repo, lane.with_stop(why));
         let next = self.now() + seconds(wait);
         Some(lane.train_recheck_at.map_or(next, |due| next.min(due)))
     }
@@ -294,6 +294,7 @@ impl Lander {
             Err(_) => !lane.served,
         };
         if followed {
+            lane.ahead_stop = None;
             let file = file?;
             return self.round_followed(lane, &r, &s, &file).await;
         }
@@ -538,7 +539,7 @@ impl Lander {
         lane.stuck = None;
         lane.unread = false;
         lane.gate_records.lock().expect("recorded").clear();
-        let (asks, refusing, stated, pinned_gate) = {
+        let (asks, refusing, stated, pinned_gate, stop) = {
             {
                 let mut slot = r.slot.lock().await;
                 // A changed lease length needs another lease.
@@ -569,12 +570,22 @@ impl Lander {
                 },
                 Err(e) => Err(e),
             };
-            if !unsettled
-                && (!journal.ahead().rows.is_empty() || !journal.ahead().retired.is_empty())
-            {
-                let discard =
-                    journal.queue().asks().is_empty() || !s.compile_ahead.contains_key(&lane.repo);
-                self.clean_ahead(journal, &s.figures, discard).await?;
+            let entry = s.compile_ahead.get(&lane.repo);
+            let stop = journal
+                .ahead()
+                .stop(entry)
+                .map(crate::ahead::Stopped::alarm);
+            if !unsettled {
+                if stop.is_none() && journal.ahead().stopped.is_some() {
+                    let mut book = journal.ahead().clone();
+                    book.stopped = None;
+                    journal.save_ahead(&book).await?;
+                }
+                if !journal.ahead().rows.is_empty() || !journal.ahead().retired.is_empty() {
+                    let discard =
+                        journal.queue().asks().is_empty() || entry.is_none() || stop.is_some();
+                    self.clean_ahead(journal, &s.figures, discard).await?;
+                }
             }
             let queue = journal.queue();
             let word = |a: &LandAsk| Some((a.request.clone(), queue.word(&a.request)?));
@@ -682,7 +693,7 @@ impl Lander {
             }
             let stated = slot.journal.as_ref().and_then(Journal::stated);
             let pinned_gate = slot.journal.as_ref().and_then(Journal::train_gate).cloned();
-            (asks, refusing, stated, pinned_gate)
+            (asks, refusing, stated, pinned_gate, stop)
         };
         // The landing is stated by now, and a drop can be taken meanwhile.
         if let Some(done) = stated.filter(|(merge, _)| lane.mirrored.as_ref() != Some(merge)) {
@@ -698,6 +709,7 @@ impl Lander {
                 }
             }
         }
+        lane.ahead_stop = stop;
         Ok(Prepared {
             asks,
             refusing,
@@ -919,14 +931,14 @@ impl Lander {
         };
         // The asks wait for it, whatever else is wrong. Each round reads on, so this ends.
         if again || lane.unread {
-            self.note(&lane.repo, trouble.clone());
+            self.note(&lane.repo, lane.with_stop(trouble.clone()));
             return (true, trouble);
         }
         // After an error the rest is read at the next look.
         let more = more && trouble.is_none();
         if more {
             // `keep` runs the next round at once and does not say that this one was well.
-            self.note(&lane.repo, None);
+            self.note(&lane.repo, lane.with_stop(None));
         }
         (more, trouble)
     }

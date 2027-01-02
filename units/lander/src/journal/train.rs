@@ -274,6 +274,15 @@ fn reserves(raw: &Value) -> bool {
         || raw["train_sent"]["train_gate"].is_object()
 }
 
+/// Whether compiles are left to end or to release. A stop of compiling ahead alone is none.
+fn owns_compiles(raw: &Value) -> bool {
+    match part::<crate::ahead::Book>(raw, "compile_ahead") {
+        Ok(None) => false,
+        Ok(Some(book)) => !book.rows.is_empty() || !book.retired.is_empty(),
+        Err(_) => true,
+    }
+}
+
 /// [reserves] of a whole dispatch document. One without a mark has to read, its lease too:
 /// without that a damaged one can pass for an empty journal.
 fn reserved(repo: &str, doc: Doc) -> Result<bool> {
@@ -309,7 +318,7 @@ impl Journal {
         let doc = hub.doc_get(&name).await?;
         Ok(doc.is_some_and(|d| {
             reserves(&d.value)
-                || d.value.get("compile_ahead").is_some()
+                || owns_compiles(&d.value)
                 || part::<bool>(&d.value, "train_place").is_err()
         }))
     }

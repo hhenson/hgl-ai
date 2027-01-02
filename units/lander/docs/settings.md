@@ -1,6 +1,31 @@
 ### Settings
 
-`[lander]` in the host's settings file:
+#### Who can change a setting
+
+Live means an operator can change the value through `rules set`. The installer
+writes the service file. Reloading it without a restart still needs an administrator.
+
+| Setting | Access | Reason |
+| --- | --- | --- |
+| `figures.batch` | live | `lander.batch.REPO`, when a new train forms |
+| `figures.review_search_limit` | live | `coordinator.review_search_limit` |
+| `figures.recipe_min_others`, `figures.recipe_max_trains`, `recipe_wait.REPO.*` | live | `lander.recipe_wait.REPO` |
+| `figures.not_ready_seconds`, `figures.repository_rounds`, `figures.train_reads`, `wait_labels` | needs an administrator | no security reason, so a fault (#8823) |
+| all other `figures.*` | live | `lander.figures` |
+| `gate.stop_on_failure`, `wide.*`, `hold_labels` | live | `lander.gate.REPO`, `lander.wide.REPO`, `lander.hold_labels.REPO` |
+| `write_v5` | live | `lander.write_version_five.REPO` |
+| `write_scoped` | live | `lander.write_scoped` |
+| `compile_ahead.REPO.*`, `train_repositories` | live here, needs an administrator until #8188 | `lander.compile_ahead.REPO` and `lander.train_repositories.REPO` are read, but Rules publishes no change of them before it asks this service |
+| `group_proof.REPO` | needs an administrator | read only by the [check of landing rules](check-rules.md) before #8822 |
+| `write_v9_repositories`, `judge_repository` | needs an administrator | have to match the protected settings of the receiver and the builder |
+| `hub.url`, `hub.credential` | needs an administrator | select the trusted hub and service identity at startup |
+| `landing`, `full_name` | needs an administrator | select the trusted destination file and forge identity for risk evidence |
+| `forge.url`, `forge.credential`, `mirror.url`, `mirror.credential` | needs an administrator | control where authenticated Git operations go and which secret they use |
+| `checks` | needs an administrator | selects an executable run with service rights |
+
+#### Service defaults
+
+The following keys belong to `[lander]` in the host's settings file.
 
 | Key | Default | |
 | --- | --- | --- |
@@ -28,7 +53,14 @@
 | `figures.repository_rounds` | 4 | maximum concurrent repository rounds, at least 1. Set in the host file only. Reducing it lets active rounds finish. Idle repositories and those waiting for a lease use no place. |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](gates-ahead.md#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
 | `train_repositories` | [] | opt-in for repository trains with the sole `repository` target and for unit trains with named gate targets, including a single named unit. Unit trains require the coordinated Forge receiver switch described under [shared trains](trains.md#shared-trains-6010) |
-| `group_proof.<repo>` | `full` | `full` or `compile`: the group proof that [the check of landing rules](check-rules.md) takes where no rule sets one. Until #7597 each group still has its full gate, whatever it says |
+| `compile_ahead.REPO.at_once` | 1 | concurrent positions when the [table](trains-compile.md) exists. Without a table or a rule nothing compiles ahead. Zero holds new compiles, and the train waits |
+| `compile_ahead.REPO.length` | 16 | maximum positions, capped by batch |
+| `compile_ahead.REPO.keep_seconds` | 21600 | pack retention, 1 to 86400 |
+| `compile_ahead.REPO.timeout_seconds` | 3600 | deadline for a missing builder or incomplete compile, at least 1 |
+| `compile_ahead.REPO.checks` | false | include built-in checks |
+| `recipe_wait.REPO.min_others` | `figures.recipe_min_others` | repository minimum for passing a recipe edit |
+| `recipe_wait.REPO.max_trains` | `figures.recipe_max_trains` | repository limit on trains passing a recipe edit |
+| `group_proof.<repo>` | `full` | `full` or `compile`: the group proof that [the check of landing rules](check-rules.md) takes where no rule sets one. Until #8822 each group still has its full gate, whatever it says |
 | `judge_repository` | none | exact repository name for which the builder generates the built-in `checks-*` steps itself, aligned with the builder and `[receiver].judge_repository`. Elsewhere `compile_ahead.<repo>.checks` requires those steps in the landed recipe |
 | `figures.train_reads` | 4 | maximum simultaneous pull reads per repository during train formation. Use 1 for serial reads |
 | `figures.batch` | 16 | maximum members in a new train. 0 pauses new shared trains of either kind and drains issued work and prior pushes. Individual gates under way can finish |
@@ -67,7 +99,7 @@
 | `figures.renew_listed_line_chars` | 1024 | characters kept of one line in a private `queue-renew` plan before cutting, at least 256 |
 | `figures.receiver_error_chars` | 100 | characters kept of a forge receiver error in a `queue-renew` diagnostic, at least 1 |
 
-A change acts on the running service. A bad value keeps the last good one. The
+The service reloads the file and keeps the last good settings on error. The
 health check `settings` shows the figures, wide settings, hold and wait labels in force and the length of each held
 lease. `hub` needs a restart. The commands `pending` and `override` read `figures` at each
 run. They have no last good value: with a bad one they go by the defaults and say so.
@@ -94,14 +126,18 @@ The commands read the figures once per invocation where they use them.
   overlay individual fields. `lander.hold_labels.<repo>` replaces the list.
   An empty list requires effective `lander.write_version_five.<repo>` and
   cannot prove `no-hold`. Removing a rule restores inheritance.
+- `lander.compile_ahead.<repo>` is a whole entry, which replaces the table of
+  the file, or `off`. `off` ends what is being [built ahead](trains-compile.md),
+  and the group goes on with one build. An entry needs the train.
+- `lander.write_scoped` replaces the file's switch for the whole service.
 - `lander.write_version_five.<repo>` and `lander.train_repositories.<repo>`
   select how the lander proposes an attempt. The Forge receiver independently
   authorizes the destination, checks unit-train admission and verifies the
   proposed protocol and evidence. Coordinate changes with the receiver and
   the flow-mark rollout. The service also checks inherited settings, including
-  train membership for a local compile-ahead entry. The lander can read
-  published train membership overrides. Publishing a change or removal
-  requires the validating rules writer, which asks this service by
+  train membership for a compile-ahead entry. The lander can read
+  published overrides of train membership and compile ahead. Publishing a
+  change or removal requires the validating rules writer, which asks this service by
   [`req.lander.check-rules.v1`](check-rules.md).
 - `lander.batch.<repo>` still overrides the host's `figures.batch`. A rule of
   zero holds new work while preserving gate membership already saved.
