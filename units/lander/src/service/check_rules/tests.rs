@@ -24,7 +24,16 @@ fn live(defaults: &str) -> Result<(tempfile::TempDir, Live)> {
 
 fn plans(kept: Option<Fault>, group: Option<Fault>) -> Result<Plans, String> {
     let key = ("repository".to_owned(), "linux-x86_64".to_owned());
-    Ok([(key, Faults { kept, group })].into())
+    let checks = None;
+    Ok([(
+        key,
+        Faults {
+            kept,
+            checks,
+            group,
+        },
+    )]
+    .into())
 }
 
 fn unread() -> Result<Plans, String> {
@@ -153,7 +162,14 @@ fn every_fault_of_a_mode_is_told_beside_the_others() -> Result<()> {
         let key = |unit: &str| (unit.to_owned(), "linux-x86_64".to_owned());
         let (kept, group) = (bad(), bad());
         Ok([
-            (key("one"), Faults { kept, group }),
+            (
+                key("one"),
+                Faults {
+                    kept,
+                    group,
+                    ..Faults::default()
+                },
+            ),
             (key("two"), Faults::default()),
         ]
         .into())
@@ -193,14 +209,22 @@ fn a_target_with_unknown_platforms_hides_no_fault_of_another() -> Result<()> {
     let (targets, unknown) = targets(&file, "demo")?;
     assert_eq!(
         targets,
-        [("one".to_owned(), vec!["linux-x86_64".to_owned()])]
+        ["one", "two"].map(|unit| (unit.to_owned(), vec!["linux-x86_64".to_owned()]))
     );
+    // `one` has a good plan. The omission hides no fault of the other platform of `two`.
     let kept = Some(Fault::NoSuites);
-    let one = ("one".to_owned(), "linux-x86_64".to_owned());
+    let key = |unit: &str| (unit.to_owned(), "linux-x86_64".to_owned());
     let all = |_: &str| {
         let mut all = unknown.clone();
         let kept = kept.clone();
-        all.insert(one.clone(), Faults { kept, group: None });
+        all.insert(key("one"), Faults::default());
+        all.insert(
+            key("two"),
+            Faults {
+                kept,
+                ..Faults::default()
+            },
+        );
         Ok(all)
     };
     let request = edit(
@@ -213,7 +237,7 @@ fn a_target_with_unknown_platforms_hides_no_fault_of_another() -> Result<()> {
         row["introduced"],
         json!([
             "Inherited compile_ahead with full proof needs a test executable producer \
-             in the landed plan (one on linux-x86_64)"
+             in the landed plan (two on linux-x86_64)"
         ])
     );
     let why = "unproved platform omission for macos-arm64";
@@ -226,6 +250,50 @@ fn a_target_with_unknown_platforms_hides_no_fault_of_another() -> Result<()> {
             format!("Cannot read the landed plan for the current group_proof compile (two): {why}"),
         ])
     );
+    Ok(())
+}
+
+#[test]
+fn the_checks_of_compiling_ahead_are_compared_apart() -> Result<()> {
+    let entry = |checks: bool| {
+        json!({"lander":{"compile_ahead":{"demo":{
+            "at_once":1,"length":2,"keep_seconds":60,"timeout_seconds":60,"checks":checks,
+        }}}})
+    };
+    let plans = |kept: Option<Fault>| {
+        move |_: &str| {
+            let mut plans = plans(kept.clone(), None)?;
+            for faults in plans.values_mut() {
+                faults.checks = Some(Fault::NoChecks("checks-units".into()));
+            }
+            Ok(plans)
+        }
+    };
+    let why = "compile_ahead with checks needs the steps checks-units in the landed recipe";
+    let suites =
+        "compile_ahead with full proof needs a test executable producer in the landed plan";
+    let on = edit(entry(false), entry(true));
+    let row = &answer(TRAIN, &on, plans(None))?["repositories"][0];
+    assert_eq!(row["introduced"], json!([why]));
+    let row = &answer(TRAIN, &on, plans(Some(Fault::NoSuites)))?["repositories"][0];
+    assert_eq!(row["existing"], json!([suites]));
+    assert_eq!(row["introduced"], json!([why]));
+    let off = edit(entry(true), entry(false));
+    let row = &answer(TRAIN, &off, plans(None))?["repositories"][0];
+    assert_eq!(row["resolved"], json!([why]));
+    assert_eq!(row["introduced"], json!([]));
+    // By the service's own entry.
+    let host = "train_repositories=['demo']\n[lander.compile_ahead.demo]\nchecks=true\n";
+    let removed = edit(entry(false), json!({}));
+    let row = &answer(host, &removed, plans(None))?["repositories"][0];
+    assert_eq!(row["introduced"], json!([format!("Inherited {why}")]));
+    // What is not known at all is told once.
+    let unknown = |_: &str| {
+        let key = ("demo".to_owned(), String::new());
+        Ok([(key, Faults::default().unread("no platforms"))].into())
+    };
+    let row = &answer(TRAIN, &on, unknown)?["repositories"][0];
+    assert_eq!(row["unavailable"].as_array().unwrap().len(), 1, "{row}");
     Ok(())
 }
 

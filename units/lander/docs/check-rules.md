@@ -21,14 +21,18 @@ moves no ref. Only `rules` may ask.
   to be reviewed. Nothing selected may run tests, whatever its `compile`
   key says. A target `repository` whose `tests.toml` has a `[release]` needs all
   this for the nightly's steps too.
+- **Checks.** `checks` of `compile_ahead` asks for the built-in `checks-*` steps.
+  The builder makes them for `hgl-ai` alone. The recipe of any other repository
+  has to have steps with those names.
 
 Example: `demo` compiles ahead and its recipe has only `cargo build`. Setting
 `group_proof.demo` from `compile` to `full` is answered with `introduced`:
 `compile_ahead with full proof needs a test executable producer in the landed plan`.
 
 A plan that is not read within three quarters of the request's time is
-`unavailable`, with the cause. So is a target whose platforms or release plan
-are not known. The other faults of that repository are still told. The whole
+`unavailable`, with the cause. So is a target whose release plan or a file it
+needs cannot be read, and one with a `left_out` platform. Faults of the other
+targets and of the platforms in `verdicts` are still told. The whole
 request is refused where the landing settings cannot be read.
 
 The kit's `compile_command` classifies the commands, selects the steps and pins

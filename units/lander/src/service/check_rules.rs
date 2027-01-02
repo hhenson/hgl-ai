@@ -22,6 +22,8 @@ enum Need {
     Train,
     Flow,
     Plan(String, String),
+    /// The steps that the built-in checks are there.
+    Checks(String, String),
     /// Each plan of the repository, where none could be read.
     Plans,
 }
@@ -37,6 +39,8 @@ struct Side {
     train: bool,
     /// Compiling ahead is on. `true`: by the service's entry.
     ahead: Option<bool>,
+    /// It asks for the built-in checks too.
+    checks: bool,
     /// The group proof is `compile`. `true`: by the service's entry.
     compile: Option<bool>,
     /// The id of a flow row that can land a change there.
@@ -47,11 +51,16 @@ impl Side {
     fn of(rules: &Value, host: &Settings, repo: &str) -> Self {
         let rule = |key: &str| rules["lander"][key].get(repo);
         let train = rule("train_repositories").and_then(Value::as_bool);
+        let inherited = host.compile_ahead.get(repo);
         Self {
             train: train.unwrap_or_else(|| host.train_repositories.contains(repo)),
             ahead: match rule("compile_ahead") {
                 Some(entry) => (entry != "off").then_some(false),
-                None => host.compile_ahead.contains_key(repo).then_some(true),
+                None => inherited.map(|_| true),
+            },
+            checks: match rule("compile_ahead") {
+                Some(entry) => entry["checks"] == true,
+                None => inherited.is_some_and(|entry| entry.checks),
             },
             compile: match rule("group_proof") {
                 Some(proof) => (proof == "compile").then_some(false),
@@ -124,23 +133,35 @@ impl Side {
                     (_, "") => format!(" ({unit})"),
                     _ => format!(" ({unit} on {platform})"),
                 };
-                let need = Need::Plan(unit.clone(), platform.clone());
-                let why = match why {
-                    None => continue,
-                    Some(Fault::Unread(why)) => {
-                        let unread = Finding::Unread(format!("{what}{named}"), why.clone());
-                        found.insert((mode, need), unread);
-                        continue;
-                    }
-                    Some(Fault::NoSuites) => {
-                        format!("{of}needs a test executable producer in the landed plan")
-                    }
-                    Some(Fault::Invalid(why)) => {
-                        format!("{of}needs a valid compile plan in the landed recipe: {why}")
-                    }
-                };
-                let why = format!("{start} {why}{named}");
-                found.insert((mode, need), Finding::Fault(why));
+                let need = |of: fn(String, String) -> Need| of(unit.clone(), platform.clone());
+                let mut needs = vec![(need(Need::Plan), why)];
+                // What makes the whole plan unknown is told once.
+                let unknown = matches!(why, Some(Fault::Unread(_)))
+                    && matches!(faults.checks, Some(Fault::Unread(_)));
+                if mode == Mode::Ahead && self.checks && !unknown {
+                    needs.push((need(Need::Checks), &faults.checks));
+                }
+                for (need, why) in needs {
+                    let why = match why {
+                        None => continue,
+                        Some(Fault::Unread(why)) => {
+                            let unread = Finding::Unread(format!("{what}{named}"), why.clone());
+                            found.insert((mode, need), unread);
+                            continue;
+                        }
+                        Some(Fault::NoSuites) => {
+                            format!("{of}needs a test executable producer in the landed plan")
+                        }
+                        Some(Fault::NoChecks(names)) => {
+                            format!("with checks needs the steps {names} in the landed recipe")
+                        }
+                        Some(Fault::Invalid(why)) => {
+                            format!("{of}needs a valid compile plan in the landed recipe: {why}")
+                        }
+                    };
+                    let why = format!("{start} {why}{named}");
+                    found.insert((mode, need), Finding::Fault(why));
+                }
             }
         }
         found
@@ -318,7 +339,8 @@ impl Lander {
 type Targets = Vec<(String, Vec<String>)>;
 
 /// The targets of the landing settings with their platforms, and apart from them each one
-/// whose platforms are not known, so that it hides no fault of another.
+/// whose platforms are not all known. It hides no fault of another, nor of the platforms
+/// that its row does list.
 fn targets(file: &Value, repo: &str) -> Result<(Targets, Plans)> {
     let rows = plan::rows(file, repo).as_object();
     let rows = rows
@@ -332,6 +354,8 @@ fn targets(file: &Value, repo: &str) -> Result<(Targets, Plans)> {
                 let why = redact(&format!("{e:#}"));
                 let faults = Faults::default().unread(&why);
                 unknown.insert((unit.clone(), String::new()), faults);
+                let listed = serde_json::from_value(rows[unit]["verdicts"].clone());
+                targets.extend(listed.ok().map(|listed: Vec<_>| (unit.clone(), listed)));
             }
         }
     }

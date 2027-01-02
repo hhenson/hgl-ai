@@ -31,6 +31,14 @@ pub const RELEASE: &str = "release";
 /// The targets that no directory under `units/` has the name of.
 const RESERVED: [&str; 3] = [REPOSITORY, KIT, CONTRACTS];
 
+/// The quick steps of a kept compilation that are no steps of a recipe.
+pub(crate) const BUILT_IN_CHECKS: [&str; 4] = [
+    "checks-change",
+    "checks-contracts",
+    "checks-units",
+    "checks-literals",
+];
+
 /// Whether this is a directory under `units/`, which alone can be deployed.
 pub fn is_unit(target: &str) -> bool {
     !RESERVED.contains(&target)

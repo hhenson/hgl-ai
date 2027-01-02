@@ -23,12 +23,7 @@ impl RecipePlan {
         let mut builds = Vec::new();
         let mut rows = Vec::new();
         if checks {
-            for name in [
-                "checks-change",
-                "checks-contracts",
-                "checks-units",
-                "checks-literals",
-            ] {
+            for name in plan::BUILT_IN_CHECKS {
                 quick.push(name.to_owned());
                 builds.push(json!({"name":name}));
             }

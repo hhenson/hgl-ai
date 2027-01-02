@@ -10,8 +10,12 @@ async fn refs(ws: &GitWorkspace) -> Result<String> {
 
 /// `main` with this recipe.
 async fn lands(ws: &GitWorkspace, recipe: &str) -> Result<()> {
+    lands_at(ws, "recipe.toml", recipe).await
+}
+
+async fn lands_at(ws: &GitWorkspace, path: &str, text: &str) -> Result<()> {
     let main = ws.resolve_commit(MAIN).await?;
-    let next = with_text(ws, &main, "recipe.toml", recipe).await?;
+    let next = with_text(ws, &main, path, text).await?;
     ws.run_checked(&["update-ref", MAIN, &next], None, None)
         .await?;
     Ok(())
@@ -25,6 +29,42 @@ async fn check(fleet: &Fleet, current: Value, proposed: Value) -> Result<Value> 
     let value = reply.value.unwrap();
     assert_eq!(value["scope"], json!(["demo"]));
     Ok(value["repositories"][0].clone())
+}
+
+/// A file that is too large to be read is unknown for the target that runs it alone.
+#[tokio::test]
+async fn an_unreadable_file_hides_no_fault_of_another_target() -> Result<()> {
+    let rig = change("", None, &["src/b"]).await?;
+    let ws = rig.primary.clone();
+    lands(&ws, BUILD).await?;
+    for unit in ["one", "two"] {
+        lands_at(&ws, &format!("units/{unit}/unit.toml"), "").await?;
+        let large = "#".repeat((1 << 20) + 1);
+        lands_at(&ws, &format!("units/{unit}/pack.sh"), &large).await?;
+    }
+    let pack = "repo='demo'\n[[step]]\nname='compile'\nrun='sh pack.sh'\nparser='cargo'\n";
+    lands_at(&ws, "units/one/recipe.toml", pack).await?;
+    lands_at(&ws, "units/two/recipe.toml", BUILD).await?;
+    let rows = "[github.gate.demo.units]\none={verdicts=['linux-x86_64']}\n\
+                two={verdicts=['linux-x86_64']}\n";
+    let (fleet, _hub) = set_up(rig, rows, Work::Pass).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let entry =
+        json!({"at_once":1,"length":2,"keep_seconds":60,"timeout_seconds":60,"checks":false});
+    let proposed = json!({"lander":{
+        "compile_ahead":{"demo":entry},"train_repositories":{"demo":true},
+    }});
+    let row = check(&fleet, json!({}), proposed).await?;
+    let why = "compile_ahead with full proof needs a test executable producer in the landed \
+               plan (two on linux-x86_64)";
+    assert_eq!(row["introduced"], json!([why]), "{row}");
+    let unknown = row["unavailable"].as_array().unwrap();
+    assert_eq!(unknown.len(), 1, "{row}");
+    let start = "Cannot read the landed plan for the compile_ahead entry (one on linux-x86_64): \
+                 pack.sh: ";
+    assert!(unknown[0].as_str().unwrap().starts_with(start), "{row}");
+    running.stop().await?;
+    Ok(())
 }
 
 #[tokio::test]

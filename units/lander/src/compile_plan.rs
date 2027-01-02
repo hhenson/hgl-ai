@@ -4,6 +4,7 @@
 use crate::{
     git::GitWorkspace,
     plan::{self, CONTRACTS, KIT, REPOSITORY},
+    redact::redact,
 };
 use anyhow::Result;
 use hgl_ai_kit::{
@@ -16,11 +17,17 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The one script of the kit's list that is read here.
 const PACK: &str = "pack.sh";
 
+/// The one repository for which the builder makes the built-in checks itself
+/// (units/builder/src/unit.rs). Elsewhere it takes them for steps of the recipe.
+const HOME: &str = "hgl-ai";
+
 /// Why one target cannot be compiled on one platform. `None`: it can.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Faults {
     /// Ahead of a full gate, whose test programs are kept, with its quick steps.
     pub kept: Option<Fault>,
+    /// What the built-in checks need beside that, where they are asked for.
+    pub checks: Option<Fault>,
     /// As the whole proof of a group.
     pub group: Option<Fault>,
 }
@@ -28,7 +35,7 @@ pub(crate) struct Faults {
 impl Faults {
     /// Each use without a known fault is unknown.
     pub fn unread(mut self, why: &str) -> Self {
-        for fault in [&mut self.kept, &mut self.group] {
+        for fault in [&mut self.kept, &mut self.checks, &mut self.group] {
             fault.get_or_insert_with(|| Fault::Unread(why.into()));
         }
         self
@@ -39,18 +46,29 @@ impl Faults {
 pub(crate) enum Fault {
     /// Steps were selected, and none makes test programs.
     NoSuites,
+    /// No step here has the name of these built-in checks.
+    NoChecks(String),
     Invalid(String),
     /// It is not known.
     Unread(String),
 }
 
+/// The first of these faults, but one that is known before one that is not.
+fn first(faults: impl IntoIterator<Item = Option<Fault>>) -> Option<Fault> {
+    let faults = faults.into_iter().flatten();
+    faults.min_by_key(|fault| matches!(fault, Fault::Unread(_)))
+}
+
 /// By target and platform. The platform is empty where the target's are not known.
 pub(crate) type Plans = BTreeMap<(String, String), Faults>;
 
+/// A file on `main`. `None`: there is none. An error says why it cannot be read.
+type Text = Result<Option<String>, String>;
+
 /// The files on `main` that the plan of one target follows from.
 struct Files<'a> {
-    recipe: Option<&'a str>,
-    pack: Option<&'a str>,
+    recipe: &'a Text,
+    pack: &'a Text,
     /// Of [REPOSITORY]: a release cut of it goes by the nightly's steps. An error says
     /// why that is not known.
     release: Result<bool, &'static str>,
@@ -61,6 +79,8 @@ struct Files<'a> {
 struct Target<'a> {
     unit: &'a str,
     platform: &'a str,
+    /// The builder makes the built-in checks itself.
+    home: bool,
 }
 
 /// A step that runs here for the trigger.
@@ -160,14 +180,9 @@ fn running<'a>(recipe: &'a Value, platform: &str, trigger: &str) -> Result<Vec<S
     Ok(steps)
 }
 
-/// The steps of a compilation by the kit, with the script that one of them runs checked.
-/// `quick`: also the quick steps of a kept compilation, with all they need.
-fn select(
-    steps: &[Step<'_>],
-    quick: bool,
-    pack: Option<&str>,
-    unit: &str,
-) -> Result<Vec<Selected>, String> {
+/// The steps of a compilation by the kit. `quick`: also the quick steps of a kept
+/// compilation, with all they need.
+fn select(steps: &[Step<'_>], quick: bool, unit: &str) -> Result<Vec<Selected>, Fault> {
     let given = steps.iter().map(|step| compile_command::Step {
         unit,
         name: step.name,
@@ -194,26 +209,37 @@ fn select(
             needs: &asked,
         });
     }
-    let mut selected = compile_command::select(&given).map_err(|why| why.to_string())?;
+    let mut selected =
+        compile_command::select(&given).map_err(|why| Fault::Invalid(why.to_string()))?;
     selected.retain(|one| one.index < steps.len());
+    Ok(selected)
+}
+
+/// What is wrong with the script that one of the selected steps runs.
+fn check_script(steps: &[Step<'_>], selected: &[Selected], pack: &Text) -> Result<(), Fault> {
+    let invalid = |why: &str| Err(Fault::Invalid(why.into()));
     let mut scripts = selected
         .iter()
         .filter_map(|one| Some((&steps[one.index], one.command.script.as_ref()?)));
     let Some((step, script)) = scripts.next() else {
-        return Ok(selected);
+        return Ok(());
     };
     if scripts.next().is_some() {
-        return Err("two steps run a reviewed script".into());
+        return invalid("two steps run a reviewed script");
     }
     if script.path() != PACK {
-        return Err(format!("{} is not read by this lander", script.path()));
+        let why = format!("{} is not read by this lander", script.path());
+        return Err(Fault::Unread(why));
     }
-    let text = pack.ok_or("pack.sh is missing")?;
+    let text = match pack {
+        Ok(Some(text)) => text,
+        Ok(None) => return invalid("pack.sh is missing"),
+        Err(why) => return Err(Fault::Unread(format!("pack.sh: {why}"))),
+    };
     script
         .check(text.as_bytes())
-        .map_err(|why| why.to_string())?;
-    check_archive(step.name, text)?;
-    Ok(selected)
+        .map_err(|why| Fault::Invalid(why.to_string()))?;
+    check_archive(step.name, text).map_err(|why| Fault::Invalid(why.into()))
 }
 
 /// The release takes the archive of a `pack.sh` from the directory of the step `compile`.
@@ -228,9 +254,12 @@ fn faults(files: &Files<'_>, target: Target<'_>) -> Faults {
     let both = |why: &str| Faults {
         kept: Some(Fault::Invalid(why.into())),
         group: Some(Fault::Invalid(why.into())),
+        ..Faults::default()
     };
-    let Some(recipe) = files.recipe else {
-        return both("recipe.toml is missing");
+    let recipe = match files.recipe {
+        Ok(Some(recipe)) => recipe,
+        Ok(None) => return both("recipe.toml is missing"),
+        Err(why) => return Faults::default().unread(&format!("recipe.toml: {why}")),
     };
     let Ok(recipe) = toml::from_str::<Value>(recipe) else {
         return both("recipe.toml cannot be read");
@@ -254,19 +283,32 @@ fn faults(files: &Files<'_>, target: Target<'_>) -> Faults {
             let step = &steps[one.index];
             one.command.kind == Kind::Suites && (step.mark.is_some() || step.cargo)
         };
-        let kept = match select(&steps, true, files.pack, target.unit) {
-            Err(why) => Some(Fault::Invalid(why)),
-            Ok(selected) if !selected.iter().any(programs) => Some(Fault::NoSuites),
-            Ok(_) => None,
+        let kept = match select(&steps, true, target.unit) {
+            Err(why) => Some(why),
+            Ok(selected) => {
+                let script = check_script(&steps, &selected, files.pack).err();
+                let suites = selected.iter().any(programs);
+                first([script, (!suites).then_some(Fault::NoSuites)])
+            }
         };
-        let group = select(&steps, false, files.pack, target.unit);
-        found.kept = found.kept.or(kept);
-        found.group = found.group.or(group.err().map(Fault::Invalid));
+        let group = select(&steps, false, target.unit)
+            .and_then(|selected| check_script(&steps, &selected, files.pack));
+        found.kept = first([found.kept, kept]);
+        found.checks = found.checks.or_else(|| no_checks(&steps, target));
+        found.group = first([found.group, group.err()]);
     }
     match files.release {
         Ok(_) => found,
         Err(why) => found.unread(why),
     }
+}
+
+/// A step of the recipe with such a name is a quick step like any other.
+fn no_checks(steps: &[Step<'_>], target: Target<'_>) -> Option<Fault> {
+    let is_step = |name: &&str| steps.iter().any(|step| step.name == *name);
+    let missing = plan::BUILT_IN_CHECKS.iter().copied();
+    let missing: Vec<_> = missing.filter(|name| !is_step(name)).collect();
+    (!target.home && !missing.is_empty()).then(|| Fault::NoChecks(missing.join(", ")))
 }
 
 /// Where the builder takes a target's `pack.sh` from, also where its recipe is a reviewed
@@ -294,7 +336,7 @@ pub(crate) async fn read(
         names.push(format!("{main}:{dir}recipe.toml"));
         names.push(format!("{main}:{}", pack_path(unit)));
     }
-    let texts = ws.texts(&names).await?;
+    let texts = texts(ws, &names).await;
     let mut found = Plans::new();
     for ((unit, platforms), [recipe, pack]) in targets.iter().zip(texts.as_chunks::<2>().0) {
         let release = if unit == REPOSITORY {
@@ -306,17 +348,35 @@ pub(crate) async fn read(
             Ok(false)
         };
         let files = Files {
-            recipe: recipe.as_deref(),
-            pack: pack.as_deref(),
+            recipe,
+            pack,
             release,
         };
         for platform in platforms {
-            let target = Target { unit, platform };
+            let target = Target {
+                unit,
+                platform,
+                home: repo == HOME,
+            };
             let key = (unit.clone(), platform.clone());
             found.insert(key, faults(&files, target));
         }
     }
     Ok(found)
+}
+
+/// The text of each of these files, so that one that cannot be read spoils no other.
+async fn texts(ws: &GitWorkspace, names: &[String]) -> Vec<Text> {
+    if let Ok(texts) = ws.texts(names).await {
+        return texts.into_iter().map(Ok).collect();
+    }
+    let mut texts = Vec::new();
+    for name in names {
+        let text = ws.texts(std::slice::from_ref(name)).await;
+        let text = text.map(|mut text| text.pop().flatten());
+        texts.push(text.map_err(|e| redact(&format!("{e:#}"))));
+    }
+    texts
 }
 
 /// Whether the root `tests.toml` plans release cuts.
@@ -338,19 +398,33 @@ mod tests {
         Target {
             unit,
             platform: LINUX,
+            home: false,
         }
     }
 
-    fn files<'a>(recipe: &'a str, pack: Option<&'a str>) -> Files<'a> {
+    fn text(text: &str) -> Text {
+        Ok(Some(text.into()))
+    }
+
+    fn files<'a>(recipe: &'a Text, pack: &'a Text) -> Files<'a> {
         Files {
-            recipe: Some(recipe),
+            recipe,
             pack,
             release: Ok(false),
         }
     }
 
+    /// Without the built-in checks, which have a test of their own.
+    fn with(recipe: &str, pack: &Text, unit: &str) -> Faults {
+        let found = faults(&files(&text(recipe), pack), target(unit));
+        Faults {
+            checks: None,
+            ..found
+        }
+    }
+
     fn of(recipe: &str) -> Faults {
-        faults(&files(recipe, None), target(REPOSITORY))
+        with(recipe, &Ok(None), REPOSITORY)
     }
 
     fn invalid(why: &str) -> Option<Fault> {
@@ -452,8 +526,8 @@ mod tests {
             assert_eq!(found == Faults::default(), runs, "{more}");
         }
         // A release cut goes by the nightly's steps, so those have to do as well.
-        let recipe = format!("{suites}on=['pull-request']\n");
-        let mut files = files(&recipe, None);
+        let recipe = text(&format!("{suites}on=['pull-request']\n"));
+        let mut files = files(&recipe, &Ok(None));
         files.release = Ok(true);
         let found = faults(&files, target(REPOSITORY));
         assert_eq!(found.kept, Some(Fault::NoSuites));
@@ -510,8 +584,8 @@ mod tests {
     fn an_unreadable_release_plan_hides_no_fault_of_the_recipe() {
         assert_eq!(has_release(None), Ok(false));
         assert_eq!(has_release(Some("[release]\n")), Ok(true));
-        let recipe = "[[step]]\nname='build'\nrun='cargo build'\n";
-        let mut files = files(recipe, None);
+        let recipe = text("[[step]]\nname='build'\nrun='cargo build'\n");
+        let mut files = files(&recipe, &Ok(None));
         files.release = has_release(Some("["));
         let found = faults(&files, target(REPOSITORY));
         assert_eq!(found.kept, Some(Fault::NoSuites));
@@ -522,7 +596,9 @@ mod tests {
     #[test]
     fn a_pack_script_counts_only_as_it_was_reviewed() {
         let recipe = "[[step]]\nname='compile'\nrun='sh pack.sh'\nparser='cargo'\n";
-        let of = |recipe: &str, pack, unit| faults(&files(recipe, pack), target(unit)).group;
+        let of = |recipe: &str, pack: Option<&str>, unit| {
+            with(recipe, &Ok(pack.map(String::from)), unit).group
+        };
         let script = include_str!("../pack.sh");
         let own = Some(script);
         assert_eq!(of(recipe, own, "lander"), None);
@@ -551,7 +627,51 @@ mod tests {
     #[test]
     fn the_landed_recipe_of_this_unit_can_compile_ahead() {
         let recipe = include_str!("../recipe.toml");
-        let files = files(recipe, Some(include_str!("../pack.sh")));
-        assert_eq!(faults(&files, target("lander")), Faults::default());
+        let pack = text(include_str!("../pack.sh"));
+        assert_eq!(with(recipe, &pack, "lander"), Faults::default());
+    }
+
+    #[test]
+    fn an_unreadable_file_hides_no_fault_that_does_not_need_it() {
+        let unread = |why: &str| Some(Fault::Unread(why.into()));
+        let away: Text = Err("too large".into());
+        let found = faults(&files(&away, &away), target("demo"));
+        let why = unread("recipe.toml: too large");
+        let all = [&found.kept, &found.checks, &found.group];
+        assert_eq!(all, [&why; 3]);
+        // Nothing runs the script here.
+        let suites = "[[step]]\nname='x'\nrun='sh x.sh'\ncompile='suites'\n";
+        assert_eq!(with(suites, &away, "demo"), Faults::default());
+        let pack = "[[step]]\nname='compile'\nrun='sh pack.sh'\n";
+        let why = unread("pack.sh: too large");
+        let found = with(&format!("{pack}parser='cargo'\n"), &away, "demo");
+        assert_eq!((&found.kept, &found.group), (&why, &why));
+        let found = with(&format!("{pack}compile='build'\n"), &away, "demo");
+        assert_eq!((found.kept, found.group), (Some(Fault::NoSuites), why));
+    }
+
+    #[test]
+    fn the_built_in_checks_need_steps_where_the_builder_makes_none() {
+        let suites = "[[step]]\nname='x'\nrun='sh x.sh'\ncompile='suites'\n";
+        let checks = |recipe: &str, home| {
+            let target = Target {
+                home,
+                ..target(REPOSITORY)
+            };
+            let found = faults(&files(&text(recipe), &Ok(None)), target);
+            assert_eq!((found.kept, found.group), (None, None));
+            found.checks
+        };
+        let all = plan::BUILT_IN_CHECKS.join(", ");
+        assert_eq!(checks(suites, false), Some(Fault::NoChecks(all)));
+        assert_eq!(checks(suites, true), None);
+        let mut recipe = suites.to_owned();
+        for name in plan::BUILT_IN_CHECKS {
+            recipe += &format!("[[step]]\nname='{name}'\nrun='sh {name}.sh'\ncompile='check'\n");
+        }
+        assert_eq!(checks(&recipe, false), None);
+        // The last of them does not run for a gate.
+        let one = Some(Fault::NoChecks("checks-literals".into()));
+        assert_eq!(checks(&format!("{recipe}on=['nightly']\n"), false), one);
     }
 }

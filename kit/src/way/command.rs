@@ -125,10 +125,11 @@ impl Order {
             State::Done => "done",
             State::Accepted => "accepted, its record follows",
         };
-        Ok(Done::new(
-            value,
-            format!("{way} {message} {state} ({id})\n"),
-        ))
+        let mut text = format!("{way} {message} {state} ({id})\n");
+        for what in reply.set_aside().unwrap_or_default() {
+            text += &format!("  set aside: {}\n", what.replace(char::is_control, " "));
+        }
+        Ok(Done::new(value, text))
     }
 }
 
@@ -223,6 +224,24 @@ mod tests {
     }
 
     #[test]
+    fn a_reason_or_an_id_named_as_a_global_flag_is_kept() {
+        for way in WAYS {
+            for flag in ["--json", "--request", "--host-file"] {
+                let words = [way, "m-1", "--reason", "restore", "--id", flag];
+                let (order, json) = routed(&words);
+                assert_eq!(order.id.as_deref(), Some(flag));
+                assert!(!json);
+                let (order, json) = routed(&[&words[..], &["--json"]].concat());
+                assert_eq!(order.id.as_deref(), Some(flag));
+                assert!(json);
+                let (order, json) = routed(&[way, "m-1", "--reason", flag, "--json"]);
+                assert_eq!(order.body()["reason"], flag);
+                assert!(json);
+            }
+        }
+    }
+
+    #[test]
     fn global_flags_cannot_move_another_message_into_the_order() {
         for way in WAYS {
             let words = [way, "--json", "--thread", "--json", "--reason", "restore"];
@@ -278,6 +297,13 @@ mod tests {
                 "o-3",
                 Reply::refused("busy"),
                 "skip m-1 refused: busy (o-3)",
+            ),
+            // Asked again. There is no record to read here: the reply alone tells it.
+            (
+                300,
+                "o-4",
+                Reply::value(json!({"set_aside": ["hold of\nd-1", "ask q-1"]})).repeated(),
+                "skip m-1 done (o-4)\n  set aside: hold of d-1\n  set aside: ask q-1\n",
             ),
         ] {
             let order = parse("demo", &["skip", "m-1", "--reason", "r", "--id", id]).unwrap();
