@@ -2379,6 +2379,28 @@ mod tests {
         rec
     }
 
+    fn signed_order_json(
+        id: &str,
+        host: &str,
+        unit: &str,
+        version: &str,
+        prior: &str,
+        build: &str,
+    ) -> Value {
+        json!({
+            "order": {
+                "id": id,
+                "unit": unit,
+                "host": host,
+                "version": version,
+                "prior": prior,
+                "build": build
+            },
+            "signer": "U1",
+            "signature": "00"
+        })
+    }
+
     fn flight_json(
         id: &str,
         host: &str,
@@ -2388,18 +2410,7 @@ mod tests {
         build: &str,
     ) -> Value {
         json!({
-            "signed": {
-                "order": {
-                    "id": id,
-                    "unit": unit,
-                    "host": host,
-                    "version": version,
-                    "prior": prior,
-                    "build": build
-                },
-                "signer": "U1",
-                "signature": "00"
-            },
+            "signed": signed_order_json(id, host, unit, version, prior, build),
             "prior_build": B_OLD,
             "platform": "linux-x86_64",
             "without": [],
@@ -2421,18 +2432,7 @@ mod tests {
             "unit": unit,
             "version": version,
             "prior": prior,
-            "signed": {
-                "order": {
-                    "id": id,
-                    "unit": unit,
-                    "host": host,
-                    "version": version,
-                    "prior": prior,
-                    "build": build
-                },
-                "signer": "U1",
-                "signature": "00"
-            },
+            "signed": signed_order_json(id, host, unit, version, prior, build),
             "force": null,
             "builds": {},
             "since": AT
@@ -2441,6 +2441,92 @@ mod tests {
             ask["awaits"] = json!(a);
         }
         ask
+    }
+
+    fn hc(
+        installed: Option<&str>,
+        wanted: Option<&str>,
+        state: RollState,
+        reason: Option<&str>,
+        way: Option<&str>,
+        order: Option<&str>,
+    ) -> HostConclusion {
+        HostConclusion {
+            installed: installed.map(str::to_owned),
+            wanted: wanted.map(str::to_owned),
+            state,
+            reason: reason.map(str::to_owned),
+            way: way.map(str::to_owned),
+            order: order.map(str::to_owned),
+        }
+    }
+
+    fn uc(
+        unit: &str,
+        wanted: Option<&str>,
+        state: RollState,
+        reason: Option<&str>,
+        way: Option<&str>,
+        order: Option<&str>,
+        hosts: impl IntoIterator<Item = (&'static str, HostConclusion)>,
+    ) -> UnitConclusion {
+        UnitConclusion {
+            unit: unit.into(),
+            at: AT.into(),
+            wanted: wanted.map(str::to_owned),
+            state,
+            reason: reason.map(str::to_owned),
+            way: way.map(str::to_owned),
+            order: order.map(str::to_owned),
+            hosts: hosts.into_iter().map(|(h, c)| (h.to_owned(), c)).collect(),
+        }
+    }
+
+    fn hc_rolled(v: &str) -> HostConclusion {
+        hc(Some(v), Some(v), RollState::Rolled, None, None, None)
+    }
+
+    fn hc_waiting(inst: &str, want: &str) -> HostConclusion {
+        hc(Some(inst), Some(want), RollState::Waiting, None, None, None)
+    }
+
+    fn hc_stalled(inst: &str, want: &str, why: &str) -> HostConclusion {
+        hc(
+            Some(inst),
+            Some(want),
+            RollState::Stalled,
+            Some(why),
+            None,
+            None,
+        )
+    }
+
+    fn uc_stalled(
+        unit: &str,
+        want: &str,
+        why: &str,
+        hosts: impl IntoIterator<Item = (&'static str, HostConclusion)>,
+    ) -> UnitConclusion {
+        uc(
+            unit,
+            Some(want),
+            RollState::Stalled,
+            Some(why),
+            None,
+            None,
+            hosts,
+        )
+    }
+
+    fn hc_blocked(inst: &str, want: &str, why: &str, way: &str, order: &str) -> HostConclusion {
+        hc(
+            Some(inst),
+            Some(want),
+            RollState::Blocked,
+            Some(why),
+            Some(way),
+            Some(order),
+        )
     }
 
     fn words(args: &[&str]) -> Vec<String> {
@@ -2616,99 +2702,62 @@ mod tests {
         put_doc(&deploy, "doc.deploy.host.host-b", host_b).await;
 
         for doc in [
-            UnitConclusion {
-                unit: "builder".into(),
-                at: AT.into(),
-                wanted: Some(V_A.into()),
-                state: RollState::Rolled,
-                reason: None,
-                way: None,
-                order: None,
-                hosts: Map::from([
-                    (
-                        "host-a".into(),
-                        HostConclusion {
-                            installed: Some(V_A.into()),
-                            wanted: Some(V_A.into()),
-                            state: RollState::Rolled,
-                            reason: None,
-                            way: None,
-                            order: None,
-                        },
+            uc(
+                "builder",
+                Some(V_A),
+                RollState::Rolled,
+                None,
+                None,
+                None,
+                [("host-a", hc_rolled(V_A)), ("host-b", hc_rolled(V_A))],
+            ),
+            uc(
+                "deploy",
+                Some(V_2),
+                RollState::Rolling,
+                None,
+                None,
+                Some("f1"),
+                [(
+                    "host-a",
+                    hc(
+                        Some(V_1),
+                        Some(V_2),
+                        RollState::Rolling,
+                        None,
+                        None,
+                        Some("f1"),
                     ),
-                    (
-                        "host-b".into(),
-                        HostConclusion {
-                            installed: Some(V_A.into()),
-                            wanted: Some(V_A.into()),
-                            state: RollState::Rolled,
-                            reason: None,
-                            way: None,
-                            order: None,
-                        },
+                )],
+            ),
+            uc(
+                "tester",
+                Some(V_4),
+                RollState::Stalled,
+                Some("waiting for artifact"),
+                Some(&recover_way),
+                None,
+                [(
+                    "host-a",
+                    hc(
+                        Some(V_3),
+                        Some(V_4),
+                        RollState::Stalled,
+                        Some("waiting for artifact"),
+                        Some(&recover_way),
+                        None,
                     ),
-                ]),
-            },
-            UnitConclusion {
-                unit: "deploy".into(),
-                at: AT.into(),
-                wanted: Some(V_2.into()),
-                state: RollState::Rolling,
-                reason: None,
-                way: None,
-                order: Some("f1".into()),
-                hosts: Map::from([(
-                    "host-a".into(),
-                    HostConclusion {
-                        installed: Some(V_1.into()),
-                        wanted: Some(V_2.into()),
-                        state: RollState::Rolling,
-                        reason: None,
-                        way: None,
-                        order: Some("f1".into()),
-                    },
-                )]),
-            },
-            UnitConclusion {
-                unit: "tester".into(),
-                at: AT.into(),
-                wanted: Some(V_4.into()),
-                state: RollState::Stalled,
-                reason: Some("waiting for artifact".into()),
-                way: Some(recover_way.clone()),
-                order: None,
-                hosts: Map::from([(
-                    "host-a".into(),
-                    HostConclusion {
-                        installed: Some(V_3.into()),
-                        wanted: Some(V_4.into()),
-                        state: RollState::Stalled,
-                        reason: Some("waiting for artifact".into()),
-                        way: Some(recover_way),
-                        order: None,
-                    },
-                )]),
-            },
-            UnitConclusion {
-                unit: "bridge".into(),
-                at: AT.into(),
-                wanted: Some(V_B.into()),
-                state: RollState::Rolled,
-                reason: None,
-                way: None,
-                order: None,
-                hosts: Map::from([(
-                    "host-b".into(),
-                    HostConclusion {
-                        installed: Some(V_B.into()),
-                        wanted: Some(V_B.into()),
-                        state: RollState::Rolled,
-                        reason: None,
-                        way: None,
-                        order: None,
-                    },
-                )]),
-            },
+                )],
+            ),
+            uc(
+                "bridge",
+                Some(V_B),
+                RollState::Rolled,
+                None,
+                None,
+                None,
+                [("host-b", hc_rolled(V_B))],
+            ),
         ] {
             put_unit_doc(&deploy, &doc).await;
         }
@@ -3306,26 +3355,25 @@ mod tests {
         });
         update_doc(&deploy, SET, set_val, set_doc.revision).await;
         let bridge_doc = get_doc(&deploy, "doc.deploy.unit.bridge").await;
-        let waiting_bridge = UnitConclusion {
-            unit: "bridge".into(),
-            at: AT.into(),
-            wanted: Some(V_3.into()),
-            state: RollState::Waiting,
-            reason: Some("waiting for deploy on host-a".into()),
-            way: None,
-            order: None,
-            hosts: Map::from([(
-                "host-b".into(),
-                HostConclusion {
-                    installed: Some(V_B.into()),
-                    wanted: Some(V_3.into()),
-                    state: RollState::Waiting,
-                    reason: Some("waiting for deploy on host-a".into()),
-                    way: None,
-                    order: None,
-                },
-            )]),
-        };
+        let waiting_bridge = uc(
+            "bridge",
+            Some(V_3),
+            RollState::Waiting,
+            Some("waiting for deploy on host-a"),
+            None,
+            None,
+            [(
+                "host-b",
+                hc(
+                    Some(V_B),
+                    Some(V_3),
+                    RollState::Waiting,
+                    Some("waiting for deploy on host-a"),
+                    None,
+                    None,
+                ),
+            )],
+        );
         update_doc(
             &deploy,
             "doc.deploy.unit.bridge",
@@ -3486,140 +3534,73 @@ mod tests {
         });
         put_doc(&deploy, "doc.deploy.host.host-b", host_b).await;
 
-        // builder: blocked on host-a (ended order + pin way), healthy rolling on host-b.
-        put_unit_doc(
-            &deploy,
-            &UnitConclusion {
-                unit: "builder".into(),
-                at: AT.into(),
-                wanted: Some(V_2.into()),
-                state: RollState::Blocked,
-                reason: Some("rollback pin refused".into()),
-                way: Some(pin_way.into()),
-                order: Some("f-other".into()),
-                hosts: Map::from([
+        for doc in [
+            // builder: blocked on host-a (ended order + pin way), healthy rolling on host-b.
+            uc(
+                "builder",
+                Some(V_2),
+                RollState::Blocked,
+                Some("rollback pin refused"),
+                Some(pin_way),
+                Some("f-other"),
+                [
                     (
-                        "host-a".into(),
-                        HostConclusion {
-                            installed: Some(V_1.into()),
-                            wanted: Some(V_2.into()),
-                            state: RollState::Blocked,
-                            reason: Some("rollback pin refused".into()),
-                            way: Some(pin_way.into()),
-                            order: Some("f-pin".into()),
-                        },
+                        "host-a",
+                        hc_blocked(V_1, V_2, "rollback pin refused", pin_way, "f-pin"),
                     ),
                     (
-                        "host-b".into(),
-                        HostConclusion {
-                            installed: Some(V_1.into()),
-                            wanted: Some(V_2.into()),
-                            state: RollState::Rolling,
-                            reason: None,
-                            way: None,
-                            order: Some("f-other".into()),
-                        },
+                        "host-b",
+                        hc(
+                            Some(V_1),
+                            Some(V_2),
+                            RollState::Rolling,
+                            None,
+                            None,
+                            Some("f-other"),
+                        ),
                     ),
-                ]),
-            },
-        )
-        .await;
-
-        // deploy: blocked on missing host-gone (no doc.deploy.host.host-gone).
-        put_unit_doc(
-            &deploy,
-            &UnitConclusion {
-                unit: "deploy".into(),
-                at: AT.into(),
-                wanted: Some(V_2.into()),
-                state: RollState::Blocked,
-                reason: Some("host-gone does not report".into()),
-                way: Some(end_way.into()),
-                order: Some("f-blk".into()),
-                hosts: Map::from([(
-                    "host-gone".into(),
-                    HostConclusion {
-                        installed: Some(V_1.into()),
-                        wanted: Some(V_2.into()),
-                        state: RollState::Blocked,
-                        reason: Some("host-gone does not report".into()),
-                        way: Some(end_way.into()),
-                        order: Some("f-blk".into()),
-                    },
-                )]),
-            },
-        )
-        .await;
-
-        // bridge: only readable host-a is rolled, yet aggregate is blocked by unreadable host-bad
-        // (conclusion.rs:1488-1510).
-        put_unit_doc(
-            &deploy,
-            &UnitConclusion {
-                unit: "bridge".into(),
-                at: AT.into(),
-                wanted: Some(V_2.into()),
-                state: RollState::Blocked,
-                reason: Some("unreadable host reports for host-bad".into()),
-                way: None,
-                order: None,
-                hosts: Map::from([(
-                    "host-a".into(),
-                    HostConclusion {
-                        installed: Some(V_2.into()),
-                        wanted: Some(V_2.into()),
-                        state: RollState::Rolled,
-                        reason: None,
-                        way: None,
-                        order: None,
-                    },
-                )]),
-            },
-        )
-        .await;
-
-        // tester: hosted unit whose published way is carried at the unit level alone
-        // (conclusion.rs:857).
-        put_unit_doc(
-            &deploy,
-            &UnitConclusion {
-                unit: "tester".into(),
-                at: AT.into(),
-                wanted: Some(V_3.into()),
-                state: RollState::Stalled,
-                reason: Some("run failed".into()),
-                way: Some(fallback_way.clone()),
-                order: None,
-                hosts: Map::from([(
-                    "host-a".into(),
-                    HostConclusion {
-                        installed: Some(V_1.into()),
-                        wanted: Some(V_3.into()),
-                        state: RollState::Stalled,
-                        reason: Some("run failed".into()),
-                        way: None,
-                        order: None,
-                    },
-                )]),
-            },
-        )
-        .await;
-
-        // watcher: unhosted waiting unit with no reason (conclusion.rs:815).
-        put_unit_doc(
-            &deploy,
-            &UnitConclusion {
-                unit: "watcher".into(),
-                at: AT.into(),
-                wanted: None,
-                state: RollState::Waiting,
-                reason: None,
-                way: None,
-                order: None,
-                hosts: Map::new(),
-            },
-        )
-        .await;
+                ],
+            ),
+            // deploy: blocked on missing host-gone (no doc.deploy.host.host-gone).
+            uc(
+                "deploy",
+                Some(V_2),
+                RollState::Blocked,
+                Some("host-gone does not report"),
+                Some(end_way),
+                Some("f-blk"),
+                [(
+                    "host-gone",
+                    hc_blocked(V_1, V_2, "host-gone does not report", end_way, "f-blk"),
+                )],
+            ),
+            // bridge: only readable host-a is rolled, yet aggregate is blocked by unreadable
+            // host-bad (conclusion.rs:1488-1510).
+            uc(
+                "bridge",
+                Some(V_2),
+                RollState::Blocked,
+                Some("unreadable host reports for host-bad"),
+                None,
+                None,
+                [("host-a", hc_rolled(V_2))],
+            ),
+            // tester: hosted unit whose published way is carried at the unit level alone
+            // (conclusion.rs:857).
+            uc(
+                "tester",
+                Some(V_3),
+                RollState::Stalled,
+                Some("run failed"),
+                Some(&fallback_way),
+                None,
+                [("host-a", hc_stalled(V_1, V_3, "run failed"))],
+            ),
+            // watcher: unhosted waiting unit with no reason (conclusion.rs:815).
+            uc("watcher", None, RollState::Waiting, None, None, None, []),
+        ] {
+            put_unit_doc(&deploy, &doc).await;
+        }
 
         let client = hub.connect("operator");
 
@@ -3845,198 +3826,63 @@ mod tests {
         put_doc(&deploy, "doc.deploy.host.host-b", host_b).await;
 
         for doc in [
-            UnitConclusion {
-                unit: "builder".into(),
-                at: AT.into(),
-                wanted: Some(V_A.into()),
-                state: RollState::Stalled,
-                reason: Some("waiting for host-a".into()),
-                way: None,
-                order: None,
-                hosts: Map::from([
-                    (
-                        "host-a".into(),
-                        HostConclusion {
-                            installed: Some(V_A.into()),
-                            wanted: Some(V_A.into()),
-                            state: RollState::Stalled,
-                            reason: Some("waiting for host-a".into()),
-                            way: None,
-                            order: None,
-                        },
-                    ),
-                    (
-                        "host-b".into(),
-                        HostConclusion {
-                            installed: Some(V_A.into()),
-                            wanted: Some(V_A.into()),
-                            state: RollState::Rolled,
-                            reason: None,
-                            way: None,
-                            order: None,
-                        },
-                    ),
-                ]),
-            },
-            UnitConclusion {
-                unit: "deploy".into(),
-                at: AT.into(),
-                wanted: Some(V_2.into()),
-                state: RollState::Stalled,
-                reason: Some(cancel_msg.into()),
-                way: None,
-                order: None,
-                hosts: Map::from([
-                    (
-                        "host-a".into(),
-                        HostConclusion {
-                            installed: Some(V_1.into()),
-                            wanted: Some(V_2.into()),
-                            state: RollState::Stalled,
-                            reason: Some(cancel_msg.into()),
-                            way: None,
-                            order: None,
-                        },
-                    ),
-                    (
-                        "host-b".into(),
-                        HostConclusion {
-                            installed: Some(V_1.into()),
-                            wanted: Some(V_2.into()),
-                            state: RollState::Waiting,
-                            reason: None,
-                            way: None,
-                            order: None,
-                        },
-                    ),
-                ]),
-            },
-            UnitConclusion {
-                unit: "tester".into(),
-                at: AT.into(),
-                wanted: Some(V_B.into()),
-                state: RollState::Waiting,
-                reason: None,
-                way: None,
-                order: None,
-                hosts: Map::from([(
-                    "host-a".into(),
-                    HostConclusion {
-                        installed: Some(V_A.into()),
-                        wanted: Some(V_B.into()),
-                        state: RollState::Waiting,
-                        reason: None,
-                        way: None,
-                        order: None,
-                    },
-                )]),
-            },
-            UnitConclusion {
-                unit: "proofunit".into(),
-                at: AT.into(),
-                wanted: Some(V_A.into()),
-                state: RollState::Stalled,
-                reason: Some("missing verdict".into()),
-                way: None,
-                order: None,
-                hosts: Map::from([(
-                    "host-a".into(),
-                    HostConclusion {
-                        installed: Some(V_A.into()),
-                        wanted: Some(V_A.into()),
-                        state: RollState::Stalled,
-                        reason: Some("missing verdict".into()),
-                        way: None,
-                        order: None,
-                    },
-                )]),
-            },
-            UnitConclusion {
-                unit: "epsilon".into(),
-                at: AT.into(),
-                wanted: Some(V_3.into()),
-                state: RollState::Stalled,
-                reason: Some("missing verdict".into()),
-                way: None,
-                order: None,
-                hosts: Map::from([(
-                    "host-a".into(),
-                    HostConclusion {
-                        installed: Some(V_1.into()),
-                        wanted: Some(V_3.into()),
-                        state: RollState::Stalled,
-                        reason: Some("missing verdict".into()),
-                        way: None,
-                        order: None,
-                    },
-                )]),
-            },
-            UnitConclusion {
-                unit: "signedunit".into(),
-                at: AT.into(),
-                wanted: Some(V_A.into()),
-                state: RollState::Stalled,
-                reason: Some("signed wait".into()),
-                way: None,
-                order: None,
-                hosts: Map::from([
-                    (
-                        "host-a".into(),
-                        HostConclusion {
-                            installed: Some(V_A.into()),
-                            wanted: Some(V_B.into()),
-                            state: RollState::Stalled,
-                            reason: Some("signed wait".into()),
-                            way: None,
-                            order: None,
-                        },
-                    ),
-                    (
-                        "host-b".into(),
-                        HostConclusion {
-                            installed: Some(V_A.into()),
-                            wanted: Some(V_B.into()),
-                            state: RollState::Stalled,
-                            reason: Some("signed wait".into()),
-                            way: None,
-                            order: None,
-                        },
-                    ),
-                ]),
-            },
-            UnitConclusion {
-                unit: "samehost".into(),
-                at: AT.into(),
-                wanted: Some(V_B.into()),
-                state: RollState::Stalled,
-                reason: Some("stall on same ver".into()),
-                way: None,
-                order: None,
-                hosts: Map::from([
-                    (
-                        "host-a".into(),
-                        HostConclusion {
-                            installed: Some(V_B.into()),
-                            wanted: Some(V_B.into()),
-                            state: RollState::Stalled,
-                            reason: Some("stall on same ver".into()),
-                            way: None,
-                            order: None,
-                        },
-                    ),
-                    (
-                        "host-b".into(),
-                        HostConclusion {
-                            installed: Some(V_A.into()),
-                            wanted: Some(V_A.into()),
-                            state: RollState::Rolled,
-                            reason: None,
-                            way: None,
-                            order: None,
-                        },
-                    ),
-                ]),
-            },
+            uc_stalled(
+                "builder",
+                V_A,
+                "waiting for host-a",
+                [
+                    ("host-a", hc_stalled(V_A, V_A, "waiting for host-a")),
+                    ("host-b", hc_rolled(V_A)),
+                ],
+            ),
+            uc_stalled(
+                "deploy",
+                V_2,
+                cancel_msg,
+                [
+                    ("host-a", hc_stalled(V_1, V_2, cancel_msg)),
+                    ("host-b", hc_waiting(V_1, V_2)),
+                ],
+            ),
+            uc(
+                "tester",
+                Some(V_B),
+                RollState::Waiting,
+                None,
+                None,
+                None,
+                [("host-a", hc_waiting(V_A, V_B))],
+            ),
+            uc_stalled(
+                "proofunit",
+                V_A,
+                "missing verdict",
+                [("host-a", hc_stalled(V_A, V_A, "missing verdict"))],
+            ),
+            uc_stalled(
+                "epsilon",
+                V_3,
+                "missing verdict",
+                [("host-a", hc_stalled(V_1, V_3, "missing verdict"))],
+            ),
+            uc_stalled(
+                "signedunit",
+                V_A,
+                "signed wait",
+                [
+                    ("host-a", hc_stalled(V_A, V_B, "signed wait")),
+                    ("host-b", hc_stalled(V_A, V_B, "signed wait")),
+                ],
+            ),
+            uc_stalled(
+                "samehost",
+                V_B,
+                "stall on same ver",
+                [
+                    ("host-a", hc_stalled(V_B, V_B, "stall on same ver")),
+                    ("host-b", hc_rolled(V_A)),
+                ],
+            ),
         ] {
             put_unit_doc(&deploy, &doc).await;
         }
@@ -4127,39 +3973,15 @@ mod tests {
         }
         put_unit_doc(
             &deploy,
-            &UnitConclusion {
-                unit: "builder".into(),
-                at: AT.into(),
-                wanted: Some(V_A.into()),
-                state: RollState::Stalled,
-                reason: Some("signed build held".into()),
-                way: None,
-                order: None,
-                hosts: Map::from([
-                    (
-                        "host-a".into(),
-                        HostConclusion {
-                            installed: Some(V_A.into()),
-                            wanted: Some(V_A.into()),
-                            state: RollState::Stalled,
-                            reason: Some("signed build held".into()),
-                            way: None,
-                            order: None,
-                        },
-                    ),
-                    (
-                        "host-b".into(),
-                        HostConclusion {
-                            installed: Some(V_A.into()),
-                            wanted: Some(V_A.into()),
-                            state: RollState::Rolled,
-                            reason: None,
-                            way: None,
-                            order: None,
-                        },
-                    ),
-                ]),
-            },
+            &uc_stalled(
+                "builder",
+                V_A,
+                "signed build held",
+                [
+                    ("host-a", hc_stalled(V_A, V_A, "signed build held")),
+                    ("host-b", hc_rolled(V_A)),
+                ],
+            ),
         )
         .await;
 
@@ -4310,56 +4132,34 @@ mod tests {
         )
         .await;
 
-        let rolled_host = HostConclusion {
-            installed: Some(V_A.into()),
-            wanted: Some(V_A.into()),
-            state: RollState::Rolled,
-            reason: None,
-            way: None,
-            order: None,
-        };
+        let rolled_host = hc_rolled(V_A);
         put_unit_doc(
             &deploy,
-            &UnitConclusion {
-                unit: "builder".into(),
-                at: AT.into(),
-                wanted: Some(V_A.into()),
-                state: RollState::Rolled,
-                reason: None,
-                way: None,
-                order: None,
-                hosts: Map::from([
-                    ("host-ok".into(), rolled_host.clone()),
-                    ("host-miss".into(), rolled_host.clone()),
-                    ("host-behind".into(), rolled_host.clone()),
-                    ("host-blocked".into(), rolled_host.clone()),
-                    ("host-refused".into(), rolled_host),
-                ]),
-            },
+            &uc(
+                "builder",
+                Some(V_A),
+                RollState::Rolled,
+                None,
+                None,
+                None,
+                [
+                    ("host-ok", rolled_host.clone()),
+                    ("host-miss", rolled_host.clone()),
+                    ("host-behind", rolled_host.clone()),
+                    ("host-blocked", rolled_host.clone()),
+                    ("host-refused", rolled_host),
+                ],
+            ),
         )
         .await;
         put_unit_doc(
             &deploy,
-            &UnitConclusion {
-                unit: "tester".into(),
-                at: AT.into(),
-                wanted: Some(V_2.into()),
-                state: RollState::Stalled,
-                reason: Some("roll behind".into()),
-                way: None,
-                order: None,
-                hosts: Map::from([(
-                    "host-behind".into(),
-                    HostConclusion {
-                        installed: Some(V_1.into()),
-                        wanted: Some(V_2.into()),
-                        state: RollState::Stalled,
-                        reason: Some("roll behind".into()),
-                        way: None,
-                        order: None,
-                    },
-                )]),
-            },
+            &uc_stalled(
+                "tester",
+                V_2,
+                "roll behind",
+                [("host-behind", hc_stalled(V_1, V_2, "roll behind"))],
+            ),
         )
         .await;
         put_doc(
