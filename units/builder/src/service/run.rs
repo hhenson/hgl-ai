@@ -171,6 +171,7 @@ impl Worker {
         Ok(Some(serde_json::from_value(leader)?))
     }
 
+    #[cfg(test)]
     pub(super) async fn ready_gate(
         &self,
         h: &dyn Hub,
