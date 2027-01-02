@@ -77,6 +77,30 @@ fn names(steps: &[plan::Step]) -> Vec<&str> {
     steps.iter().map(|s| s.name.as_str()).collect()
 }
 
+#[test]
+fn nightly_steps_have_only_nightly_prerequisites() {
+    let recipe: Value = toml::from_str(include_str!("../tests.toml")).unwrap();
+    let steps = recipe["step"].as_array().unwrap();
+    let nightly = |step: &Value| {
+        step["on"]
+            .as_array()
+            .is_some_and(|on| on.iter().any(|trigger| trigger == "nightly"))
+    };
+    for step in steps.iter().filter(|step| nightly(step)) {
+        for need in step["needs"].as_array().into_iter().flatten() {
+            let Some(name) = need.as_str().and_then(|need| need.strip_prefix("step:")) else {
+                continue;
+            };
+            let prerequisite = steps.iter().find(|step| step["name"] == name).unwrap();
+            assert!(
+                nightly(prerequisite),
+                "{} needs {name}, which nightly does not select",
+                step["name"]
+            );
+        }
+    }
+}
+
 /// By the installed file, `None` where there is none: the level of the check, and its words.
 #[test]
 fn the_installed_list_has_to_be_the_units_own() {

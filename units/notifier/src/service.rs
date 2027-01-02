@@ -22,7 +22,7 @@ use serde_json::{Value, json, to_value};
 use crate::{
     digest,
     gate_speed::{self, Speed},
-    item::{Asked, Item, ItemState, PREFIX, QUESTION, Row, Said, item_asked, rows, shown},
+    item::{Asked, Item, ItemState, PREFIX, QUESTION, Row, Said, item_asked, rows},
     place, release, report, schema,
     sender::{Channels, Queue, Sender},
     settings::{Live, Settings, Tuning},
@@ -209,7 +209,7 @@ async fn restore(
                 }
                 let mut drop_reminder = false;
                 let mut defer_reminder = false;
-                let mut reconciled_detail = None;
+                let mut reconciled_title = None;
                 if let Some(s) = &item.stall {
                     // Verify each reminder against its OWN `StallRef` (target, `named_ids`, and
                     // matching fields) so a newer gate report or ledger eviction never mixes two
@@ -229,6 +229,7 @@ async fn restore(
                         stall::StateCheck::Resolved => drop_reminder = true,
                         stall::StateCheck::Active {
                             detail,
+                            suffix,
                             live_fields,
                         } => {
                             let still = match &urgent {
@@ -238,7 +239,7 @@ async fn restore(
                                 None => true,
                             };
                             if still {
-                                reconciled_detail = detail;
+                                reconciled_title = detail.map(|d| (d, suffix));
                             } else {
                                 drop_reminder = true;
                             }
@@ -280,9 +281,10 @@ async fn restore(
                         Err(e) => return Err(e),
                     }
                 } else {
-                    if let Some(detail) = reconciled_detail {
-                        let want = shown(
-                            &format!("stall still open: {detail}"),
+                    if let Some((detail, suffix)) = reconciled_title {
+                        let want = stall::reminder_title(
+                            &detail,
+                            suffix.as_deref(),
                             settings.tuning.title_chars as usize,
                         );
                         if item.title != want {
@@ -415,7 +417,7 @@ impl Notify {
                 let Some(s) = item.stall.as_ref() else {
                     break;
                 };
-                let (drop_it, defer_it, live_detail, refresh) = match scope {
+                let (drop_it, defer_it, live_title, refresh) = match scope {
                     Reconcile::DropKey(k) => {
                         if s.key != k {
                             break;
@@ -425,6 +427,7 @@ impl Notify {
                     Reconcile::RefreshKey {
                         key,
                         detail,
+                        suffix,
                         obs_id,
                         obs_seq,
                         snap,
@@ -436,7 +439,7 @@ impl Notify {
                         (
                             false,
                             None,
-                            Some(detail.to_owned()),
+                            Some((detail.to_owned(), suffix.map(str::to_owned))),
                             Some((obs_id, obs_seq, snap, rows_ref)),
                         )
                     }
@@ -456,11 +459,17 @@ impl Notify {
                             stall::StateCheck::Resolved => (true, None, None, None),
                             stall::StateCheck::Active {
                                 detail,
+                                suffix,
                                 live_fields,
                             } => {
                                 let still =
                                     stall::is_ref_still_urgent(hub, s, rows, &live_fields).await?;
-                                (!still, Some(false), still.then_some(detail).flatten(), None)
+                                (
+                                    !still,
+                                    Some(false),
+                                    still.then(|| detail.map(|d| (d, suffix))).flatten(),
+                                    None,
+                                )
                             }
                             stall::StateCheck::Uncertain => {
                                 let empty = BTreeMap::new();
@@ -494,9 +503,10 @@ impl Notify {
                         self.queue.set_deferred(&name, true);
                     }
                     let mut changed = false;
-                    if let Some(detail) = live_detail {
-                        let want = shown(
-                            &format!("stall still open: {detail}"),
+                    if let Some((detail, suffix)) = live_title {
+                        let want = stall::reminder_title(
+                            &detail,
+                            suffix.as_deref(),
                             settings.tuning.title_chars as usize,
                         );
                         if item.title != want {
@@ -591,7 +601,7 @@ impl Notify {
             Err(why) => return Handled::Stuck(why),
         };
         let at = msg.accepted_at().unwrap_or(now);
-        let mut due: Vec<(String, stall::ActiveStall, Option<String>)> = Vec::new();
+        let mut due: Vec<(String, stall::ActiveStall, Option<String>, Option<String>)> = Vec::new();
         let mut resolved: BTreeSet<String> = BTreeSet::new();
         for (k, entry) in &ledger.active {
             match stall::check_state(hub, entry, &rules).await {
@@ -600,6 +610,7 @@ impl Notify {
                 }
                 Ok(stall::StateCheck::Active {
                     detail,
+                    suffix,
                     live_fields,
                 }) => {
                     match stall::is_still_urgent(hub, entry, &rows, &live_fields).await {
@@ -612,7 +623,7 @@ impl Notify {
                     }
                     let name = format!("{PREFIX}{}", entry.last_item);
                     if !self.queue.is_held(&name, now) && at >= entry.next_push {
-                        due.push((k.clone(), entry.clone(), detail));
+                        due.push((k.clone(), entry.clone(), detail, suffix));
                     }
                 }
                 Ok(stall::StateCheck::Uncertain) => {
@@ -650,15 +661,22 @@ impl Notify {
             return Handled::Done;
         }
         let mut pushed: BTreeMap<String, String> = BTreeMap::new();
-        for (key, entry, detail) in &due {
+        for (key, entry, detail, suffix) in &due {
             if let Some((existing_id, queued_ids)) = live_queued.get(key)
                 && queued_ids == &entry.named_ids
             {
                 pushed.insert(key.clone(), existing_id.clone());
                 continue;
             }
-            let item =
-                Item::stall_reminder(&msg.env.id, key, entry, detail.as_deref(), &settings, now);
+            let item = Item::stall_reminder(
+                &msg.env.id,
+                key,
+                entry,
+                detail.as_deref(),
+                suffix.as_deref(),
+                &settings,
+                now,
+            );
             let item_id = item.id.clone();
             if let Err(e) = self.tell_item(hub, item, None, now).await {
                 return Handled::Stuck(e.to_string());
@@ -1070,6 +1088,7 @@ impl Unit for Notify {
                 }
             } else if !pushed && !stall::state_target(&msg.body).is_gate() {
                 let summary = stall::summary_for(msg, settings.tuning.title_chars as usize);
+                let suffix = stall::suffix_for(&msg.body);
                 let snap = stall::extract_fields(&msg.body, &rows);
                 let rows_ref = match stall::persist_rows(hub, snap.packed_rows.as_deref()).await {
                     Ok(r) => r,
@@ -1078,6 +1097,7 @@ impl Unit for Notify {
                 let scope = Reconcile::RefreshKey {
                     key,
                     detail: &summary,
+                    suffix: suffix.as_deref(),
                     obs_id: &msg.env.id,
                     obs_seq: msg.place.seq,
                     snap: &snap,
@@ -1127,6 +1147,7 @@ enum Reconcile<'a> {
     RefreshKey {
         key: &'a str,
         detail: &'a str,
+        suffix: Option<&'a str>,
         obs_id: &'a str,
         obs_seq: u64,
         snap: &'a stall::FieldSnapshot,
