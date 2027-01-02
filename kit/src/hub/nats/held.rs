@@ -89,6 +89,10 @@ trait Bucket: Send {
     async fn pull(&mut self) -> Result<(Vec<Given>, End)>;
     /// The last message under the prefix, from the hub's store.
     async fn last(&mut self) -> Result<Option<At>>;
+    /// What a list that changed under the read says: the hub answered, but no read was whole.
+    fn changing(&self, why: &str) -> HubError {
+        self.unended(why)
+    }
     /// What a read that could not end says: the caller asks again.
     fn unended(&self, why: &str) -> HubError;
 }
@@ -467,7 +471,7 @@ impl<B: Bucket> Following<B> {
                 End::Full => beyond += 1,
             }
             if beyond > REOPENS {
-                return Err(self.bucket.unended("it is written faster than it is read"));
+                return Err(self.bucket.changing("it is written faster than it is read"));
             }
         }
     }
@@ -530,7 +534,7 @@ impl<B: Bucket> Source for Following<B> {
                 return Ok(());
             }
         }
-        Err(self.bucket.unended("no read of it was whole"))
+        Err(self.bucket.changing("no read of it was whole"))
     }
 }
 
@@ -681,6 +685,16 @@ impl Bucket for Kept {
             .last_for_subject(&self.stream, &self.filter)
             .await?
             .map(|m| (m.sequence, m.time)))
+    }
+
+    fn changing(&self, why: &str) -> HubError {
+        HubError::Changing {
+            url: self.conn.url.clone(),
+            reason: format!(
+                "reading {}: the list changed while it was read: {why}",
+                self.filter
+            ),
+        }
     }
 
     fn unended(&self, why: &str) -> HubError {

@@ -14,6 +14,8 @@ pub(crate) enum Fault {
     Lost,
     /// The hub rejects the call.
     Invalid,
+    /// The hub answered, but the list changed while it was read.
+    Changing,
     /// A listing ends after its first name, and the caller is not told.
     Short,
 }
@@ -131,6 +133,12 @@ impl Faulty {
         }
         if matches!(fault, Fault::Lost) {
             done.await?;
+        }
+        if matches!(fault, Fault::Changing) {
+            return Err(HubError::Changing {
+                url: "faulty".into(),
+                reason: format!("{call} {name}: the list changed while it was read"),
+            });
         }
         if matches!(fault, Fault::Invalid) {
             return Err(HubError::Invalid(format!("{call} {name}")));

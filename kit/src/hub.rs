@@ -1372,6 +1372,8 @@ pub enum HubError {
     /// (`expected == 0`: the key already exists).
     #[error("{}", conflict_text(key, *expected))]
     Conflict { key: String, expected: u64 },
+    #[error("hub answered at {url}: {reason}")]
+    Changing { url: String, reason: String },
     #[error("no responder for {0}")]
     NoRoute(String),
     #[error("{0}")]

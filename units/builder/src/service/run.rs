@@ -176,6 +176,16 @@ impl Worker {
         h: &dyn Hub,
         r: &Value,
     ) -> Result<Option<(Summary, Value)>> {
+        let history = self.history(h).await?;
+        self.ready_gate_with_history(h, r, &history).await
+    }
+
+    async fn ready_gate_with_history(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        history: &hgl_ai_kit::HeldDocs,
+    ) -> Result<Option<(Summary, Value)>> {
         let b = asked_body(&r["asked"]);
         // A request without a key needs no program: reading the installed one can fail.
         if self
@@ -185,7 +195,6 @@ impl Worker {
         {
             return Ok(None);
         }
-        let history = self.history(h).await?;
         let rows = history.values().map(|doc| &doc.value);
         let landed = self.landed_checks(rows.clone());
         let (lane, repo) = (self.lane.clone(), field(r, "repo")?.to_owned());
@@ -451,6 +460,7 @@ impl Worker {
         // Only a build that has begun: a queued one stays for the next builder.
         let stop = cancel.clone();
         let _ending = self.ending.hook(move || stop.cancel());
+        let history = self.history_for(h.as_ref(), &mut Row::of(&mut d)).await?;
         let r = &mut d.value;
         let b = asked_body(&r["asked"]);
         if !ready::allows(
@@ -480,7 +490,9 @@ impl Worker {
         if r["purpose"] == "gate"
             && r["replaces"].is_null()
             && r["compile_only"].is_null()
-            && let Some((summary, proof)) = self.ready_gate(h.as_ref(), r).await?
+            && let Some((summary, proof)) = self
+                .ready_gate_with_history(h.as_ref(), r, &history)
+                .await?
         {
             r["fingerprint"] = proof["fingerprint"].clone();
             r["work_key"] = proof["work_key"].clone();
@@ -492,7 +504,6 @@ impl Worker {
             return self.complete(h.as_ref(), d, summary, cancel).await;
         }
         // Until preparation identifies the recipe, use the history across recipes.
-        let history = self.history(h.as_ref()).await?;
         let rows = || history.values().map(|doc| &doc.value);
         deadline::usual(progress::median(rows(), r, false));
         let choose_main = r["purpose"] == "ready"

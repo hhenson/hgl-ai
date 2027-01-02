@@ -450,6 +450,45 @@ impl Worker {
     /// reads only the records written since the last look, and none one by one. The first look,
     /// and one that cannot go on in the same bucket, reads them all in one stream. A change
     /// copies the map while a caller still has the last one.
+    async fn history_for(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<hgl_ai_kit::HeldDocs> {
+        const WAIT: &str = "the hub answered, but its list of builds changed while it was read; waiting to read it again";
+        loop {
+            let read = async {
+                let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
+                Ok::<_, anyhow::Error>(held.newest().await?)
+            }
+            .await;
+            match read {
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<HubError>(),
+                        Some(HubError::Changing { .. })
+                    ) =>
+                {
+                    tracing::warn!(%error, "build history changed while it was read; waiting to retry");
+                    self.state(h, row, |r| {
+                        deadline::progress(h, r, "read: build history");
+                        r["reason"] = WAIT.into();
+                    })
+                    .await;
+                    self.result_pause(h).await;
+                }
+                result => {
+                    if result.is_ok() {
+                        self.state(h, row, |r| {
+                            if r["reason"] == WAIT {
+                                r.as_object_mut().unwrap().remove("reason");
+                                deadline::clear(r);
+                            }
+                        })
+                        .await;
+                    }
+                    return result;
+                }
+            }
+        }
+    }
+
     async fn history(&self, h: &dyn Hub) -> Result<hgl_ai_kit::HeldDocs> {
         let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
         Ok(held.newest().await?)
@@ -510,12 +549,10 @@ impl Worker {
             }
         }
     }
-
     async fn pause_submission(&self, h: &dyn Hub, id: &str, error: &anyhow::Error) {
         tracing::warn!(%id, %error, "retrying build submission");
         self.result_pause(h).await;
     }
-
     async fn submit(&self, h: Bus, mut r: Value) -> Result<Reply> {
         let id = field(&r, "id")?.to_owned();
         let mut creation = Creation::New;
@@ -528,7 +565,6 @@ impl Worker {
             }
         }
     }
-
     async fn submit_once(&self, h: &Bus, r: &mut Value, creation: &mut Creation) -> Result<Reply> {
         let hub = h.as_ref();
         let saved = if *creation == Creation::Uncertain {
@@ -681,7 +717,6 @@ impl Worker {
         }
     }
 }
-
 impl Worker {
     async fn request(&self, h: Bus, m: &Message) -> Result<Reply> {
         self.check_identity(h.as_ref())?;
@@ -757,6 +792,7 @@ impl Worker {
             }
             "req.builder.artifact" => match self.replies.taken(h.as_ref(), m) {
                 Some(gone) => Ok(gone),
+
                 None => self.read(h.as_ref(), m).await,
             },
             "req.builder.program" => match self.replies.taken(h.as_ref(), m) {

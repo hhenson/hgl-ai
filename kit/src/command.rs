@@ -55,7 +55,9 @@ pub fn exit_code_for(e: &anyhow::Error) -> i32 {
     if e.downcast_ref::<NotReady>().is_some() {
         return EXIT_NOT_READY;
     }
-    if let Some(HubError::Unreachable { .. }) = e.downcast_ref::<HubError>() {
+    if let Some(HubError::Unreachable { .. } | HubError::Changing { .. }) =
+        e.downcast_ref::<HubError>()
+    {
         return EXIT_UNREACHABLE;
     }
     EXIT_FAIL
