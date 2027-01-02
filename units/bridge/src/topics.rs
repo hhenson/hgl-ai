@@ -858,7 +858,9 @@ impl SeatRt {
             .flatten();
         let mine = [self.cfg.name.as_str(), name];
         let reads = claims.as_ref().filter(|_| !work::closes(&msg));
-        if reads.is_some_and(|tree| trees.others(tree, &mine) != bound::Tree::Free) {
+        if reads.is_some_and(|tree| {
+            trees.others(tree, &mine) != bound::Tree::Free || !bus.bound.holders.known(tree, &topic)
+        }) {
             return Ok(Taken::Waits);
         }
         let topics = own["topics"].clone();

@@ -761,6 +761,8 @@ async fn a_program_of_the_old_tester_outlasts_the_start_of_the_next() {
 async fn a_stop_keeps_the_lock_until_the_takeover_has_ended() {
     use crate::exec::record::{Container, Record, Records};
     use crate::lock::FileLock;
+    use futures::StreamExt;
+    use tokio::sync::Notify;
 
     let e = Examples::new();
     let p = Player::new(&e.roots()).unwrap();
@@ -777,23 +779,38 @@ async fn a_stop_keeps_the_lock_until_the_takeover_has_ended() {
     });
     drop(left.unwrap());
     // As the cap does until it exits.
-    let cap = records.dir().join(format!("{nonce}.cap"));
-    let cap = FileLock::try_lock(&cap).unwrap().unwrap();
+    let cap_path = records.dir().join(format!("{nonce}.cap"));
+    let cap = FileLock::try_lock(&cap_path).unwrap().unwrap();
 
     let cfg = json!({"host":"test-a","root":dir.path()});
     let cfg = serde_json::from_value(cfg).unwrap();
     let (signal, signals) = futures::channel::mpsc::unbounded();
-    let served = crate::cli::serve(
-        p.connect("tester"),
-        crate::exec::own::running().unwrap(),
-        cfg,
-        signals,
-    );
+    let (waiting, taken) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (waits, takes) = (waiting.clone(), taken.clone());
+    let program = crate::exec::own::running().unwrap();
+    // The lane of `serve`, whose takeover tells that it waits for the cap.
+    let lane = move |cfg| {
+        let mut lane = Lane::of_service(cfg, program)?;
+        lane.launcher.pause = Some(Arc::new(move || {
+            waits.notify_one();
+            drop(FileLock::lock(&cap_path).unwrap());
+        }));
+        Ok(lane)
+    };
+    let signals = signals.inspect(move |()| takes.notify_one());
+    let served = crate::cli::serve_lane(p.connect("tester"), cfg, signals, lane);
     tokio::pin!(served);
-    // The first poll begins the takeover, and the second one takes the stop.
-    assert!(futures::poll!(&mut served).is_pending());
+    tokio::select! {
+        done = &mut served => panic!("ended before the cap: {:?}", done.map(|d| d.value)),
+        () = waiting.notified() => {}
+    }
     signal.unbounded_send(()).unwrap();
-    assert!(futures::poll!(&mut served).is_pending());
+    // `served` first: an end in the poll that takes the stop is shown.
+    tokio::select! {
+        biased;
+        done = &mut served => panic!("ended before the cap: {:?}", done.map(|d| d.value)),
+        () = taken.notified() => {}
+    }
     let [lock, work] = ["tester.lock", "tester.work"].map(|name| dir.path().join(name));
     assert!(FileLock::try_lock(&lock).unwrap().is_none());
     // Shared by all that have not ended. This one says who takes work.

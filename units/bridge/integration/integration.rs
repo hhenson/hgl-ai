@@ -132,22 +132,39 @@ esac
 "#;
 
 /// The front, as the bridge finds it on the PATH: `tree list` of a host with one
-/// tree. It waits while the pipe `trees` is there and not written to. The file `user`
-/// has the user of the tree. The pipe `freed` is given what `tree free` is asked.
+/// tree. With the sizes it waits while the pipe `trees` is there and not written to, and
+/// without them while the pipe `users` is. The file `user` has the user of the tree, whom
+/// `tree free` names to any other. The pipe `freed` is given each free of that user.
 const FRONT: &str = r#"#!/usr/bin/env bash
 if [ "$1 $2 $3" = "tree free --request" ]; then
   request=$(cat "$4")
+  if [ -f "DIR/user" ]; then
+    user=$(cat "DIR/user")
+    [[ $user =~ '"turn":"'([^'"']*) ]]
+    if [[ $request != *"${BASH_REMATCH[1]}"* ]]; then
+      echo '{"code":"in-use","error":"another has it","holder":'"$user"'}'
+      exit 1
+    fi
+    rm "DIR/user"
+  fi
   if [ -p "DIR/freed" ]; then printf '%s' "$request" > "DIR/freed"; fi
   key="HOST=demo=12"
   [[ $request =~ '"key":"'([^'"']*) ]] && key=${BASH_REMATCH[1]}
   printf '{"key":"%s","freed":true}\n' "$key"
   exit
 fi
-[ "$*" = "tree list --local --json" ] || exit 2
-if [ -p "DIR/trees" ]; then read -r _ < "DIR/trees"; fi
+case "$*" in
+"tree list --local --no-size --json")
+  if [ -p "DIR/users" ]; then read -r _ < "DIR/users"; fi
+  sizes= ;;
+"tree list --local --json")
+  if [ -p "DIR/trees" ]; then read -r _ < "DIR/trees"; fi
+  sizes='"size_bytes":912,"build_bytes":null,' ;;
+*) exit 2 ;;
+esac
 user=
 if [ -f "DIR/user" ]; then user="\"user\":$(cat "DIR/user"),"; fi
-echo '[{'"$user"'"host":"HOST","key":"HOST=demo=12","kind":"task","task":{"repo":"demo","issue":12},"path":"DIR/work/demo-12","branch":null,"created_at":"20261217T000000Z","size_bytes":912,"build_bytes":null,"age_secs":60}]'
+echo '[{'"$user"'"host":"HOST","key":"HOST=demo=12","kind":"task","task":{"repo":"demo","issue":12},"path":"DIR/work/demo-12","branch":null,"created_at":"20261217T000000Z",'"$sizes"'"age_secs":60}]'
 "#;
 
 /// The pack's program, one level above this test, else the one that Cargo
@@ -536,7 +553,7 @@ impl Drop for Rig {
         let open = open.write(true).custom_flags(libc::O_NONBLOCK);
         // The test itself can be at the pipe `gated`, on a thread of its own.
         for name in [
-            "go", "trees", "gated", "freed", "go.12", "go.13", "at.12", "at.13",
+            "go", "trees", "users", "gated", "freed", "go.12", "go.13", "at.12", "at.13",
         ] {
             if let Ok(mut pipe) = open.open(self.dir.path().join(name)) {
                 let _ = pipe.write_all(b"go\n");
@@ -956,42 +973,69 @@ async fn a_new_program_that_is_killed_leaves_the_old_ones_command_alone() {
     assert!(third.stop().success());
 }
 
-/// The listing walks every tree of the host, and the seat loop does not wait for it.
-#[tokio::test]
-async fn a_listing_that_does_not_end_delays_no_turn() {
+/// A turn starts and ends while the listing with the sizes does not end, nor the one without
+/// them where `held`. `dead`: a turn that no document names still has the tree.
+async fn a_turn_beside_the_listings(held: bool, dead: bool) {
     let rig = Rig::new().await;
     let trees = rig.pipe("trees");
+    let users = held.then(|| rig.pipe("users"));
     let mut turns = rig.events("turns", "evt.bridge.turn").await;
     let mut rooms = rig.events("rooms", "evt.bridge.host").await;
+    let user = json!({"kind":"turn","seat":worker(),
+        "turn":format!("20261216T220800Z-{HOST}-impl-demo-12-1-1")});
+    let freed = dead.then(|| {
+        fs::write(rig.dir.path().join("user"), user.to_string()).unwrap();
+        let pipe = rig.pipe("freed");
+        tokio::task::spawn_blocking(move || fs::read_to_string(pipe).unwrap())
+    });
+    let free = async {
+        if let Some(freed) = freed {
+            let asked: Value = serde_json::from_str(&freed.await.unwrap()).unwrap();
+            assert_eq!(asked, json!({"key":format!("{HOST}=demo=12"),"user":user}));
+        }
+    };
+    tokio::pin!(free);
     let running = Program::start(&rig);
+    if !held {
+        // By the listing alone: nothing is to start yet.
+        free.as_mut().await;
+    }
     rig.bind().await;
     rig.note("first", "note.assign").await;
+    if held {
+        free.await;
+    }
     let ended = next(&mut turns, |b| b["phase"] == "ended").await;
     assert_eq!(ended.body["outcome"], "clean", "{}", ended.body);
     assert!(rig.published("evt.bridge.host").await.is_empty());
-    // Opened once the script reads it, so the listing did run meanwhile.
-    fs::write(&trees, "go\n").unwrap();
+    // Each is opened once the script reads it, so the listing did run meanwhile.
+    for pipe in users.iter().chain([&trees]) {
+        fs::write(pipe, "go\n").unwrap();
+    }
     let room = next(&mut rooms, |_| true).await;
     assert_eq!(room.body["trees"][0]["key"], format!("{HOST}=demo=12"));
+    assert_eq!(room.body["trees"][0]["size_bytes"], 912);
     rig.bind().await;
     assert!(running.stop().success());
 }
 
+/// The listing walks every tree of the host, and the seat loop does not wait for it.
+#[tokio::test]
+async fn a_listing_that_does_not_end_delays_no_turn() {
+    a_turn_beside_the_listings(true, false).await;
+}
+
 /// No document names the turn that has the tree any more: the first listing does
-/// (hgl-ai#5032).
+/// (hgl-ai#5032), and does not wait for the sizes (hgl-ai#8586).
 #[tokio::test]
 async fn a_start_frees_the_tree_of_a_turn_that_only_the_listing_names() {
-    let rig = Rig::new().await;
-    let user = json!({"kind":"turn","seat":worker(),
-        "turn":format!("20261216T220800Z-{HOST}-impl-demo-12-1-1")});
-    fs::write(rig.dir.path().join("user"), user.to_string()).unwrap();
-    let pipe = rig.pipe("freed");
-    let freed = tokio::task::spawn_blocking(move || fs::read_to_string(pipe).unwrap());
-    let running = Program::start(&rig);
-    let asked: Value = serde_json::from_str(&freed.await.unwrap()).unwrap();
-    assert_eq!(asked, json!({"key":format!("{HOST}=demo=12"),"user":user}));
-    rig.bind().await;
-    assert!(running.stop().success());
+    a_turn_beside_the_listings(false, true).await;
+}
+
+/// Where no listing ends, the start asks for its own tree (hgl-ai#8586).
+#[tokio::test]
+async fn a_turn_has_its_tree_freed_while_no_listing_ends() {
+    a_turn_beside_the_listings(true, true).await;
 }
 
 /// The builder's record of the build that `request` asked for, and the summary
