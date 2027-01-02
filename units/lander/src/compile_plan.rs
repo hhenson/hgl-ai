@@ -26,8 +26,6 @@ const GROUP: usize = 7;
 pub(crate) struct Faults {
     /// Ahead of a full gate, whose test programs are kept, with its quick steps.
     pub kept: Option<Fault>,
-    /// What the built-in checks need beside that, where they are asked for.
-    pub checks: Option<Fault>,
     /// As the whole proof of a group.
     pub group: Option<Fault>,
 }
@@ -35,7 +33,7 @@ pub(crate) struct Faults {
 impl Faults {
     /// Each use without a known fault is unknown.
     pub fn unread(mut self, why: &str) -> Self {
-        for fault in [&mut self.kept, &mut self.checks, &mut self.group] {
+        for fault in [&mut self.kept, &mut self.group] {
             fault.get_or_insert_with(|| Fault::Unread(why.into()));
         }
         self
@@ -46,8 +44,6 @@ impl Faults {
 pub(crate) enum Fault {
     /// Steps were selected, and none makes test programs.
     NoSuites,
-    /// No step here has the name of these built-in checks.
-    NoChecks(String),
     Invalid(String),
     /// It is not known.
     Unread(String),
@@ -68,10 +64,13 @@ type Text = Result<Option<String>, String>;
 /// One target on one platform.
 #[derive(Clone, Copy)]
 struct Target<'a> {
+    repo: &'a str,
     unit: &'a str,
     platform: &'a str,
     /// The builder makes the built-in checks itself (`[lander].judge_repository`).
     judge: bool,
+    /// The recipe is a reviewed plan under `units/builder/plans/<repo>/<unit>/`.
+    reviewed: bool,
 }
 
 /// A step that runs here for the trigger.
@@ -97,13 +96,34 @@ fn need(text: &str) -> Option<(&str, &str)> {
     (known && !name.is_empty() && name.chars().all(fits)).then_some((kind, name))
 }
 
-/// What the builder asks of a whole recipe before it selects from it, whatever the
-/// platform of a step: known roles, and needs that are declared or stand before it.
-fn validate(recipe: &Value) -> Result<(), String> {
+/// What the builder and forge ask of a whole recipe before selecting from it, whatever the
+/// platform of a step: owner, omissions, reviewed-plan filters, known roles, and needs that
+/// are declared or stand before it.
+fn validate(recipe: &Value, target: Target<'_>) -> Result<(), String> {
+    if recipe["repo"].as_str() != Some(target.repo) {
+        return Err("the recipe names another repository".into());
+    }
+    if recipe["unit"].as_str() != Some(target.unit) {
+        return Err("the recipe names another unit".into());
+    }
+    if recipe
+        .get("left_out")
+        .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+    {
+        return Err("the recipe has an unproved omission".into());
+    }
+    if target.unit != REPOSITORY && recipe.get("release").is_some() {
+        return Err("the recipe has an unexpected release rule".into());
+    }
     let declared = |key: &str, name: &str| list(recipe, key).any(|row| row["name"] == name);
     let mut seen = BTreeSet::new();
     for step in recipe["step"].as_array().ok_or("the recipe has no steps")? {
         let name = step["name"].as_str().ok_or("a step has no name")?;
+        if target.reviewed && (step.get("on").is_some() || step.get("paths").is_some()) {
+            return Err(format!(
+                "reviewed plan step {name} filters by trigger or path"
+            ));
+        }
         let mark = step.get("compile");
         if mark.is_some_and(|mark| mark.as_str().and_then(Kind::parse).is_none()) {
             return Err(format!("step {name} has an unknown compile role"));
@@ -140,8 +160,12 @@ fn validate(recipe: &Value) -> Result<(), String> {
 }
 
 /// The steps of a recipe that run here for the trigger, in its order.
-fn running<'a>(recipe: &'a Value, platform: &str, trigger: &str) -> Result<Vec<Step<'a>>, String> {
-    let (os, cpu) = plan::host(platform).map_err(|e| e.to_string())?;
+fn running<'a>(
+    recipe: &'a Value,
+    target: Target<'_>,
+    trigger: &str,
+) -> Result<Vec<Step<'a>>, String> {
+    let (os, cpu) = plan::host(target.platform).map_err(|e| e.to_string())?;
     if list(recipe, "resource").any(|row| list(row, "platforms").any(|name| name == os)) {
         return Err("a resource command is not reviewed".into());
     }
@@ -151,6 +175,9 @@ fn running<'a>(recipe: &'a Value, platform: &str, trigger: &str) -> Result<Vec<S
         let Some(command) = plan::command(value, os, cpu) else {
             continue;
         };
+        if target.judge && name.starts_with("checks-") {
+            return Err(format!("step {name} uses a reserved check name"));
+        }
         let on = value.get("on").cloned().map(serde_json::from_value);
         let on: Option<Vec<String>> = on
             .transpose()
@@ -286,7 +313,6 @@ fn draft(recipe: &Text, release: Result<bool, &'static str>, target: Target<'_>)
         faults: Faults {
             kept: Some(Fault::Invalid(why.into())),
             group: Some(Fault::Invalid(why.into())),
-            ..Faults::default()
         },
         ..Draft::default()
     };
@@ -303,7 +329,7 @@ fn draft(recipe: &Text, release: Result<bool, &'static str>, target: Target<'_>)
     let Ok(recipe) = toml::from_str::<Value>(recipe) else {
         return both("recipe.toml cannot be read");
     };
-    if let Err(why) = validate(&recipe) {
+    if let Err(why) = validate(&recipe, target) {
         return both(&why);
     }
     let triggers: &[&str] = match release {
@@ -315,7 +341,7 @@ fn draft(recipe: &Text, release: Result<bool, &'static str>, target: Target<'_>)
         ..Draft::default()
     };
     for trigger in triggers {
-        let steps = match running(&recipe, target.platform, trigger) {
+        let steps = match running(&recipe, target, trigger) {
             Ok(steps) => steps,
             Err(why) => return both(&why),
         };
@@ -349,50 +375,48 @@ fn draft(recipe: &Text, release: Result<bool, &'static str>, target: Target<'_>)
             },
         };
         out.faults.kept = first([out.faults.kept, kept]);
-        out.faults.checks = out.faults.checks.or_else(|| no_checks(&steps, target));
         out.faults.group = first([out.faults.group, group]);
     }
     out
-}
-
-/// A step of the recipe with such a name is a quick step like any other.
-fn no_checks(steps: &[Step<'_>], target: Target<'_>) -> Option<Fault> {
-    let is_step = |name: &&str| steps.iter().any(|step| step.name == *name);
-    let missing = plan::BUILT_IN_CHECKS.iter().copied();
-    let missing: Vec<_> = missing.filter(|name| !is_step(name)).collect();
-    (!target.judge && !missing.is_empty()).then(|| Fault::NoChecks(missing.join(", ")))
 }
 
 /// Where the builder takes a target's `pack.sh` from, also where its recipe is a reviewed
 /// one. The kit's package is that of the contracts.
 #[cfg(test)]
 fn pack_path(unit: &str) -> String {
-    pack_path_in(unit, false)
+    pack_path_in("demo", unit, plan::OwnDir::Unit)
 }
 
-fn pack_path_in(unit: &str, is_lib: bool) -> String {
+fn pack_path_in(repo: &str, unit: &str, own: plan::OwnDir) -> String {
     match unit {
         REPOSITORY => PACK.into(),
         KIT | CONTRACTS => format!("{KIT}/{PACK}"),
-        unit if is_lib => format!("libs/{unit}/{PACK}"),
-        unit => format!("units/{unit}/{PACK}"),
+        unit => match own {
+            plan::OwnDir::Lib => format!("libs/{unit}/{PACK}"),
+            plan::OwnDir::Unit => format!("units/{unit}/{PACK}"),
+            plan::OwnDir::Reviewed => format!("units/builder/plans/{repo}/{unit}/{PACK}"),
+        },
     }
 }
 
 fn plan_target(
+    repo: &str,
     unit: &str,
     platforms: &[String],
     recipe: &Text,
     release: Result<bool, &'static str>,
     judge: bool,
+    reviewed: bool,
 ) -> Vec<(String, Draft)> {
     platforms
         .iter()
         .map(|platform| {
             let target = Target {
+                repo,
                 unit,
                 platform,
                 judge,
+                reviewed,
             };
             (platform.clone(), draft(recipe, release, target))
         })
@@ -431,16 +455,21 @@ pub(crate) async fn read(
     let libs = ws.lib_manifests(main, "libs/ on main", &[]).await?;
     let mut found = Plans::new();
     for group in targets.chunks(GROUP) {
-        let names: Vec<_> = group
+        let owns: Vec<_> = group
             .iter()
             .map(|(unit, _)| {
-                let own = if units.contains_key(unit) {
-                    plan::OwnDir::Unit
-                } else if libs.contains_key(unit) {
-                    plan::OwnDir::Lib
-                } else {
-                    plan::OwnDir::Reviewed
-                };
+                plan::own_dir(
+                    unit,
+                    units.contains_key(unit),
+                    libs.contains_key(unit),
+                    judge,
+                )
+            })
+            .collect();
+        let names: Vec<_> = group
+            .iter()
+            .zip(&owns)
+            .map(|((unit, _), &own)| {
                 let dir = plan::recipe_dir_in(repo, unit, own);
                 format!("{main}:{dir}recipe.toml")
             })
@@ -448,25 +477,29 @@ pub(crate) async fn read(
         let mut pending = Vec::with_capacity(group.len());
         match ws.texts(&names).await {
             Ok(recipes) => {
-                for ((unit, platforms), recipe) in group.iter().zip(recipes) {
+                for (((unit, platforms), &own), recipe) in group.iter().zip(&owns).zip(recipes) {
                     let release = release_plan(ws, main, unit).await;
-                    let drafts = plan_target(unit, platforms, &Ok(recipe), release, judge);
-                    pending.push((unit, drafts));
+                    let reviewed = unit != REPOSITORY && own == plan::OwnDir::Reviewed;
+                    let drafts =
+                        plan_target(repo, unit, platforms, &Ok(recipe), release, judge, reviewed);
+                    pending.push((unit, own, drafts));
                 }
             }
             Err(_) => {
-                for ((unit, platforms), name) in group.iter().zip(&names) {
+                for (((unit, platforms), &own), name) in group.iter().zip(&owns).zip(&names) {
                     let recipe = read_one(ws, name).await;
                     let release = release_plan(ws, main, unit).await;
-                    let drafts = plan_target(unit, platforms, &recipe, release, judge);
-                    pending.push((unit, drafts));
+                    let reviewed = unit != REPOSITORY && own == plan::OwnDir::Reviewed;
+                    let drafts =
+                        plan_target(repo, unit, platforms, &recipe, release, judge, reviewed);
+                    pending.push((unit, own, drafts));
                 }
             }
         }
         let mut need_pack = Vec::new();
-        for (unit, drafts) in pending {
+        for (unit, own, drafts) in pending {
             if drafts.iter().any(|(_, draft)| draft.needs_pack()) {
-                let path = pack_path_in(unit, libs.contains_key(unit));
+                let path = pack_path_in(repo, unit, own);
                 need_pack.push((unit, format!("{main}:{path}"), drafts));
             } else {
                 for (platform, draft) in drafts {
@@ -514,13 +547,20 @@ mod tests {
     use super::*;
 
     const LINUX: &str = "linux-x86_64";
+    const DEMO: &str = "demo";
 
     fn target(unit: &str) -> Target<'_> {
         Target {
+            repo: DEMO,
             unit,
             platform: LINUX,
             judge: false,
+            reviewed: false,
         }
+    }
+
+    fn owned(unit: &str, body: &str) -> String {
+        format!("repo='{DEMO}'\nunit='{unit}'\n{body}")
     }
 
     fn text(text: &str) -> Text {
@@ -538,13 +578,8 @@ mod tests {
         plan.finish(pack)
     }
 
-    /// Without the built-in checks, which have a test of their own.
     fn with(recipe: &str, pack: &Text, unit: &str) -> Faults {
-        let found = faults(&text(recipe), pack, Ok(false), target(unit));
-        Faults {
-            checks: None,
-            ..found
-        }
+        faults(&text(&owned(unit, recipe)), pack, Ok(false), target(unit))
     }
 
     fn of(recipe: &str) -> Faults {
@@ -574,7 +609,58 @@ mod tests {
         let good = "[[step]]\nname='build'\nrun='cargo build'\n";
         for (recipe, why) in [
             ("[", "recipe.toml cannot be read"),
-            ("repo='demo'\n", "the recipe has no steps"),
+            (
+                "repo='demo'\nunit='repository'\n",
+                "the recipe has no steps",
+            ),
+            (
+                &format!("repo='other'\nunit='repository'\n{good}"),
+                "the recipe names another repository",
+            ),
+            (
+                &format!("unit='repository'\n{good}"),
+                "the recipe names another repository",
+            ),
+            (
+                &format!("repo='demo'\nunit='other'\n{good}"),
+                "the recipe names another unit",
+            ),
+            (
+                &format!("repo='demo'\n{good}"),
+                "the recipe names another unit",
+            ),
+            (
+                &owned(
+                    REPOSITORY,
+                    &format!("[[left_out]]\nwhat='package'\npackage='a'\n{good}"),
+                ),
+                "the recipe has an unproved omission",
+            ),
+        ] {
+            let found = faults(&text(recipe), &Ok(None), Ok(false), target(REPOSITORY));
+            assert_eq!(found.kept, invalid(why), "{recipe}");
+            assert_eq!(found.group, invalid(why), "{recipe}");
+        }
+        // Non-repository recipes cannot declare a release rule.
+        let bad_release = with(
+            &format!("[release]\npaths=['a']\nsteps=['build']\n{good}"),
+            &Ok(None),
+            "demo",
+        );
+        let why = invalid("the recipe has an unexpected release rule");
+        assert_eq!((bad_release.kept, bad_release.group), (why.clone(), why));
+        // Reviewed plans cannot filter steps by `on` or `paths`.
+        for filter in ["on=['pull-request']\n", "paths=['src/**']\n"] {
+            let recipe = owned("web", &format!("{good}{filter}"));
+            let reviewed = Target {
+                reviewed: true,
+                ..target("web")
+            };
+            let found = faults(&text(&recipe), &Ok(None), Ok(false), reviewed);
+            let why = invalid("reviewed plan step build filters by trigger or path");
+            assert_eq!((found.kept, found.group), (why.clone(), why), "{filter}");
+        }
+        for (recipe, why) in [
             (
                 "[[step]]\nname='build'\nrun='sh build.sh'\n",
                 "unknown compile step build: recipe step lacks compile",
@@ -650,7 +736,10 @@ mod tests {
             assert_eq!(found == Faults::default(), runs, "{more}");
         }
         // A release cut goes by the nightly's steps, so those have to do as well.
-        let recipe = text(&format!("{suites}on=['pull-request']\n"));
+        let recipe = text(&owned(
+            REPOSITORY,
+            &format!("{suites}on=['pull-request']\n"),
+        ));
         let found = faults(&recipe, &Ok(None), Ok(true), target(REPOSITORY));
         assert_eq!(found.kept, Some(Fault::NoSuites));
     }
@@ -706,7 +795,10 @@ mod tests {
     fn an_unreadable_release_plan_hides_no_fault_of_the_recipe() {
         assert_eq!(has_release(None), Ok(false));
         assert_eq!(has_release(Some("[release]\n")), Ok(true));
-        let recipe = text("[[step]]\nname='build'\nrun='cargo build'\n");
+        let recipe = text(&owned(
+            REPOSITORY,
+            "[[step]]\nname='build'\nrun='cargo build'\n",
+        ));
         let found = faults(
             &recipe,
             &Ok(None),
@@ -747,13 +839,31 @@ mod tests {
         ] {
             assert_eq!(pack_path(unit), path);
         }
+        assert_eq!(
+            pack_path_in("demo", "web", plan::OwnDir::Reviewed),
+            "units/builder/plans/demo/web/pack.sh"
+        );
+        assert_eq!(
+            pack_path_in("demo", "recipe", plan::OwnDir::Lib),
+            "libs/recipe/pack.sh"
+        );
     }
 
     #[test]
     fn the_landed_recipe_of_this_unit_can_compile_ahead() {
         let recipe = include_str!("../recipe.toml");
         let pack = text(include_str!("../pack.sh"));
-        assert_eq!(with(recipe, &pack, "lander"), Faults::default());
+        let lander = Target {
+            repo: "hgl-ai",
+            unit: "lander",
+            platform: LINUX,
+            judge: true,
+            reviewed: false,
+        };
+        assert_eq!(
+            faults(&text(recipe), &pack, Ok(false), lander),
+            Faults::default()
+        );
     }
 
     #[test]
@@ -762,11 +872,10 @@ mod tests {
         let away: Text = Err("too large".into());
         let found = faults(&away, &away, Ok(false), target("demo"));
         let why = unread("recipe.toml: too large");
-        let all = [&found.kept, &found.checks, &found.group];
-        assert_eq!(all, [&why; 3]);
+        assert_eq!((&found.kept, &found.group), (&why, &why));
         // Nothing runs the script here, so `pack.sh` is not even needed.
         let suites = "[[step]]\nname='x'\nrun='sh x.sh'\ncompile='suites'\n";
-        assert!(!draft(&text(suites), Ok(false), target("demo")).needs_pack());
+        assert!(!draft(&text(&owned("demo", suites)), Ok(false), target("demo")).needs_pack());
         assert_eq!(with(suites, &away, "demo"), Faults::default());
         let pack = "[[step]]\nname='compile'\nrun='sh pack.sh'\n";
         let why = unread("pack.sh: too large");
@@ -777,27 +886,27 @@ mod tests {
     }
 
     #[test]
-    fn the_built_in_checks_need_steps_where_the_builder_makes_none() {
-        let suites = "[[step]]\nname='x'\nrun='sh x.sh'\ncompile='suites'\n";
-        let checks = |recipe: &str, judge| {
-            let target = Target {
-                judge,
-                ..target(REPOSITORY)
-            };
-            let found = faults(&text(recipe), &Ok(None), Ok(false), target);
-            assert_eq!((found.kept, found.group), (None, None));
-            found.checks
-        };
-        let all = plan::BUILT_IN_CHECKS.join(", ");
-        assert_eq!(checks(suites, false), Some(Fault::NoChecks(all)));
-        assert_eq!(checks(suites, true), None);
-        let mut recipe = suites.to_owned();
+    fn reserved_check_step_names_are_refused_on_the_judge_repository() {
+        let mut recipe = owned(
+            REPOSITORY,
+            "[[step]]\nname='x'\nrun='sh x.sh'\ncompile='suites'\n",
+        );
         for name in plan::BUILT_IN_CHECKS {
             recipe += &format!("[[step]]\nname='{name}'\nrun='sh {name}.sh'\ncompile='check'\n");
         }
-        assert_eq!(checks(&recipe, false), None);
-        // The last of them does not run for a gate.
-        let one = Some(Fault::NoChecks("checks-literals".into()));
-        assert_eq!(checks(&format!("{recipe}on=['nightly']\n"), false), one);
+        // Outside judge_repository, checks-* steps in the recipe are ordinary quick steps
+        // (while `checks = true` itself is refused in check_rules).
+        assert_eq!(
+            faults(&text(&recipe), &Ok(None), Ok(false), target(REPOSITORY)),
+            Faults::default()
+        );
+        // On judge_repository, checks-* step names collide with Builder's generated checks.
+        let judged = Target {
+            judge: true,
+            ..target(REPOSITORY)
+        };
+        let why = invalid("step checks-change uses a reserved check name");
+        let found = faults(&text(&recipe), &Ok(None), Ok(false), judged);
+        assert_eq!((found.kept, found.group), (why.clone(), why));
     }
 }

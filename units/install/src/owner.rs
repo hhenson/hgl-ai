@@ -202,6 +202,10 @@ struct Receiver {
     #[serde(default = "forge_service")]
     service: String,
     repositories: Vec<String>,
+    /// Those of them where v2 can land too. This command never gives v3's lander the right to
+    /// push there.
+    #[serde(default)]
+    shared: Vec<String>,
     /// The v3 lander's own user on the forge.
     lander: String,
     /// Only where the forge's settings do not say it.
@@ -488,6 +492,12 @@ impl Plan {
             sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
             "receiver.sha256 is no SHA-256"
         );
+        for repo in &plan.receiver.shared {
+            ensure!(
+                plan.receiver.repositories.contains(repo),
+                "receiver.shared names {repo}, and receiver.repositories does not"
+            );
+        }
         wait(&plan.health_wait)?;
         wait(&plan.step_wait)?;
         plan.limits.validate()?;
@@ -1544,6 +1554,10 @@ impl Owner<'_> {
 
         let mut made = Made::default();
         let (_lock, work, this) = self.begin(&mut made)?;
+        let withheld = match undo {
+            true => Vec::new(),
+            false => plan.receiver.shared.clone(),
+        };
         let trial = self.program(&work, "hgl-ai-receiver", &receiver)?;
 
         let home = self.home(account)?;
@@ -1881,7 +1895,15 @@ impl Owner<'_> {
             request.program = installed.clone();
             report!("forge:");
             self.install(git(), &["receiver"], ask(&request)?, limit)?;
-            access(&forge.access, Step::Allow)?;
+            let mut given = forge.access.clone();
+            given.lander.repositories.retain(|r| !withheld.contains(r));
+            access(&given, Step::Allow)?;
+            for repo in &withheld {
+                report!(
+                    "  {repo} is shared with v2, so this command changes nothing of who may \
+                     push there"
+                );
+            }
             // Before the v3 lander starts, which may move main itself.
             still()?;
 
@@ -2293,6 +2315,29 @@ mod tests {
             self.ran.borrow_mut().push((words.unwrap_or(line), input));
             Ok(out)
         }
+    }
+
+    #[test]
+    fn a_shared_repository_does_not_get_the_landers_right() {
+        let host = Host::new();
+        let allowed = || {
+            host.run().unwrap();
+            let ran = host.ran.borrow();
+            let mut asked = ran.iter().filter(|(words, _)| words == "access");
+            asked
+                .find_map(|(_, input)| {
+                    let r: access::Request = serde_json::from_str(input).unwrap();
+                    (r.step == Step::Allow).then_some(r.lander.repositories)
+                })
+                .unwrap()
+        };
+        let repos = allowed();
+        assert_eq!(repos.len(), 1);
+        host.plan(|plan| {
+            let receiver = plan["receiver"].as_table_mut().unwrap();
+            receiver.insert("shared".into(), repos.clone().into());
+        });
+        assert!(allowed().is_empty());
     }
 
     #[test]
