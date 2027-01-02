@@ -39,6 +39,7 @@ mod owner_ways;
 mod pin;
 mod place;
 mod prepared;
+mod programs;
 mod prompt;
 mod record;
 mod relay;

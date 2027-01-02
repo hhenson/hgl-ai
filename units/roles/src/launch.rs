@@ -29,6 +29,7 @@ use tokio::{
 };
 
 pub(crate) mod author;
+pub(crate) use author::cargo_home as author_cargo_home;
 
 const HOST_OOM: &str = "host out of memory";
 /// Where the provider refused a turn without a message.
@@ -259,6 +260,12 @@ fn cap(
     }
     for dir in reads {
         cmd.arg("--readable").arg(dir);
+    }
+    if let Some((dirs, path)) = j.runnable.get().and_then(|p| p.sandbox()) {
+        cmd.env("PATH", path);
+        for dir in dirs {
+            cmd.arg("--readable").arg(dir);
+        }
     }
     // Agy opens a pseudo-terminal for each command of its agent. Without this the
     // sandbox on Linux refuses it, and the agent can read but not run anything.
@@ -617,25 +624,38 @@ fn unless_ended(control: &soft_limit::Control<'_>, run: &mut Run) -> Result<()> 
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn launch(
-    env: &Env,
-    handler: &TurnHandler<'_>,
-    dir: &Path,
-    prompt: String,
-    idle: crate::run_lock::Idle,
-    out: &mut dyn Write,
-    control: &mut soft_limit::Control<'_>,
-    run: &mut Run,
-) -> Result<()> {
-    let j = handler.job;
+/// The binding's session directory and temporary binding file, resolved before the prompt
+/// so `programs` can reject any overlap with the real session directory.
+pub struct Session {
+    dir: PathBuf,
+    binding: tempfile::NamedTempFile,
+}
+
+impl Session {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+fn check_prompt_size(env: &Env, j: &Job, prompt: &str) -> Result<()> {
     let limit = crate::review::prompt_limit(env, &j.binding.runtime)?;
-    let size = crate::review::PromptSize::of(&prompt);
+    let size = crate::review::PromptSize::of(prompt);
     ensure!(
         limit.accepts(size),
         "The prompt is too large for {} at {size}, over the limit of {limit}.",
         j.binding.runtime
     );
+    Ok(())
+}
+
+pub async fn session(
+    env: &Env,
+    handler: &TurnHandler<'_>,
+    dir: &Path,
+    control: &mut soft_limit::Control<'_>,
+    run: &mut Run,
+) -> Result<Session> {
+    let j = handler.job;
     let copy = j.copy();
     let stop = control.stop.clone();
     let where_ = control
@@ -684,6 +704,43 @@ pub async fn launch(
             "reviewer session overlaps the task tree"
         );
     }
+    Ok(Session {
+        dir: session,
+        binding,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn launch(
+    env: &Env,
+    handler: &TurnHandler<'_>,
+    dir: &Path,
+    prompt: String,
+    idle: crate::run_lock::Idle,
+    out: &mut dyn Write,
+    control: &mut soft_limit::Control<'_>,
+    run: &mut Run,
+) -> Result<()> {
+    check_prompt_size(env, handler.job, &prompt)?;
+    let session = session(env, handler, dir, control, run).await?;
+    run_with(env, handler, dir, session, prompt, idle, out, control, run).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with(
+    env: &Env,
+    handler: &TurnHandler<'_>,
+    dir: &Path,
+    session: Session,
+    prompt: String,
+    idle: crate::run_lock::Idle,
+    out: &mut dyn Write,
+    control: &mut soft_limit::Control<'_>,
+    run: &mut Run,
+) -> Result<()> {
+    let j = handler.job;
+    check_prompt_size(env, j, &prompt)?;
+    let cwd = &handler.trees.checkout;
     let output = j.debugs().then(|| crate::debug::output(dir, cwd)).flatten();
     let history = crate::prompt::existing_history_dir(dir, &j.seat);
     #[cfg(target_os = "linux")]
@@ -702,8 +759,8 @@ pub async fn launch(
         j,
         dir,
         (cwd.as_path(), &reads),
-        &session,
-        binding.path(),
+        &session.dir,
+        session.binding.path(),
         record.as_deref(),
     )?;
     let endpoint = Endpoint::bind().await?;
@@ -843,7 +900,7 @@ pub async fn launch(
         json!({"session":session,"result_ok":run.result["result_ok"]})
     });
     run.model_outcome(code)?;
-    run.capture = crate::record::capture(&session, &run.result);
+    run.capture = crate::record::capture(&session.dir, &run.result);
     Ok(())
 }
 

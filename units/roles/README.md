@@ -71,6 +71,7 @@ If release fails, the role keeps the commit and push facts and restores
 the previous waits.
 The implementor can write the checkout, the session directory from
 the adaptor's `where` and its two Cargo directories under cap.
+What an implementor or a reviewer can run of landed `main` is in [Programs of landed main](docs/programs.md).
 An Agy run gets cap's `--terminal`, since Agy opens a pseudo-terminal for
 each command of its agent, and so does a debugger's, for the program that it
 starts. It then reaches every terminal of its account
