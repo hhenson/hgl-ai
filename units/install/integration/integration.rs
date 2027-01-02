@@ -1,4 +1,5 @@
 #![cfg(feature = "integration")]
+#[cfg(not(target_os = "macos"))]
 #[path = "../src/applications.rs"]
 mod applications;
 #[path = "live/backup.rs"]
