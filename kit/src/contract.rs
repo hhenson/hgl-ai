@@ -76,34 +76,6 @@ impl<'de, E: DeserializeOwned> Deserialize<'de> for Open<E> {
     }
 }
 
-/// Deserialize an optional nullable field, distinguishing an explicit `null` (`Some(None)`)
-/// from an absent field (`None`, via `#[serde(default)]`).
-pub fn some_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
-/// Deserialize an optional `null`-typed field, distinguishing an explicit `null` (`Some(())`)
-/// from an absent field (`None`, via `#[serde(default)]`).
-pub fn some_unit<'de, D>(deserializer: D) -> Result<Option<()>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    <()>::deserialize(deserializer).map(Some)
-}
-
-/// Deserialize an optional untyped JSON field so that an explicit `null` becomes
-/// `Some(Value::Null)` rather than `None`.
-pub fn some_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Value::deserialize(deserializer).map(Some)
-}
-
 /// A record that is not of the contract `id`. Each fault is a path and the rule broken
 /// there, and holds nothing of the record: no value, and `*` for a map's key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -399,39 +371,5 @@ mod tests {
         assert_eq!(serde_json::to_value(&other).unwrap(), json!("future-cause"));
 
         assert!(serde_json::from_value::<Open<Cause>>(json!(123)).is_err());
-    }
-
-    #[test]
-    fn optional_null_helpers_distinguish_absent_from_null() {
-        #[derive(Debug, PartialEq, Serialize, Deserialize)]
-        struct Record {
-            #[serde(
-                default,
-                skip_serializing_if = "Option::is_none",
-                deserialize_with = "some_option"
-            )]
-            text: Option<Option<String>>,
-            #[serde(
-                default,
-                skip_serializing_if = "Option::is_none",
-                deserialize_with = "some_unit"
-            )]
-            nil: Option<()>,
-            #[serde(
-                default,
-                skip_serializing_if = "Option::is_none",
-                deserialize_with = "some_value"
-            )]
-            any: Option<Value>,
-        }
-
-        for sample in [
-            json!({}),
-            json!({"text": null, "nil": null, "any": null}),
-            json!({"text": "ok", "any": [1, 2]}),
-        ] {
-            let decoded: Record = serde_json::from_value(sample.clone()).unwrap();
-            assert_eq!(serde_json::to_value(&decoded).unwrap(), sample);
-        }
     }
 }

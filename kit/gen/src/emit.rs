@@ -1,15 +1,52 @@
-//! Emits Rust source code from lowered contract IRs.
+//! Emits Rust source code from lowered contract IRs, deduplicating structurally identical
+//! nested types into a private `_shared` module and emitting direct `Serialize`/`Deserialize`
+//! implementations (avoiding `#[serde(flatten)]` codegen bloat).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::lower::{
-    BodyKind, ContractIr, EnumDef, FieldType, RustType, StructDef, TypeDef, to_pascal_case,
+    BodyKind, ContractIr, EnumDef, FieldDef, FieldType, RustType, StructDef, TypeDef,
+    to_pascal_case,
 };
 
 /// Emit the complete `contracts.rs` source for a set of contracts.
 pub(crate) fn emit_file(contracts: &[ContractIr], include_dispatch: bool) -> String {
     let total_values: usize = contracts.iter().map(|c| c.value_fields).sum();
+
+    // Bottom-up structural deduplication of all nested structs and enums across contracts.
+    let mut shared_map: BTreeMap<CanonKey, String> = BTreeMap::new();
+    let mut shared_defs: Vec<TypeDef> = Vec::new();
+    let mut module_aliases: Vec<Vec<(String, String)>> = Vec::with_capacity(contracts.len());
+
+    for contract in contracts {
+        let mut local_to_shared: BTreeMap<String, String> = BTreeMap::new();
+        let mut aliases: Vec<(String, String)> = Vec::with_capacity(contract.items.len());
+        for item in &contract.items {
+            let (orig_name, canon_item) = match item {
+                TypeDef::Enum(e) => (e.name.clone(), TypeDef::Enum(clone_enum(e))),
+                TypeDef::Struct(s) => (
+                    s.name.clone(),
+                    TypeDef::Struct(rewrite_struct(s, &local_to_shared)),
+                ),
+            };
+            let key = canon_key(&canon_item);
+            let shared_name = match shared_map.get(&key) {
+                Some(existing) => existing.clone(),
+                None => {
+                    let name = format!("T{}", shared_defs.len());
+                    let renamed = rename_typedef(canon_item, &name);
+                    shared_defs.push(renamed);
+                    shared_map.insert(key, name.clone());
+                    name
+                }
+            };
+            local_to_shared.insert(orig_name.clone(), shared_name.clone());
+            aliases.push((orig_name, shared_name));
+        }
+        module_aliases.push(aliases);
+    }
+
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -20,8 +57,20 @@ pub(crate) fn emit_file(contracts: &[ContractIr], include_dispatch: bool) -> Str
     let _ = writeln!(out, "#[allow(dead_code, unused_imports, clippy::all)]");
     let _ = writeln!(out, "mod _hgl_ai_generated_contracts {{");
 
-    for contract in contracts {
-        emit_contract_module(&mut out, contract);
+    if !shared_defs.is_empty() {
+        let _ = writeln!(out, "    mod _shared {{");
+        for def in &shared_defs {
+            match def {
+                TypeDef::Struct(s) => emit_struct(&mut out, s, "        "),
+                TypeDef::Enum(e) => emit_enum(&mut out, e, "        "),
+            }
+        }
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out);
+    }
+
+    for (contract, aliases) in contracts.iter().zip(&module_aliases) {
+        emit_contract_module(&mut out, contract, aliases);
     }
 
     // Group contracts by stem for multi-version enums.
@@ -65,17 +114,114 @@ pub(crate) fn stem_of(id: &str) -> &str {
     id.rsplit_once(".v").map_or(id, |(stem, _)| stem)
 }
 
-fn emit_contract_module(out: &mut String, c: &ContractIr) {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum CanonKey {
+    Enum(Vec<(String, String)>),
+    Struct {
+        fields: Vec<(String, String, u8, String)>,
+        extra_field: String,
+        extra_value: String,
+    },
+}
+
+fn canon_key(def: &TypeDef) -> CanonKey {
+    match def {
+        TypeDef::Enum(e) => CanonKey::Enum(e.variants.clone()),
+        TypeDef::Struct(s) => CanonKey::Struct {
+            fields: s
+                .fields
+                .iter()
+                .map(|f| {
+                    let (tag, ty) = match &f.ty {
+                        FieldType::Required(t) => (0u8, type_str(t)),
+                        FieldType::RequiredNullable(t) => (1u8, type_str(t)),
+                        FieldType::Optional(t) => (2u8, type_str(t)),
+                        FieldType::OptionalNullable(t) => (3u8, type_str(t)),
+                    };
+                    (f.json_name.clone(), f.rust_name.clone(), tag, ty)
+                })
+                .collect(),
+            extra_field: s.extra_field.clone(),
+            extra_value: type_str(&s.extra_value),
+        },
+    }
+}
+
+fn clone_enum(e: &EnumDef) -> EnumDef {
+    EnumDef {
+        name: e.name.clone(),
+        variants: e.variants.clone(),
+    }
+}
+
+fn rewrite_type(ty: &RustType, map: &BTreeMap<String, String>) -> RustType {
+    match ty {
+        RustType::String
+        | RustType::U64
+        | RustType::I64
+        | RustType::F64
+        | RustType::Bool
+        | RustType::Null
+        | RustType::Value => ty.clone(),
+        RustType::Vec(inner) => RustType::Vec(Box::new(rewrite_type(inner, map))),
+        RustType::Map(inner) => RustType::Map(Box::new(rewrite_type(inner, map))),
+        RustType::Option(inner) => RustType::Option(Box::new(rewrite_type(inner, map))),
+        RustType::Named(name) => {
+            RustType::Named(map.get(name).cloned().unwrap_or_else(|| name.clone()))
+        }
+        RustType::Open(name) => {
+            RustType::Open(map.get(name).cloned().unwrap_or_else(|| name.clone()))
+        }
+    }
+}
+
+fn rewrite_struct(s: &StructDef, map: &BTreeMap<String, String>) -> StructDef {
+    StructDef {
+        name: s.name.clone(),
+        fields: s
+            .fields
+            .iter()
+            .map(|f| FieldDef {
+                json_name: f.json_name.clone(),
+                rust_name: f.rust_name.clone(),
+                ty: match &f.ty {
+                    FieldType::Required(t) => FieldType::Required(rewrite_type(t, map)),
+                    FieldType::RequiredNullable(t) => {
+                        FieldType::RequiredNullable(rewrite_type(t, map))
+                    }
+                    FieldType::Optional(t) => FieldType::Optional(rewrite_type(t, map)),
+                    FieldType::OptionalNullable(t) => {
+                        FieldType::OptionalNullable(rewrite_type(t, map))
+                    }
+                },
+            })
+            .collect(),
+        extra_field: s.extra_field.clone(),
+        extra_value: rewrite_type(&s.extra_value, map),
+    }
+}
+
+fn rename_typedef(def: TypeDef, name: &str) -> TypeDef {
+    match def {
+        TypeDef::Enum(mut e) => {
+            e.name = name.to_owned();
+            TypeDef::Enum(e)
+        }
+        TypeDef::Struct(mut s) => {
+            s.name = name.to_owned();
+            TypeDef::Struct(s)
+        }
+    }
+}
+
+fn emit_contract_module(out: &mut String, c: &ContractIr, aliases: &[(String, String)]) {
     let mname = mod_name(&c.id);
     let _ = writeln!(out, "    pub mod {mname} {{");
-    let _ = writeln!(out, "        use serde::{{Deserialize, Serialize}};");
-    let _ = writeln!(out);
-
-    for item in &c.items {
-        match item {
-            TypeDef::Struct(s) => emit_struct(out, s, "        "),
-            TypeDef::Enum(e) => emit_enum(out, e, "        "),
-        }
+    for (orig, shared) in aliases {
+        let _ = writeln!(out, "        pub use super::_shared::{shared} as {orig};");
+    }
+    if !aliases.is_empty() {
+        let _ = writeln!(out);
     }
 
     match &c.body {
@@ -83,18 +229,39 @@ fn emit_contract_module(out: &mut String, c: &ContractIr) {
         BodyKind::Unit => {
             let _ = writeln!(
                 out,
-                "        #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]"
+                "        #[derive(Debug, Clone, PartialEq, Eq, Default)]"
             );
             let _ = writeln!(out, "        pub struct Body;");
+            let _ = writeln!(out, "        impl serde::Serialize for Body {{");
+            let _ = writeln!(
+                out,
+                "            fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {{ s.serialize_unit() }}"
+            );
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "        impl<'de> serde::Deserialize<'de> for Body {{");
+            let _ = writeln!(
+                out,
+                "            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {{ <() as serde::Deserialize>::deserialize(d).map(|()| Self) }}"
+            );
+            let _ = writeln!(out, "        }}");
             let _ = writeln!(out);
         }
         BodyKind::Transparent(ty) => {
+            let t = type_str(ty);
+            let _ = writeln!(out, "        #[derive(Debug, Clone, PartialEq)]");
+            let _ = writeln!(out, "        pub struct Body(pub {t});");
+            let _ = writeln!(out, "        impl serde::Serialize for Body {{");
             let _ = writeln!(
                 out,
-                "        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]"
+                "            fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {{ serde::Serialize::serialize(&self.0, s) }}"
             );
-            let _ = writeln!(out, "        #[serde(transparent)]");
-            let _ = writeln!(out, "        pub struct Body(pub {});", type_str(ty));
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "        impl<'de> serde::Deserialize<'de> for Body {{");
+            let _ = writeln!(
+                out,
+                "            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {{ <{t} as serde::Deserialize>::deserialize(d).map(Self) }}"
+            );
+            let _ = writeln!(out, "        }}");
             let _ = writeln!(out);
         }
     }
@@ -109,87 +276,167 @@ fn emit_contract_module(out: &mut String, c: &ContractIr) {
 }
 
 fn emit_struct(out: &mut String, s: &StructDef, indent: &str) {
-    let _ = writeln!(
-        out,
-        "{indent}#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]"
-    );
+    let _ = writeln!(out, "{indent}#[derive(Debug, Clone, PartialEq)]");
     let _ = writeln!(out, "{indent}pub struct {} {{", s.name);
     for f in &s.fields {
-        let bare_rust = f.rust_name.strip_prefix("r#").unwrap_or(&f.rust_name);
-        let rename = (bare_rust != f.json_name).then_some(f.json_name.as_str());
-        match &f.ty {
-            FieldType::Required(ty) => {
-                if let Some(r) = rename {
-                    let _ = writeln!(out, "{indent}    #[serde(rename = {r:?})]");
-                }
-                let _ = writeln!(out, "{indent}    pub {}: {},", f.rust_name, type_str(ty));
-            }
-            FieldType::RequiredNullable(ty) => {
-                if let Some(r) = rename {
-                    let _ = writeln!(out, "{indent}    #[serde(rename = {r:?})]");
-                }
-                let _ = writeln!(
-                    out,
-                    "{indent}    pub {}: Option<{}>,",
-                    f.rust_name,
-                    type_str(ty)
-                );
-            }
-            FieldType::Optional(ty) => {
-                let mut attrs = vec![
-                    "default".to_owned(),
-                    "skip_serializing_if = \"Option::is_none\"".to_owned(),
-                ];
-                if let Some(r) = rename {
-                    attrs.push(format!("rename = {r:?}"));
-                }
-                match ty {
-                    RustType::Value => {
-                        attrs.push(
-                            "deserialize_with = \"hgl_ai_kit::contract::some_value\"".to_owned(),
-                        );
-                    }
-                    RustType::Null => {
-                        attrs.push(
-                            "deserialize_with = \"hgl_ai_kit::contract::some_unit\"".to_owned(),
-                        );
-                    }
-                    _ => {}
-                }
-                let _ = writeln!(out, "{indent}    #[serde({})]", attrs.join(", "));
-                let _ = writeln!(
-                    out,
-                    "{indent}    pub {}: Option<{}>,",
-                    f.rust_name,
-                    type_str(ty)
-                );
+        let field_ty = match &f.ty {
+            FieldType::Required(ty) => type_str(ty),
+            FieldType::RequiredNullable(ty) | FieldType::Optional(ty) => {
+                format!("std::option::Option<{}>", type_str(ty))
             }
             FieldType::OptionalNullable(ty) => {
-                let mut attrs = vec![
-                    "default".to_owned(),
-                    "skip_serializing_if = \"Option::is_none\"".to_owned(),
-                    "deserialize_with = \"hgl_ai_kit::contract::some_option\"".to_owned(),
-                ];
-                if let Some(r) = rename {
-                    attrs.push(format!("rename = {r:?}"));
-                }
-                let _ = writeln!(out, "{indent}    #[serde({})]", attrs.join(", "));
+                format!("std::option::Option<std::option::Option<{}>>", type_str(ty))
+            }
+        };
+        let _ = writeln!(out, "{indent}    pub {}: {field_ty},", f.rust_name);
+    }
+    let _ = writeln!(
+        out,
+        "{indent}    pub {}: std::collections::BTreeMap<std::string::String, {}>,",
+        s.extra_field,
+        type_str(&s.extra_value)
+    );
+    let _ = writeln!(out, "{indent}}}");
+
+    // Direct `Serialize` (no `#[serde(flatten)]` wrapper).
+    let _ = writeln!(out, "{indent}impl serde::Serialize for {} {{", s.name);
+    let _ = writeln!(out, "{indent}    #[inline(never)]");
+    let _ = writeln!(
+        out,
+        "{indent}    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {{"
+    );
+    let _ = writeln!(out, "{indent}        use serde::ser::SerializeMap;");
+    let _ = writeln!(
+        out,
+        "{indent}        let mut map = serializer.serialize_map(std::option::Option::None)?;"
+    );
+    for f in &s.fields {
+        match &f.ty {
+            FieldType::Required(_) | FieldType::RequiredNullable(_) => {
                 let _ = writeln!(
                     out,
-                    "{indent}    pub {}: Option<Option<{}>>,",
-                    f.rust_name,
-                    type_str(ty)
+                    "{indent}        map.serialize_entry({:?}, &self.{})?;",
+                    f.json_name, f.rust_name
+                );
+            }
+            FieldType::Optional(_) | FieldType::OptionalNullable(_) => {
+                let _ = writeln!(
+                    out,
+                    "{indent}        if let std::option::Option::Some(ref v) = self.{} {{ map.serialize_entry({:?}, v)?; }}",
+                    f.rust_name, f.json_name
                 );
             }
         }
     }
-    let _ = writeln!(out, "{indent}    #[serde(flatten)]");
     let _ = writeln!(
         out,
-        "{indent}    pub {}: std::collections::BTreeMap<String, {}>,",
-        s.extra_field,
+        "{indent}        for (k, v) in &self.{} {{ map.serialize_entry(k, v)?; }}",
+        s.extra_field
+    );
+    let _ = writeln!(out, "{indent}        map.end()");
+    let _ = writeln!(out, "{indent}    }}");
+    let _ = writeln!(out, "{indent}}}");
+
+    // Direct `Deserialize` (no `#[serde(flatten)]` Content buffering).
+    let _ = writeln!(
+        out,
+        "{indent}impl<'de> serde::Deserialize<'de> for {} {{",
+        s.name
+    );
+    let _ = writeln!(out, "{indent}    #[inline(never)]");
+    let _ = writeln!(
+        out,
+        "{indent}    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {{"
+    );
+    let _ = writeln!(out, "{indent}        struct V;");
+    let _ = writeln!(
+        out,
+        "{indent}        impl<'de> serde::de::Visitor<'de> for V {{"
+    );
+    let _ = writeln!(out, "{indent}            type Value = {};", s.name);
+    let _ = writeln!(
+        out,
+        "{indent}            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{ f.write_str({:?}) }}",
+        s.name
+    );
+    let _ = writeln!(
+        out,
+        "{indent}            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<{}, A::Error> {{",
+        s.name
+    );
+    for (i, f) in s.fields.iter().enumerate() {
+        let acc_ty = match &f.ty {
+            FieldType::Required(ty) | FieldType::Optional(ty) => {
+                format!("std::option::Option<{}>", type_str(ty))
+            }
+            FieldType::RequiredNullable(ty) | FieldType::OptionalNullable(ty) => {
+                format!("std::option::Option<std::option::Option<{}>>", type_str(ty))
+            }
+        };
+        let _ = writeln!(
+            out,
+            "{indent}                let mut f_{i}: {acc_ty} = std::option::Option::None;"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{indent}                let mut f_extra: std::collections::BTreeMap<std::string::String, {}> = std::collections::BTreeMap::new();",
         type_str(&s.extra_value)
     );
+    let _ = writeln!(
+        out,
+        "{indent}                while let std::option::Option::Some(key) = map.next_key::<std::string::String>()? {{"
+    );
+    if s.fields.is_empty() {
+        let _ = writeln!(
+            out,
+            "{indent}                    f_extra.insert(key, map.next_value()?);"
+        );
+    } else {
+        let _ = writeln!(out, "{indent}                    match key.as_str() {{");
+        for (i, f) in s.fields.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "{indent}                        {:?} => f_{i} = std::option::Option::Some(map.next_value()?),",
+                f.json_name
+            );
+        }
+        let _ = writeln!(
+            out,
+            "{indent}                        _ => {{ f_extra.insert(key, map.next_value()?); }}"
+        );
+        let _ = writeln!(out, "{indent}                    }}");
+    }
+    let _ = writeln!(out, "{indent}                }}");
+    let _ = writeln!(
+        out,
+        "{indent}                std::result::Result::Ok({} {{",
+        s.name
+    );
+    for (i, f) in s.fields.iter().enumerate() {
+        match &f.ty {
+            FieldType::Required(_) | FieldType::RequiredNullable(_) => {
+                let _ = writeln!(
+                    out,
+                    "{indent}                    {}: f_{i}.ok_or_else(|| serde::de::Error::missing_field({:?}))?,",
+                    f.rust_name, f.json_name
+                );
+            }
+            FieldType::Optional(_) | FieldType::OptionalNullable(_) => {
+                let _ = writeln!(out, "{indent}                    {}: f_{i},", f.rust_name);
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{indent}                    {}: f_extra,",
+        s.extra_field
+    );
+    let _ = writeln!(out, "{indent}                }})");
+    let _ = writeln!(out, "{indent}            }}");
+    let _ = writeln!(out, "{indent}        }}");
+    let _ = writeln!(out, "{indent}        deserializer.deserialize_map(V)");
+    let _ = writeln!(out, "{indent}    }}");
     let _ = writeln!(out, "{indent}}}");
     let _ = writeln!(out);
 }
@@ -197,13 +444,70 @@ fn emit_struct(out: &mut String, s: &StructDef, indent: &str) {
 fn emit_enum(out: &mut String, e: &EnumDef, indent: &str) {
     let _ = writeln!(
         out,
-        "{indent}#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]"
+        "{indent}#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]"
     );
     let _ = writeln!(out, "{indent}pub enum {} {{", e.name);
-    for (variant, raw) in &e.variants {
-        let _ = writeln!(out, "{indent}    #[serde(rename = {raw:?})]");
+    for (variant, _) in &e.variants {
         let _ = writeln!(out, "{indent}    {variant},");
     }
+    let _ = writeln!(out, "{indent}}}");
+    let _ = writeln!(out, "{indent}impl serde::Serialize for {} {{", e.name);
+    let _ = writeln!(
+        out,
+        "{indent}    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {{"
+    );
+    let _ = writeln!(
+        out,
+        "{indent}        serializer.serialize_str(match self {{"
+    );
+    for (variant, raw) in &e.variants {
+        let _ = writeln!(out, "{indent}            Self::{variant} => {raw:?},");
+    }
+    let _ = writeln!(out, "{indent}        }})");
+    let _ = writeln!(out, "{indent}    }}");
+    let _ = writeln!(out, "{indent}}}");
+    let _ = writeln!(
+        out,
+        "{indent}impl<'de> serde::Deserialize<'de> for {} {{",
+        e.name
+    );
+    let _ = writeln!(
+        out,
+        "{indent}    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {{"
+    );
+    let _ = writeln!(out, "{indent}        struct V;");
+    let _ = writeln!(
+        out,
+        "{indent}        impl<'de> serde::de::Visitor<'de> for V {{"
+    );
+    let _ = writeln!(out, "{indent}            type Value = {};", e.name);
+    let _ = writeln!(
+        out,
+        "{indent}            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{ f.write_str({:?}) }}",
+        e.name
+    );
+    let _ = writeln!(
+        out,
+        "{indent}            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<{}, E> {{",
+        e.name
+    );
+    let _ = writeln!(out, "{indent}                match v {{");
+    for (variant, raw) in &e.variants {
+        let _ = writeln!(
+            out,
+            "{indent}                    {raw:?} => std::result::Result::Ok({}::{variant}),",
+            e.name
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{indent}                    _ => std::result::Result::Err(E::unknown_variant(v, &[])),"
+    );
+    let _ = writeln!(out, "{indent}                }}");
+    let _ = writeln!(out, "{indent}            }}");
+    let _ = writeln!(out, "{indent}        }}");
+    let _ = writeln!(out, "{indent}        deserializer.deserialize_str(V)");
+    let _ = writeln!(out, "{indent}    }}");
     let _ = writeln!(out, "{indent}}}");
     let _ = writeln!(out);
 }
@@ -336,16 +640,21 @@ fn emit_roundtrip_dispatch(out: &mut String, contracts: &[ContractIr]) {
 
 fn type_str(ty: &RustType) -> String {
     match ty {
-        RustType::String => "String".into(),
+        RustType::String => "std::string::String".into(),
         RustType::U64 => "u64".into(),
         RustType::I64 => "i64".into(),
         RustType::F64 => "f64".into(),
         RustType::Bool => "bool".into(),
         RustType::Null => "()".into(),
         RustType::Value => "serde_json::Value".into(),
-        RustType::Vec(inner) => format!("Vec<{}>", type_str(inner)),
-        RustType::Map(inner) => format!("std::collections::BTreeMap<String, {}>", type_str(inner)),
-        RustType::Option(inner) => format!("Option<{}>", type_str(inner)),
+        RustType::Vec(inner) => format!("std::vec::Vec<{}>", type_str(inner)),
+        RustType::Map(inner) => {
+            format!(
+                "std::collections::BTreeMap<std::string::String, {}>",
+                type_str(inner)
+            )
+        }
+        RustType::Option(inner) => format!("std::option::Option<{}>", type_str(inner)),
         RustType::Named(name) => name.clone(),
         RustType::Open(name) => format!("hgl_ai_kit::contract::Open<{name}>"),
     }
