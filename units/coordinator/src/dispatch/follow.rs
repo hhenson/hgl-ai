@@ -250,11 +250,7 @@ impl WorkSets {
             .is_some_and(|(at, tip)| at.newer(&plan.through) && tip != latest.main);
         let mut train = BTreeSet::new();
         if let Some(queue) = hub.doc_get(&format!("doc.lander.queue.{repo}")).await? {
-            ensure!(
-                crate::schema::accepts("doc.lander.queue.v1", &queue.value)
-                    && queue.value["repo"] == plan.repo,
-                "unreadable lander queue"
-            );
+            landing::readable(&queue, &plan.repo)?;
             for ask in queue.value["asks"].as_array().context("missing asks")? {
                 // Only the final member is marked under_way at dispatch.
                 // Until membership is explicit, protect the whole queue.

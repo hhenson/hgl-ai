@@ -1376,6 +1376,24 @@ mod tests {
         j
     }
 
+    /// The names are the contract with the bridge (units/bridge/README.md, `claims.rs`).
+    #[test]
+    fn a_reader_has_locks_of_its_own_and_every_other_turn_the_tasks() {
+        let of = |v: &Value| {
+            let j = Job::parse(v).unwrap();
+            j.locks().strip_prefix(&j.key()).map(str::to_owned).unwrap()
+        };
+        let mut staged = request();
+        staged["seat"]["role"] = json!("review-final");
+        staged["notes"][0]["note"]["env"]["to_parts"] = staged["seat"].clone();
+        assert_eq!(of(&request()), "=read-review");
+        assert_eq!(of(&staged), "=read-review-final");
+        assert_eq!(of(&signoff()), "=read-topic-arch");
+        for name in ["assign", "pin-worker", "round-end-alone"] {
+            assert_eq!(of(&example(name)), "", "{name}");
+        }
+    }
+
     #[test]
     fn a_patch_names_only_the_files_whose_text_is_not_utf8() {
         let patch = b"diff --git a/new b/new\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+caf\xe9\n\

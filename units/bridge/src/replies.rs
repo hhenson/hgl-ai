@@ -872,6 +872,29 @@ fn clean(body: &Value) -> bool {
         })
 }
 
+/// What keeps a run that states a pass from being [`clean`].
+fn unclean(run: &Value) -> String {
+    let count = |key: &str| match run["tests"][key].as_u64() {
+        Some(n) => format!("{n} {key}"),
+        None => format!("no count of {key}"),
+    };
+    let counts = ["passed", "failed", "skipped"].map(count).join(", ");
+    let Some(steps) = run["steps"].as_array() else {
+        return format!("tests: {counts}; no steps");
+    };
+    let bad: Vec<_> = steps
+        .iter()
+        .filter(|s| !matches!(s["status"].as_str(), Some("pass" | "skipped")))
+        .map(|s| s["name"].as_str().unwrap_or("unnamed"))
+        .collect();
+    let steps = if bad.is_empty() {
+        "none".into()
+    } else {
+        bad.join(", ")
+    };
+    format!("tests: {counts}; steps that did not pass: {steps}")
+}
+
 fn tested(ask: &Value, body: &Value) -> bool {
     let Some(kind) = body["kind"].as_str() else {
         return false;
@@ -1413,6 +1436,18 @@ async fn succeeds(bus: &Bus, of: &str, origin: &Value, work: &Value) -> Result<b
 /// again from the replaced one for this ask, or with what replaced that `fresh` in turn.
 /// No record links a build that was made again by hand, so [`sole`] decides between those.
 async fn follows(bus: &Bus, of: &str, origin: &Value, work: &Value) -> Result<bool> {
+    follows_among(bus, of, origin, work, None).await
+}
+
+/// [`follows`], where `known` are the records of all that was tried at what `work` was
+/// asked, if the caller has read them.
+async fn follows_among(
+    bus: &Bus,
+    of: &str,
+    origin: &Value,
+    work: &Value,
+    known: Option<&[Value]>,
+) -> Result<bool> {
     if work["asked"] != origin["asked"] {
         return Ok(false);
     }
@@ -1450,7 +1485,10 @@ async fn follows(bus: &Bus, of: &str, origin: &Value, work: &Value) -> Result<bo
             next.push(fresh);
         }
         // Two events can name one ask and one build. Only the same one is this work's.
-        let mut tries = kindred(bus, of, work).await?;
+        let mut tries = match known {
+            Some(known) => known.to_vec(),
+            None => kindred(bus, of, work).await?,
+        };
         tries.retain(|r| r["asked"] == work["asked"]);
         // Two attempts at this ask can have had the one result. It is asked again for one
         // of them, which answers for both.
@@ -1616,17 +1654,22 @@ async fn gone(bus: &Bus, build: &Value, run: Option<&str>, last: bool) -> Result
 }
 
 /// How often [`still_tested`] and [`kindred`] read in all, where what it read changes meanwhile.
-const READINGS: usize = 5;
+pub(super) const READINGS: usize = 5;
 
-/// Refuse a Ready whose `tested` names a run or a build that no longer counts, by the
-/// rules of its admission ([`worked`]). All that it read, the retries of each run
-/// included, is checked together at the end ([`Reads::current`]).
-pub(super) async fn still_tested(bus: &Bus, tested: &Value) -> Result<()> {
+/// Refuse the Ready `draft` whose `tested` names a run that is no release pass of its
+/// head, or a run or a build that no longer counts, by the rules of its admission
+/// ([`worked`]). All that it read, the retries of each run included, is checked together
+/// at the end ([`Reads::current`]). Only a refusal that rests on current records stands.
+pub(super) async fn still_tested(bus: &Bus, draft: &Draft) -> Result<()> {
+    let Some(tested) = draft.body.get("tested") else {
+        return Ok(());
+    };
+    let head = draft.about.as_ref().and_then(|about| about.head.as_deref());
+    let head = head.context("a Ready with `tested` names no head")?;
     for _ in 0..READINGS {
-        let (counts, reads) = tracked(tested_counts(bus, tested)).await;
-        counts?;
+        let (counts, reads) = tracked(tested_counts(bus, tested, head)).await;
         if reads.current(bus).await {
-            return Ok(());
+            return counts;
         }
     }
     anyhow::bail!("the records of the Ready's test run are not known to be current")
@@ -1634,7 +1677,7 @@ pub(super) async fn still_tested(bus: &Bus, tested: &Value) -> Result<()> {
 
 /// One reading for [`still_tested`]. It takes the retries that the index has so far, which
 /// proves nothing until the reads are found to be current.
-async fn tested_counts(bus: &Bus, tested: &Value) -> Result<()> {
+async fn tested_counts(bus: &Bus, tested: &Value, head: &str) -> Result<()> {
     let id = |key: &str| tested[key].as_str().context("incomplete `tested`");
     let (run_id, build_id) = (id("run")?, id("build")?);
     let none =
@@ -1648,12 +1691,33 @@ async fn tested_counts(bus: &Bus, tested: &Value) -> Result<()> {
         run["build"] == build_id,
         "test run {run_id} is not of build {build_id}"
     );
+    let of_head = |what: &str, work: &Value| {
+        let of = work["head"].as_str().unwrap_or("no head");
+        ensure!(of == head, "{what} is of {of}, and the Ready is of {head}");
+        Ok(())
+    };
+    of_head(&format!("test run {run_id}"), &run)?;
+    let status = run["status"].as_str().unwrap_or("unknown");
+    ensure!(
+        status == "pass",
+        "test run {run_id} did not pass: its status is {status}"
+    );
+    ensure!(
+        clean(&run),
+        "test run {run_id} states a pass, and its results are not clean: {}",
+        unclean(&run)
+    );
+    ensure!(
+        run["kind"] == "release" && run["purpose"] == "ready",
+        "test run {run_id} is not the release run of a Ready build"
+    );
     let source = match run["reused"]["from"].as_str() {
         Some(from) => Some(read(RUNS, from).await?),
         None => None,
     };
     let index = &bus.bound.kin;
     let followed = index.known.lock().unwrap().followed;
+    let mut retries = Vec::new();
     for run in std::iter::once(&run).chain(&source) {
         let key = kin_of(run);
         let names = if followed {
@@ -1661,12 +1725,29 @@ async fn tested_counts(bus: &Bus, tested: &Value) -> Result<()> {
         } else {
             index.listed(bus, RUNS, &key).await?
         };
+        let tries = read_kin(bus, RUNS, key, names).await?;
         ensure!(
-            !has_fence(&read_kin(bus, RUNS, key, names).await?),
+            !has_fence(&tries),
             "test run {run_id} no longer counts: its build is made again"
         );
+        retries.push(tries);
     }
     let build = read(BUILDS, build_id).await?;
+    of_head(&format!("build {build_id}"), &build)?;
+    let status = build["status"].as_str().unwrap_or("unknown");
+    ensure!(
+        status == "pass",
+        "build {build_id} did not pass: its status is {status}"
+    );
+    ensure!(
+        build["purpose"] == "ready",
+        "build {build_id} is not a Ready build"
+    );
+    let (event, request) = (&run["asked"]["event"], &build["asked"]["request"]["body"]);
+    ensure!(
+        restates(&run, event, &build) && frozen(event, request, &build),
+        "test run {run_id} is not the one that build {build_id} was to have"
+    );
     if let Some(Gone { of, id, why }) = gone(bus, &build, Some(run_id), false).await? {
         let what = if of == RUNS { "test run" } else { "build" };
         match why {
@@ -1675,6 +1756,12 @@ async fn tested_counts(bus: &Bus, tested: &Value) -> Result<()> {
             Why::Later => anyhow::bail!("{what} {id} no longer counts: another attempt does"),
         }
     }
+    // The first are those of the run itself.
+    ensure!(
+        sole_among(bus, RUNS, &run, &retries[0]).await?,
+        "test run {run_id} no longer counts alone: another attempt at it has a result of its \
+         own, or is to have one"
+    );
     Ok(())
 }
 
@@ -1683,18 +1770,24 @@ async fn tested_counts(bus: &Bus, tested: &Value) -> Result<()> {
 /// whichever note comes first, and so do two runs of one event. Each attempt that was
 /// replaced has to lead to `work` as well: until its successor has ended, no other is it.
 async fn sole(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
+    sole_among(bus, of, work, &kindred(bus, of, work).await?).await
+}
+
+/// [`sole`], where `others` are the records of all that was tried at what `work` was asked.
+async fn sole_among(bus: &Bus, of: &str, work: &Value, others: &[Value]) -> Result<bool> {
     let result = |r: &Value| {
         let id = r["reused"]["from"].as_str().or(r["id"].as_str());
         id.map(str::to_owned)
     };
-    let others = kindred(bus, of, work).await?;
     // A retry can have a different run id. A fence voids every result
     // for this ask and build, including before Builder publishes the link.
     if of == RUNS && others.iter().any(|r| r["ready_rebuild"] == true) {
         return Ok(false);
     }
     for other in others.iter().filter(|r| r["asked"] == work["asked"]) {
-        if replacement(bus, of, other).await?.is_some() && !follows(bus, of, other, work).await? {
+        if replacement(bus, of, other).await?.is_some()
+            && !follows_among(bus, of, other, work, Some(others)).await?
+        {
             return Ok(false);
         }
         if matches!(other["status"].as_str(), Some("pass" | "fail"))
@@ -3249,7 +3342,6 @@ pub(super) mod tests {
     pub const STRAY: &str = "20261217-020000-cccccc";
     const OF: &str = "doc.bridge.seat.control.desk";
 
-    /// A bridge with the hub of the builder's and the tester's records.
     /// Write a record under `of` on the connection of the unit that has it.
     pub async fn upsert(hub: &dyn Hub, of: &str, record: &Value) {
         let name = format!("{of}{}", record["id"].as_str().unwrap());
@@ -3261,6 +3353,7 @@ pub(super) mod tests {
         put.unwrap();
     }
 
+    /// A bridge with the hub of the builder's and the tester's records.
     struct Rig {
         bus: Bus,
         builder: Arc<dyn Hub>,

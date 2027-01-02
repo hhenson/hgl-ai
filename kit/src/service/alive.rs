@@ -72,6 +72,7 @@ pub(super) fn start(
     hub: Arc<dyn Hub>,
     file: Option<PathBuf>,
     trouble: Trouble,
+    timing: crate::settings::Timing,
 ) -> Option<Beats> {
     let Some(host) = up.host.clone() else {
         tracing::warn!(%unit, "no sign of life: this host has no name");
@@ -97,8 +98,8 @@ pub(super) fn start(
             every_s: DEFAULT,
             silent_after: Alive::SILENT_AFTER,
         },
-        every: Every::new(file.clone(), "alive_every", DEFAULT, MOST),
-        silent_after: silent_after(file),
+        every: Every::new(file.clone(), "alive_every", DEFAULT, MOST).with_timing(timing.clone()),
+        silent_after: silent_after(file).with_timing(timing),
         last: None,
         trouble,
     };

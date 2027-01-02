@@ -11,14 +11,14 @@ use std::{
     num::NonZeroU64,
 };
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct LandingSettings {
     github: Github,
     #[serde(rename = "landing")]
     _landing: Landing,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 struct Landing {
     #[serde(default)]
     revoked: Vec<Revocation>,
@@ -28,7 +28,7 @@ struct Landing {
 
 /// A row of `landing.revoked`, refused unless it is exact. A row read loosely
 /// would revoke nothing, or all that its host ever sent.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Revocation {
     identity: String,
     through_seq: Option<NonZeroU64>,
@@ -81,12 +81,12 @@ impl<'de> Deserialize<'de> for Revocation {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 struct Github {
     gate: BTreeMap<String, Gate>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 struct Gate {
     #[serde(deserialize_with = "tier3_paths")]
@@ -131,7 +131,7 @@ fn prefixes<'de, D: Deserializer<'de>>(input: D, empty: &str) -> Result<Vec<Stri
     Ok(paths)
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(try_from = "bool")]
 struct Disabled;
 impl TryFrom<bool> for Disabled {
@@ -141,14 +141,14 @@ impl TryFrom<bool> for Disabled {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Hosted {
     Required,
     Advisory,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 struct Unit {
     verdicts: Vec<Platform>,
     #[serde(default, rename = "left_out")]
@@ -242,7 +242,7 @@ impl Gate {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(try_from = "String")]
 struct Platform;
 impl TryFrom<String> for Platform {
@@ -255,7 +255,7 @@ impl TryFrom<String> for Platform {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 struct Tier {
     review_receipt: Option<bool>,
 }
