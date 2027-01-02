@@ -1024,10 +1024,11 @@ mod tests {
         assert!(reading.row(&own, &task(7)).await.unwrap().work.ended);
     }
 
-    /// A hub with batch reads, which allows nothing but a list.
+    /// A hub with batch reads, optionally allowing `doc_get` too.
     struct Batch {
         hub: MemoryClient,
         lists: Mutex<Vec<String>>,
+        gets: Option<Mutex<Vec<String>>>,
     }
 
     #[async_trait::async_trait]
@@ -1075,8 +1076,12 @@ mod tests {
         async fn settled(&self, _: &str, _: &str, _: &hgl_ai_kit::Place) -> HubResult<bool> {
             unreachable!()
         }
-        async fn doc_get(&self, _: &str) -> HubResult<Option<Doc>> {
-            unreachable!()
+        async fn doc_get(&self, name: &str) -> HubResult<Option<Doc>> {
+            let Some(gets) = &self.gets else {
+                unreachable!()
+            };
+            lock(gets).push(name.to_owned());
+            self.hub.doc_get(name).await
         }
         async fn doc_get_at(&self, _: &str, _: Revision) -> HubResult<Option<Doc>> {
             unreachable!()
@@ -1103,6 +1108,7 @@ mod tests {
         let batch = Batch {
             hub: own.clone(),
             lists: Mutex::default(),
+            gets: None,
         };
         let archive = async |at: u64, of: u64| {
             let doc = json!({"revision":1,"row":Row::new(&task(of))});
@@ -1194,75 +1200,6 @@ mod tests {
         assert_ne!(after.edit, before.edit);
     }
 
-    struct CountingRules {
-        hub: MemoryClient,
-        reads: Mutex<usize>,
-    }
-
-    #[async_trait::async_trait]
-    impl Hub for CountingRules {
-        fn identity(&self) -> &str {
-            self.hub.identity()
-        }
-        fn host(&self) -> Option<&str> {
-            self.hub.host()
-        }
-        fn clock(&self) -> Arc<dyn hgl_ai_kit::Clock> {
-            self.hub.clock()
-        }
-        async fn doc_get(&self, name: &str) -> HubResult<Option<Doc>> {
-            if name == RULES {
-                *lock(&self.reads) += 1;
-            }
-            self.hub.doc_get(name).await
-        }
-        async fn publish(&self, _: Draft) -> HubResult<SendReceipt> {
-            unreachable!()
-        }
-        async fn send_note(&self, _: &str, _: Draft) -> HubResult<SendReceipt> {
-            unreachable!()
-        }
-        async fn send_note_to(&self, _: &hgl_ai_kit::Seat, _: Draft) -> HubResult<SendReceipt> {
-            unreachable!()
-        }
-        async fn request(&self, _: Draft, _: hgl_ai_kit::Time) -> HubResult<Answer> {
-            unreachable!()
-        }
-        async fn requests(&self, _: &str) -> HubResult<hgl_ai_kit::Deliveries> {
-            unreachable!()
-        }
-        async fn pass(&self, _: &Message, _: &str) -> HubResult<SendReceipt> {
-            unreachable!()
-        }
-        async fn answer(&self, _: &Message, _: Value) -> HubResult<()> {
-            unreachable!()
-        }
-        async fn consume(&self, _: &str, _: &[String]) -> HubResult<hgl_ai_kit::Deliveries> {
-            unreachable!()
-        }
-        async fn fetch(&self, _: &str) -> HubResult<Option<Message>> {
-            unreachable!()
-        }
-        async fn settled(&self, _: &str, _: &str, _: &hgl_ai_kit::Place) -> HubResult<bool> {
-            unreachable!()
-        }
-        async fn doc_get_at(&self, _: &str, _: Revision) -> HubResult<Option<Doc>> {
-            unreachable!()
-        }
-        async fn doc_create(&self, _: &str, _: Value) -> HubResult<Revision> {
-            unreachable!()
-        }
-        async fn doc_update(&self, _: &str, _: Value, _: Revision) -> HubResult<Revision> {
-            unreachable!()
-        }
-        async fn doc_watch(&self, _: &str) -> HubResult<hgl_ai_kit::Revisions> {
-            unreachable!()
-        }
-        async fn doc_keys(&self, _: &str) -> HubResult<Vec<String>> {
-            unreachable!()
-        }
-    }
-
     /// Rules are read once per reading and parsed once per revision across readings.
     #[tokio::test]
     async fn rules_are_read_once_per_reading_and_parsed_once_per_revision() {
@@ -1273,14 +1210,16 @@ mod tests {
             .doc_create(RULES, json!({"tasks_in_hand": 2}))
             .await
             .unwrap();
-        let counting = CountingRules {
+        let counting = Batch {
             hub: own,
-            reads: Mutex::new(0),
+            lists: Mutex::default(),
+            gets: Some(Mutex::default()),
         };
+        let reads = || lock(counting.gets.as_ref().unwrap()).len();
 
         let first = reading.rules(&counting).await.unwrap();
         let second = reading.rules(&counting).await.unwrap();
-        assert_eq!(*lock(&counting.reads), 1);
+        assert_eq!(reads(), 1);
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.revision, rev1);
         assert_eq!(first.rules.tasks_in_hand, Some(2));
@@ -1288,7 +1227,7 @@ mod tests {
         // Ending the reading reads the hub again, but reuses the parsed Rules at the same revision.
         reading.end();
         let same = reading.rules(&counting).await.unwrap();
-        assert_eq!(*lock(&counting.reads), 2);
+        assert_eq!(reads(), 2);
         assert!(Arc::ptr_eq(&first, &same));
         assert!(Arc::ptr_eq(&first.rules, &same.rules));
 
@@ -1298,12 +1237,12 @@ mod tests {
             .await
             .unwrap();
         let still = reading.rules(&counting).await.unwrap();
-        assert_eq!(*lock(&counting.reads), 2);
+        assert_eq!(reads(), 2);
         assert_eq!(still.revision, rev1);
 
         reading.end();
         let next = reading.rules(&counting).await.unwrap();
-        assert_eq!(*lock(&counting.reads), 3);
+        assert_eq!(reads(), 3);
         assert_eq!(next.revision, rev2);
         assert_eq!(next.rules.tasks_in_hand, Some(4));
         assert!(!Arc::ptr_eq(&first.rules, &next.rules));
