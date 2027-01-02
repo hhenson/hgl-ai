@@ -726,6 +726,8 @@ async fn lossy(
 #[derive(Clone)]
 enum Fault {
     Drop,
+    /// Drop each delivery with the mark, not the first alone.
+    DropEach,
     Interrupt(Arc<tokio::sync::Notify>),
     LoseReply(Arc<tokio::sync::Notify>),
     /// Drop each listed reply once, in order, notifying on each drop.
@@ -735,6 +737,8 @@ enum Fault {
     CorruptGet,
     /// Answer the request after a batch that ends with the mark with 503.
     NoResponder,
+    /// Create this document before the first delivery with the mark goes on. Nothing is lost.
+    Write(Arc<dyn Hub>, &'static str),
 }
 
 #[derive(Clone)]
@@ -821,6 +825,13 @@ async fn line_gated(
                             }
                             continue;
                         }
+                        if let Fault::Write(hub, name) = &fault {
+                            if has(&mark) && !seen.swap(true, Ordering::SeqCst) {
+                                hub.doc_create(name, json!(1)).await.unwrap();
+                            }
+                            to_client.write_all(&frame).await?;
+                            continue;
+                        }
                         if let Fault::LoseReplies(plan) = &fault {
                             let at = step.load(Ordering::SeqCst);
                             if let Some((want, notify)) = plan.get(at)
@@ -851,7 +862,10 @@ async fn line_gated(
                             to_client.write_all(&frame).await?;
                             continue;
                         }
-                        if has(&mark) && !seen.swap(true, Ordering::SeqCst) {
+                        if has(&mark)
+                            && (!seen.swap(true, Ordering::SeqCst)
+                                || matches!(fault, Fault::DropEach))
+                        {
                             if let Fault::LoseReply(sent) = &fault {
                                 sent.notify_one();
                             } else if matches!(fault, Fault::CorruptGet) {
@@ -1116,8 +1130,54 @@ async fn a_listing_whose_pull_ends_early_is_whole() {
     assert!(lost.load(Ordering::SeqCst));
 }
 
+/// So does one that left its first batch for a reader, as the place is large (hgl-ai#8090).
 #[tokio::test]
-async fn listing_keys_reads_no_bodies_even_with_whole_bucket_rights() {
+async fn a_large_listing_whose_pull_ends_early_is_whole() {
+    let f = Nats::start().await;
+    let direct = f.connect("shelf").await;
+    let keys: Vec<_> = (0..7).map(|i| format!("doc.shelf.big.{i}")).collect();
+    for (i, key) in keys.iter().enumerate() {
+        let size = if i == 6 { 1000 } else { 900_000 };
+        let value = json!("x".repeat(size));
+        direct.doc_create(key, value).await.unwrap();
+    }
+    // Only a reader gives the size in place of the value.
+    let (url, lost) = line(f.hub.url(), "Nats-Msg-Size: 1002", None, Fault::End).await;
+    let key = f.hub.credential("shelf");
+    let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    assert_eq!(hub.doc_keys("doc.shelf.big.").await.unwrap(), keys);
+    assert!(lost.load(Ordering::SeqCst));
+}
+
+/// Where no batch comes whole, a listing of names is the reader's (hgl-ai#8090).
+#[tokio::test]
+async fn a_listing_whose_batch_fails_each_time_comes_from_a_reader() {
+    let f = Nats::start().await;
+    let direct = f.connect("shelf").await;
+    let prefix = "doc.shelf.list.";
+    let keys = ["a", "b", "c"].map(|key| format!("{prefix}{key}"));
+    for key in &keys {
+        direct.doc_create(key, json!(1)).await.unwrap();
+    }
+    // Only a batch names the subject in a header.
+    let mark = "Nats-Subject: $KV.doc_shelf.list.c";
+    let (url, lost) = line(f.hub.url(), mark, None, Fault::DropEach).await;
+    let key = f.hub.credential("shelf");
+    let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    let batch = hub.doc_list(prefix, 4).await;
+    assert!(matches!(batch, Err(HubError::Invalid(_))), "{batch:?}");
+    assert!(lost.load(Ordering::SeqCst));
+    assert_eq!(hub.doc_keys(prefix).await.unwrap(), keys);
+    assert_eq!(hub.key_reads(), (3, 0));
+}
+
+/// A place past the first batch is read as headers. Both ways keep to the same budget.
+#[tokio::test]
+async fn a_large_listing_reads_headers_and_each_way_bounds_its_names() {
     let f = Nats::start().await;
     let hub = f
         .hub
@@ -1126,18 +1186,48 @@ async fn listing_keys_reads_no_bodies_even_with_whole_bucket_rights() {
         .unwrap();
     let prefix = "doc.shelf.list.";
     let keys: Vec<_> = (0..300).map(|i| format!("{prefix}{i:03}")).collect();
-    for key in keys.iter().rev() {
-        hub.doc_create(key, json!("x".repeat(4096))).await.unwrap();
+    for (i, key) in keys.iter().rev().enumerate() {
+        // The size marks the first that a reader gives.
+        let size = if i == 0 { 1000 } else { 16 << 10 };
+        hub.doc_create(key, json!("x".repeat(size))).await.unwrap();
     }
+    let few = "doc.shelf.few.";
+    let one = format!("{few}a");
+    hub.doc_create(&one, json!(1)).await.unwrap();
+    assert_eq!(hub.doc_keys(few).await.unwrap(), [one]);
+    assert_eq!(hub.key_reads(), (0, 0), "a small place needs no reader");
     assert_eq!(hub.doc_keys(prefix).await.unwrap(), keys);
     assert_eq!(hub.key_reads(), (keys.len() as u64, 0));
 
-    let limited = hub.with_key_listing_limit(1);
-    assert!(matches!(
-        limited.doc_keys(prefix).await,
-        Err(HubError::Invalid(_))
-    ));
-    assert_eq!(limited.key_reads(), (keys.len() as u64 + 1, 0));
+    // Another key of the bucket, written between two pulls, does not disturb the reader, as it
+    // does a list at one sequence (hgl-ai#8598).
+    let write = Fault::Write(f.connect("shelf").await, "doc.shelf.sign");
+    let (url, written) = line(f.hub.url(), "Nats-Msg-Size: 1002", None, write).await;
+    let key = f.hub.credential("shelf");
+    let beside = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    assert_eq!(beside.doc_keys(prefix).await.unwrap(), keys);
+    assert!(written.load(Ordering::SeqCst));
+    assert_eq!(beside.key_reads(), (keys.len() as u64, 0), "one reader");
+
+    // Room for more names than the 4 MiB of the first batch bring, and not for all.
+    let name = format!("doc.{}.{}", "shelf", "list.000").capacity();
+    let limited = hub.with_key_listing_limit(280 * (name + 4 * size_of::<String>()));
+    let over = limited.doc_keys(prefix).await;
+    assert!(matches!(over, Err(HubError::Invalid(_))), "{over:?}");
+    let (read, bodies) = limited.key_reads();
+    assert_eq!(bodies, 0);
+    let all = keys.len() as u64;
+    assert!(
+        (all + 1..2 * all).contains(&read),
+        "the reader stops: {read}"
+    );
+    // Without room for one, the batch ends the listing.
+    let limited = limited.with_key_listing_limit(1);
+    assert_eq!(limited.doc_keys(few).await, over);
+    assert_eq!(limited.doc_keys(prefix).await, over);
+    assert_eq!(limited.key_reads(), (read, 0));
     // No part has room for the first name.
     assert!(matches!(
         limited.doc_keys_from(prefix, None).await,
@@ -1174,25 +1264,37 @@ async fn a_document_list_whose_direct_batch_loses_its_last_key_is_whole() {
     for key in keys {
         direct.doc_create(key, json!(1)).await.unwrap();
     }
-    for (mark, fault) in [
-        ("Nats-Subject: $KV.doc_shelf.list.c", Fault::Drop),
-        ("NATS/1.0 204", Fault::DropEnd),
+    let stream = f.hub.admin().get_stream("KV_doc_shelf").await.unwrap();
+    let last = "Nats-Subject: $KV.doc_shelf.list.c";
+    let end = "NATS/1.0 204";
+    // A batch without its end got no answer. Names are then a reader's at once: their batch
+    // is not asked for again until the outage is over (hgl-ai#8090).
+    for (names_only, mark, fault, readers) in [
+        (false, last, Fault::Drop, vec![]),
+        (true, last, Fault::Drop, vec![]),
+        (false, end, Fault::DropEnd, vec![]),
+        (
+            true,
+            end,
+            Fault::DropEnd,
+            vec![DeliverPolicy::LastPerSubject],
+        ),
     ] {
         let (url, lost) = line(f.hub.url(), mark, None, fault).await;
         let key = f.hub.credential("shelf");
         let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
             .await
             .unwrap();
-        let docs = hub.doc_list("doc.shelf.list.", 4).await.unwrap();
-        assert_eq!(
-            docs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
-            keys
-        );
-        let stream = f.hub.admin().get_stream("KV_doc_shelf").await.unwrap();
-        assert!(
-            starts(&stream).await.is_empty(),
-            "retry must stay on direct reads"
-        );
+        let prefix = "doc.shelf.list.";
+        let names = match names_only {
+            true => hub.doc_keys(prefix).await.unwrap(),
+            false => {
+                let docs = hub.doc_list(prefix, 4).await.unwrap();
+                docs.into_iter().map(|d| d.name).collect()
+            }
+        };
+        assert_eq!(names, keys);
+        assert_eq!(starts(&stream).await, readers, "{mark}, {names_only}");
         assert!(lost.load(Ordering::SeqCst));
     }
 }
