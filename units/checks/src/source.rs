@@ -62,6 +62,10 @@ pub trait Source {
     fn units(&self) -> Result<BTreeSet<String>> {
         Ok(self.paths()?.iter().filter_map(|p| unit_of(p)).collect())
     }
+    /// The names of the directories under `libs/` that hold a path of the tree.
+    fn libs(&self) -> Result<BTreeSet<String>> {
+        Ok(self.paths()?.iter().filter_map(|p| lib_of(p)).collect())
+    }
 }
 
 /// Whether `path` names Git repository metadata (`.git`, case-insensitively on any segment).
@@ -129,6 +133,10 @@ fn absent_path_error(err: &std::io::Error) -> bool {
 
 fn unit_of(path: &str) -> Option<String> {
     owner(path).strip_prefix("units/").map(str::to_owned)
+}
+
+fn lib_of(path: &str) -> Option<String> {
+    owner(path).strip_prefix("libs/").map(str::to_owned)
 }
 
 /// For each `git diff`: a submodule's pin counts, also where `.gitmodules` or the
@@ -213,16 +221,28 @@ impl<'a> Replay<'a> {
     pub fn git(&self, args: &[&str]) -> Result<String> {
         text(self.output(args)?, args)
     }
+
+    /// A blob at `tree_ish:path` in this replay store, or `None` where absent or non-blob.
+    pub fn at(&self, tree_ish: &str, path: &str) -> Result<Option<String>> {
+        let bytes = blob_at(
+            |args| self.git(args),
+            |args| self.output(args),
+            tree_ish,
+            path,
+        )?;
+        Ok(bytes.map(|b| String::from_utf8_lossy(&b).into_owned()))
+    }
 }
 
-/// A file at a commit as raw bytes, or `None` where the commit has none. Absence is git's
-/// word, from `ls-tree`; a blob that is listed and cannot be read, or a commit that cannot
-/// be listed, is an error (the check could not judge), never an absence.
-fn at_bytes(root: &Path, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
-    let listed = git(
-        root,
-        &["--literal-pathspecs", "ls-tree", "-z", commit, "--", path],
-    )?;
+/// Read a blob at `commit:path` using `ls-tree` and `cat-file`, returning `None` where absent
+/// or non-blob.
+fn blob_at(
+    run_git: impl Fn(&[&str]) -> Result<String>,
+    run_output: impl Fn(&[&str]) -> Result<Output>,
+    commit: &str,
+    path: &str,
+) -> Result<Option<Vec<u8>>> {
+    let listed = run_git(&["--literal-pathspecs", "ls-tree", "-z", commit, "--", path])?;
     let Some(entry) = nul_fields(&listed).next() else {
         return Ok(None);
     };
@@ -241,7 +261,7 @@ fn at_bytes(root: &Path, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
     if kind != "blob" {
         return Ok(None);
     }
-    let out = git_output(root, &["cat-file", "blob", object])?;
+    let out = run_output(&["cat-file", "blob", object])?;
     if !out.status.success() {
         bail!(
             "git cat-file blob {object} ({commit}:{path}): {}",
@@ -249,6 +269,18 @@ fn at_bytes(root: &Path, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
         );
     }
     Ok(Some(out.stdout))
+}
+
+/// A file at a commit as raw bytes, or `None` where the commit has none. Absence is git's
+/// word, from `ls-tree`; a blob that is listed and cannot be read, or a commit that cannot
+/// be listed, is an error (the check could not judge), never an absence.
+fn at_bytes(root: &Path, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
+    blob_at(
+        |args| git(root, args),
+        |args| git_output(root, args),
+        commit,
+        path,
+    )
 }
 
 /// A file at a commit, or `None` where the commit has none. Absence is git's word, from
@@ -339,8 +371,22 @@ impl Source for Checkout {
     /// Without what is in the index and gone from the disk, by git's own word: a submodule
     /// counts, and paths are compared as bytes, since two may be one as lossy text.
     fn units(&self) -> Result<BTreeSet<String>> {
+        self.dirs_under("units/", unit_of)
+    }
+
+    fn libs(&self) -> Result<BTreeSet<String>> {
+        self.dirs_under("libs/", lib_of)
+    }
+}
+
+impl Checkout {
+    fn dirs_under(
+        &self,
+        prefix: &str,
+        extract: fn(&str) -> Option<String>,
+    ) -> Result<BTreeSet<String>> {
         let list = |args: &[&str]| bytes(git_output(&self.0, args)?, args);
-        let tracked = list(&["ls-files", "-z", "--", "units/"])?;
+        let tracked = list(&["ls-files", "-z", "--", prefix])?;
         let gone = list(&[
             "diff",
             COUNT_PINS,
@@ -349,13 +395,13 @@ impl Source for Checkout {
             "--name-only",
             "-z",
             "--",
-            "units/",
+            prefix,
         ])?;
         let gone: BTreeSet<&[u8]> = gone.split(|b| *b == 0).collect();
         Ok(tracked
             .split(|b| *b == 0)
             .filter(|path| !gone.contains(path))
-            .filter_map(|path| unit_of(&String::from_utf8_lossy(path)))
+            .filter_map(|path| extract(&String::from_utf8_lossy(path)))
             .collect())
     }
 }

@@ -9,6 +9,8 @@ change cannot choose its own. The rows are read again at each check of an attemp
 | --- | --- | --- |
 | only `repository` | any | `repository` |
 | units, with or without `repository` | `units/<unit>/…` | that unit |
+| the same | `libs/<name>/…` | that library |
+| the same | a unit or library with `libs/<other>/lib.toml` (adding or removing its own name in `users` alone) | that unit or library |
 | the same, with a row `kit` or `contracts` | `kit/…`, `contracts/…` | that target |
 | the same, without it | `kit/…`, `contracts/…` | refused: `no gate yet for kit/` |
 | a row `kit` | `kit/Cargo.toml` or `kit/Cargo.lock` with `units/*/Cargo.lock`, nothing else | `kit` |
@@ -28,7 +30,7 @@ change cannot choose its own. The rows are read again at each check of an attemp
   only `repository` whose `main` or merge has a `units/*/unit.toml`.
 - The gate of `repository` can leave out steps ([below](review.md#a-step-left-out)).
 - The unit `repository` has its `tests.toml` at the root. The status names it.
-- `evt.lander.landed` has empty `units` for `repository`, `kit` and `contracts`, also
+- `evt.lander.landed` has empty `units` for `repository`, `kit`, `contracts` and shared libraries, also
   where the kit's change refreshed locks of units: nothing is deployed from them.
 
 ### What is proved
@@ -40,6 +42,8 @@ No ask, label or result adds to it or takes from it.
 | The change | Its targets | Also needed |
 | --- | --- | --- |
 | a unit, or `repository` | that one | |
+| a library (`libs/<name>/`) | that library and its users in `lib.toml`, following listed libraries to the end | |
+| a unit or library updating its own name in `libs/<other>/lib.toml` | both and the users of each library to the end | |
 | `kit`, also with locks of units | `kit` and every unit | `lander.checks` |
 | `contracts` | `contracts` | `lander.checks`, and [the designer's read](review.md#the-designers-read) |
 | any that touches `read_paths` | as above | the designer's read too |

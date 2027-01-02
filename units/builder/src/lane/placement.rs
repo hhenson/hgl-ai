@@ -97,7 +97,10 @@ impl Lane {
         crate::check_head(head)?;
         let read = |dir: &str, tree: &str, first: &str| -> Result<_> {
             crate::check_head(tree)?;
-            let file = crate::unit::path(unit, "recipe.toml");
+            let unit_dir = self
+                .dir_at(dir, tree, unit)?
+                .unwrap_or_else(|| crate::unit::dir(unit));
+            let file = crate::unit::path_in(&unit_dir, "recipe.toml");
             let text = self.git(dir, &["show", &format!("{tree}:{file}")])?;
             let packages = if unit == "release" {
                 self.packages_at(dir, tree, first)?

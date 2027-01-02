@@ -1,0 +1,8 @@
+{
+  "status": "unproved",
+  "job_id": "20261231-120000-aa0008",
+  "event_id": "compiled-train-14-recreated-8",
+  "host": "lab1",
+  "compile_rev": 868,
+  "reason": "EVT stream recreated before original publication could be proved"
+}

@@ -12,13 +12,8 @@ stops the shorter gates and their automatic release tests.
   is known to be no input. The paths are those between the two `main`s, and those between
   the merges of the head with each. The merge with the earlier one is made again, and has to be the
   `tree` that the build states.
-- **No input of a unit** are `design/`, `docs/` and `units/<other>/`, but not
-  `units/checks/` and not a unit that `reads` in `src/past.rs` names for this one:
-  `rules`, `release`, `deploy` and `seat-agy` for `install`, and `builder` for `tester`.
-  `units/checks/unit-reads.tsv` has more rows, as it also counts the tests behind the feature
-  `integration`, which no gate builds or runs (#5517). A new row there needs one in `reads` only
-  if the gate's own build or tests read that unit. The rows of `install` and `tester` are kept to
-  be on the safe side: only tests outside the gate read those units now.
+- **No input of a unit** are `design/`, `docs/`, `units/<other>/` (but not `units/checks/`), and `libs/<lib>/` where `libs/<lib>/lib.toml` does not list the unit directly or transitively.
+  Any library whose `lib.toml` cannot be read or forms a circle is taken as an input.
   A gate of `units/checks` itself runs the changed checks over the whole tree, so each path is
   an input of it (#6035): it counts on a later `main` only if no path differs.
   Any other path, such as `kit/`, `contracts/`, the root's files, `.cargo/` or `ci/`,

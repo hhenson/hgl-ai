@@ -1,5 +1,5 @@
 //! Reading `doc.rules.v2` for the watcher: every limit comes from here, and none is kept
-//! in code (design/v3/3-contracts.md, watcher card).
+//! in code but the defaults of `hub_store` (design/v3/3-contracts.md, watcher card).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,7 +7,7 @@ use chrono::TimeDelta;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{readers::Placements, schema};
+use crate::{hub_store, readers::Placements, schema};
 
 /// The single rules document key (`doc.rules.rules`).
 pub const RULES_KEY: &str = "doc.rules.rules";
@@ -128,6 +128,8 @@ impl Rules {
             "unbound_work",
             "bound_after_task",
             "round_end_owed",
+            "hub_store_full_within",
+            "hub_store_growth_over",
         ] {
             if value["stall_limits"][name]
                 .as_str()
@@ -172,6 +174,12 @@ impl Rules {
             unbound_work: dur(&s.unbound_work),
             bound_after_task: dur(&s.bound_after_task),
             round_end_owed: dur(&s.round_end_owed),
+            hub_store: hub_store::Limits::of(
+                s.hub_store_percent,
+                s.hub_store_critical_percent,
+                dur(&s.hub_store_full_within),
+                dur(&s.hub_store_growth_over),
+            ),
             priority_idle: self
                 .fleet
                 .priority_idle_minutes
@@ -237,9 +245,14 @@ pub struct StallLimitsRaw {
     pub unbound_work: Option<String>,
     pub bound_after_task: Option<String>,
     pub round_end_owed: Option<String>,
+    pub hub_store_percent: Option<u64>,
+    pub hub_store_critical_percent: Option<u64>,
+    pub hub_store_full_within: Option<String>,
+    pub hub_store_growth_over: Option<String>,
 }
 
-/// Resolved stall limits from `doc.rules.v2`. Absent rows mean no limit is set.
+/// Resolved stall limits from `doc.rules.v2`. Absent rows mean no limit is set, but for
+/// those of `hub_store`, which have defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Limits {
     pub stale_bridge: Option<TimeDelta>,
@@ -269,6 +282,7 @@ pub struct Limits {
     pub unbound_work: Option<TimeDelta>,
     pub bound_after_task: Option<TimeDelta>,
     pub round_end_owed: Option<TimeDelta>,
+    pub hub_store: hub_store::Limits,
     pub priority_idle: Option<TimeDelta>,
     pub idle_intake: Option<TimeDelta>,
 }

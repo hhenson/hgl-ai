@@ -1,0 +1,33 @@
+{
+  "env": {
+    "id": "main-steps-not-run",
+    "kind": "evt.builder.main-steps",
+    "v": 1,
+    "time": "20270101T150100Z",
+    "sender": "builder.build-a",
+    "about": {
+      "repo": "demo",
+      "head": "1111111111111111111111111111111111111111"
+    }
+  },
+  "body": {
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "named": {
+      "part": "test",
+      "steps": [
+        "unit"
+      ]
+    },
+    "id": "20270101-150000-aa0004",
+    "host": "build-a",
+    "ask": "ask-main-steps-no-builder",
+    "main_head": "4444444444444444444444444444444444444444",
+    "status": "not-run",
+    "steps": [],
+    "not_run_cause": "no-builder"
+  }
+}

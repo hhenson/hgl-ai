@@ -6,6 +6,7 @@ use crate::{
     evidence::carry::files,
     git::{GitWorkspace, full_head},
     landing::Staged,
+    libs::{LibUsers, read_users_for_past},
     plan,
     standing::Unmet,
 };
@@ -63,21 +64,6 @@ impl AskedOn {
     }
 }
 
-/// The other units whose change voids a gate of this one. It is no copy of
-/// `units/checks/unit-reads.tsv`, which has each read of another unit, also by the tests behind
-/// the feature `integration`. A gate neither builds nor runs those, so a row there needs one here
-/// only if the gate's own build or tests read it (hgl-ai#5517). Each more holds up landings:
-/// with all of them a waiting `install` would hold up nearly every unit (`stack.rs`).
-fn reads(unit: &str) -> &'static [&'static str] {
-    match unit {
-        // Both rows are kept to be on the safe side, from when the tests that read these were in
-        // the gate. Those of `tester` are now in `units/tester/integration/repeat/packs.rs`.
-        "install" => &["rules", "release", "deploy", "seat-agy"],
-        "tester" => &["builder"],
-        _ => &[],
-    }
-}
-
 /// Whether a gate of this unit can count on a later main at all. Each path can be an
 /// input of a whole repository, and the plans of an area are in a unit.
 fn carries(unit: &str) -> bool {
@@ -95,26 +81,47 @@ fn plans(unit: &str, path: &str) -> bool {
 /// (hgl-ai#5722), so a pass is of that tree alone (hgl-ai#6035).
 const CHECKS: &str = "checks";
 
-/// Whether this path is known to be no input of the unit's gate. `units/checks` judges
-/// every unit, and each path is an input of its own gate.
-fn spares(unit: &str, path: &str) -> bool {
+/// Whether this path is known to be no input of the unit's gate, given the transitive
+/// users of each shared library from `libs/<name>/lib.toml`. `units/checks` judges every
+/// unit, and each path is an input of its own gate. Any library absent from `lib_users`
+/// (unreadable, cyclic, or not loaded) is conservatively treated as an input.
+fn spares_with(unit: &str, path: &str, lib_users: &LibUsers) -> bool {
     if unit == CHECKS || plans(unit, path) {
         return false;
     }
     let mut parts = path.splitn(3, '/');
     match (parts.next(), parts.next(), parts.next()) {
         (Some("design" | "docs"), Some(_), _) => true,
-        (Some("units"), Some(other), Some(_)) => {
-            other != unit && other != CHECKS && !reads(unit).contains(&other)
+        (Some("units"), Some(other), Some(_)) => other != unit && other != CHECKS,
+        (Some("libs"), Some(lib), Some(_)) => {
+            lib != unit
+                && lib_users
+                    .get(lib)
+                    .is_some_and(|users| !users.contains(unit))
         }
         _ => false,
     }
 }
 
+#[cfg(test)]
+fn spares(unit: &str, path: &str) -> bool {
+    spares_with(unit, path, &LibUsers::new())
+}
+
 /// Whether a gate of this unit no longer counts once a change of these paths has landed.
 /// It is the one test of whether a change depends on another.
+#[cfg(test)]
 pub(crate) fn voided_by(unit: &str, paths: &BTreeSet<String>) -> bool {
-    !carries(unit) || !paths.iter().all(|path| spares(unit, path))
+    voided_by_with(unit, paths, &LibUsers::new())
+}
+
+/// [voided_by] with transitive library users read from `libs/<name>/lib.toml`.
+pub(crate) fn voided_by_with(unit: &str, paths: &BTreeSet<String>, lib_users: &LibUsers) -> bool {
+    !carries(unit) || !paths.iter().all(|path| spares_with(unit, path, lib_users))
+}
+
+fn touches_libs(paths: &BTreeSet<String>) -> bool {
+    paths.iter().any(|path| path.starts_with("libs/"))
 }
 
 /// Whether the inputs of a gate of this unit are the same at both commits. Two that cannot
@@ -124,7 +131,14 @@ pub(crate) async fn same_inputs(ws: &GitWorkspace, unit: &str, from: &str, to: &
         return true;
     }
     match files(ws, from, to, false).await {
-        Ok(paths) => !voided_by(unit, &paths),
+        Ok(paths) => {
+            let lib_users = if touches_libs(&paths) {
+                read_users_for_past(ws, &[from, to]).await
+            } else {
+                LibUsers::new()
+            };
+            !voided_by_with(unit, &paths, &lib_users)
+        }
         Err(_) => false,
     }
 }
@@ -133,8 +147,8 @@ pub(crate) async fn same_inputs(ws: &GitWorkspace, unit: &str, from: &str, to: &
 pub struct Past<'a> {
     ws: &'a GitWorkspace,
     staged: &'a Staged,
-    /// The target that changed.
-    unit: &'a str,
+    /// Every target gated by this change (the changed target first).
+    targets: Vec<String>,
     /// The gates of this ask alone.
     asked: &'a [AskedOn],
     known: Mutex<BTreeMap<String, Option<Base>>>,
@@ -147,10 +161,19 @@ impl<'a> Past<'a> {
         unit: &'a str,
         asked: &'a [AskedOn],
     ) -> Self {
+        Self::for_targets(ws, staged, vec![unit.to_owned()], asked)
+    }
+
+    pub(crate) fn for_targets(
+        ws: &'a GitWorkspace,
+        staged: &'a Staged,
+        targets: Vec<String>,
+        asked: &'a [AskedOn],
+    ) -> Self {
         Self {
             ws,
             staged,
-            unit,
+            targets,
             asked,
             known: Default::default(),
         }
@@ -176,7 +199,11 @@ impl<'a> Past<'a> {
     }
 
     async fn counts_as(&self, main: &str, staged: bool) -> Result<Option<Base>> {
-        if !carries(self.unit) || !full_head(main) || main == self.staged.main {
+        if self.targets.is_empty()
+            || !self.targets.iter().all(|t| carries(t))
+            || !full_head(main)
+            || main == self.staged.main
+        {
             return Ok(None);
         }
         let known = self.known.lock().expect("mains").get(main).cloned();
@@ -189,28 +216,38 @@ impl<'a> Past<'a> {
         Ok(base)
     }
 
+    async fn spared_between(&self, from: &str, to: &str) -> Result<bool> {
+        let paths = match files(self.ws, from, to, false).await {
+            Ok(paths) => paths,
+            Err(e) if e.is::<Unmet>() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let lib_users = if touches_libs(&paths) {
+            read_users_for_past(self.ws, &[from, to]).await
+        } else {
+            LibUsers::new()
+        };
+        Ok(self
+            .targets
+            .iter()
+            .all(|target| !voided_by_with(target, &paths, &lib_users)))
+    }
+
     async fn compare(&self, main: &str, saved: bool) -> Result<Option<Base>> {
         let (ws, staged) = (self.ws, self.staged);
         // Those under a staged merge can land as other merges, so it is no ancestor.
         if !saved && !ws.is_ancestor(main, &staged.main).await? {
             return Ok(None);
         }
-        let spared = |paths: &BTreeSet<String>| !voided_by(self.unit, paths);
         // The recipe is read from main, all else from the merge.
-        match files(ws, main, &staged.main, false).await {
-            Ok(paths) if spared(&paths) => {}
-            Ok(_) => return Ok(None),
-            Err(e) if e.is::<Unmet>() => return Ok(None),
-            Err(e) => return Err(e),
+        if !self.spared_between(main, &staged.main).await? {
+            return Ok(None);
         }
         let Some(tree) = ws.merge_tree(main, &staged.head).await? else {
             return Ok(None);
         };
-        match files(ws, &tree, &staged.tree, false).await {
-            Ok(paths) if spared(&paths) => {}
-            Ok(_) => return Ok(None),
-            Err(e) if e.is::<Unmet>() => return Ok(None),
-            Err(e) => return Err(e),
+        if !self.spared_between(&tree, &staged.tree).await? {
+            return Ok(None);
         }
         Ok(Some(Base {
             main: main.to_owned(),
@@ -245,26 +282,28 @@ mod tests {
             ("tree", "units/tree/src/lib.rs", false),
             ("tree", "units/checks/src/change.rs", false),
             ("tree", "units/rules/unit.toml", true),
-            ("install", "units/rules/unit.toml", false),
-            ("install", "units/release/unit.toml", false),
-            ("install", "units/deploy/unit.toml", false),
-            ("install", "units/seat-agy/unit.toml", false),
-            // Only tests outside the gate read these.
+            // No hardcoded cross-unit reads remain: units meet only at contracts and libraries.
+            ("install", "units/rules/unit.toml", true),
+            ("install", "units/release/unit.toml", true),
+            ("install", "units/deploy/unit.toml", true),
+            ("install", "units/seat-agy/unit.toml", true),
             ("install", "units/tree/unit.toml", true),
             ("install", "units/usage/unit.toml", true),
             ("tester", "units/cap/src/lib.rs", true),
             ("builder", "units/cap/src/lib.rs", true),
             ("builder", "units/usage/src/main.rs", true),
-            ("tester", "units/builder/tests.toml", false),
-            ("tester", "units/builder/plans/hgl-ai/kit/tests.toml", false),
+            ("tester", "units/builder/tests.toml", true),
+            ("tester", "units/builder/plans/hgl-ai/kit/tests.toml", true),
             (
                 "tester",
                 "units/builder/plans/hgl-ai/contracts/tests.toml",
-                false,
+                true,
             ),
             ("tester", "units/tree/unit.toml", true),
             ("builder", "units/tester/tests.toml", true),
             ("tree", "units/README.md", false),
+            ("tree", "libs/README.md", false),
+            ("tree", "libs/recipe/src/lib.rs", false),
             ("tree", "units", false),
             ("tree", "docs", false),
             ("tree", "kit/src/lib.rs", false),
@@ -286,9 +325,53 @@ mod tests {
             ("checks", "docs/roles.md", false),
             ("checks", "design/v3/5-build-and-change.md", false),
             ("checks", "kit/src/lib.rs", false),
+            ("checks", "libs/recipe/src/lib.rs", false),
             ("checks", "new", false),
         ] {
             assert_eq!(spares(unit, path), spared, "{unit} {path}");
+        }
+    }
+
+    #[test]
+    fn a_library_change_voids_its_transitive_users_and_spares_all_others() {
+        let mut lib_users = LibUsers::new();
+        let set = |names: &[&str]| {
+            names
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        // recipe -> [checks, engine] -> engine -> [builder, tester]
+        lib_users.insert(
+            "recipe".into(),
+            set(&["builder", "checks", "engine", "tester"]),
+        );
+        lib_users.insert("engine".into(), set(&["builder", "tester"]));
+        lib_users.insert("capcall".into(), set(&["roles"]));
+        for (unit, path, spared) in [
+            // Direct and transitive users of `recipe` are voided.
+            ("recipe", "libs/recipe/src/lib.rs", false),
+            ("engine", "libs/recipe/src/lib.rs", false),
+            ("builder", "libs/recipe/src/lib.rs", false),
+            ("tester", "libs/recipe/src/lib.rs", false),
+            ("checks", "libs/recipe/src/lib.rs", false),
+            // Non-users of `recipe` are spared.
+            ("tree", "libs/recipe/src/lib.rs", true),
+            ("roles", "libs/recipe/src/lib.rs", true),
+            ("capcall", "libs/recipe/src/lib.rs", true),
+            // `engine` voids `builder` and `tester`, spares `recipe` and `tree`.
+            ("builder", "libs/engine/src/lib.rs", false),
+            ("tester", "libs/engine/src/lib.rs", false),
+            ("recipe", "libs/engine/src/lib.rs", true),
+            ("tree", "libs/engine/src/lib.rs", true),
+            // `checks` is never spared by any library.
+            ("checks", "libs/capcall/src/lib.rs", false),
+            // An unknown library (absent from `lib_users`) is conservatively not spared.
+            ("tree", "libs/unknown/src/lib.rs", false),
+            // A file directly under `libs/` is not spared.
+            ("tree", "libs/README.md", false),
+        ] {
+            assert_eq!(spares_with(unit, path, &lib_users), spared, "{unit} {path}");
         }
     }
 

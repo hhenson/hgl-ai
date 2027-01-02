@@ -1,0 +1,29 @@
+{
+  "env": {
+    "id": "ask-main-steps-tests",
+    "kind": "req.builder.main-steps",
+    "v": 1,
+    "time": "20270101T150000Z",
+    "sender": "operator",
+    "about": {
+      "repo": "demo",
+      "head": "1111111111111111111111111111111111111111"
+    },
+    "until": "20270101T150500Z",
+    "reply": "_INBOX.coordinator.main-steps"
+  },
+  "body": {
+    "repo": "demo",
+    "head": "1111111111111111111111111111111111111111",
+    "unit": "cli",
+    "platform": "linux",
+    "arch": "x86_64",
+    "named": {
+      "part": "test",
+      "steps": [
+        "unit"
+      ]
+    },
+    "id": "20270101-150000-aa0001"
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. doc.builder.compile-receipt.<event_id>, immutable create-only first-publication receipt for evt.builder.compiled.v1. Written once by the executing builder after certifying the earliest original EVT publication on the job's publish_bound stream, or as unproved when continuity or EVT coverage is lost before the original sequence can be proved. Never updated or deleted. Key token is event_id. Readers verify create-only immutability, matching doc.builder.compile.<job_id> at compile_rev with matching publish_bound.created and seq > publish_bound.after, matching host and EVT stream identity, and proved seq equal to the cited EVT place. See Compile group gates in contracts/README.md.",
+  "type": "object",
+  "properties": {
+    "status": {
+      "description": "Closed status: proved certifies the original EVT sequence; unproved permanently disqualifies the event when coverage was lost before the original sequence could be proved.",
+      "enum": ["proved", "unproved"]
+    },
+    "job_id": {
+      "description": "Job id from doc.builder.compile.<job_id> and evt.builder.compiled.v1 body.job.id.",
+      "$ref": "summary.v1.schema.json#/properties/id"
+    },
+    "event_id": {
+      "description": "Exact env.id of evt.builder.compiled.v1, equal to the document key token.",
+      "$ref": "../common/envelope.v1.schema.json#/properties/id"
+    },
+    "host": {
+      "description": "Executing builder host, matching doc.builder.compile.<job_id> and env.sender builder.<host>.",
+      "$ref": "summary.v1.schema.json#/properties/host"
+    },
+    "compile_rev": {
+      "description": "Immutable KV revision of doc.builder.compile.<job_id> persisted before publication.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "evt_created": {
+      "description": "Creation time of the EVT stream holding the original publication.",
+      "$ref": "../lander/evt.lander.landed.v1.schema.json#/properties/train_remaining/properties/created"
+    },
+    "seq": {
+      "description": "Original first-publication EVT sequence of evt.builder.compiled.v1 on evt_created.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "reason": {
+      "description": "Why original publication could not be proved.",
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": ["status", "job_id", "event_id", "host", "compile_rev"],
+  "oneOf": [
+    {
+      "properties": {
+        "status": {"const": "proved"}
+      },
+      "required": ["evt_created", "seq"],
+      "oneOf": [
+        {},
+        {"required": ["reason"]}
+      ]
+    },
+    {
+      "properties": {
+        "status": {"const": "unproved"}
+      },
+      "required": ["reason"],
+      "oneOf": [
+        {},
+        {"required": ["evt_created"]},
+        {"required": ["seq"]}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. Who started a main build: the operator by `request`, or a landing by `event`, and never both. A part of doc.builder.build, which versions of it share.",
+  "type": "object",
+  "properties": {
+    "request": {
+      "type": "object",
+      "properties": {
+        "env": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "req.builder.run"
+            },
+            "v": {
+              "const": 4
+            },
+            "sender": {
+              "const": "operator"
+            }
+          },
+          "$ref": "main-envelope.v1.schema.json",
+          "required": [
+            "reply",
+            "until"
+          ]
+        },
+        "body": {
+          "$ref": "req.builder.run.v4.schema.json"
+        }
+      },
+      "required": [
+        "env",
+        "body"
+      ],
+      "description": "The operator's authenticated request. The record's ask is its envelope id (reader check)."
+    },
+    "event": {
+      "description": "The landing by kind and envelope id. Body has the inputs in the form of req.builder.run.v4. It is no request and carries no operator's authority. The record's ask is this id (reader check).",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "evt.lander.landed"
+        },
+        "id": {
+          "$ref": "../common/envelope.v1.schema.json#/properties/id"
+        },
+        "body": {
+          "description": "`matrix` is `builds` of the doc.builder.main-batch.v1 that allows this build, whole (reader check).",
+          "$ref": "req.builder.run.v4.schema.json",
+          "required": [
+            "matrix"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "body"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "description": "The operator asked.",
+      "properties": {
+        "event": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "required": [
+        "request"
+      ]
+    },
+    {
+      "description": "A landing started it.",
+      "properties": {
+        "request": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "required": [
+        "event"
+      ]
+    }
+  ]
+}

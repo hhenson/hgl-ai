@@ -20,7 +20,10 @@
 //! stacked on it, and both readings then start from that member. A commit that two members
 //! share is each one's own where neither holds the other.
 
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use anyhow::{Context, Result, bail};
 
@@ -35,27 +38,52 @@ pub struct Change {
     pub diff: Diff,
     /// The names of the directories under `units/` in the tree that it ends at.
     pub units: BTreeSet<String>,
+    /// The names of the directories under `libs/` in the tree that it ends at.
+    pub libs: BTreeSet<String>,
+    /// Modified `libs/<name>/lib.toml` contents before and after this change.
+    pub before_lib_tomls: BTreeMap<String, String>,
+    pub after_lib_tomls: BTreeMap<String, String>,
 }
 
 impl Change {
     fn read(repo: &Replay, from: &str, to: &str) -> Result<Self> {
-        let args = [
-            "ls-tree",
-            "--full-tree",
-            "-d",
-            "-z",
-            "--name-only",
-            to,
-            "--",
-            "units/",
-        ];
-        let units = nul_fields(&repo.git(&args)?)
-            .filter_map(|path| path.strip_prefix("units/"))
-            .map(str::to_owned)
-            .collect();
+        let list_dirs = |prefix: &str| -> Result<BTreeSet<String>> {
+            let args = [
+                "ls-tree",
+                "--full-tree",
+                "-d",
+                "-z",
+                "--name-only",
+                to,
+                "--",
+                prefix,
+            ];
+            Ok(nul_fields(&repo.git(&args)?)
+                .filter_map(|path| path.strip_prefix(prefix))
+                .map(str::to_owned)
+                .collect())
+        };
+        let units = list_dirs("units/")?;
+        let libs = list_dirs("libs/")?;
+        let diff = diff::commits(repo, from, to)?;
+        let mut before_lib_tomls = BTreeMap::new();
+        let mut after_lib_tomls = BTreeMap::new();
+        for path in &diff.modified {
+            if !diff.irregular.contains(path) && crate::change::is_lib_toml(path) {
+                if let Some(before) = repo.at(from, path)? {
+                    before_lib_tomls.insert(path.clone(), before);
+                }
+                if let Some(after) = repo.at(to, path)? {
+                    after_lib_tomls.insert(path.clone(), after);
+                }
+            }
+        }
         Ok(Self {
-            diff: diff::commits(repo, from, to)?,
+            diff,
             units,
+            libs,
+            before_lib_tomls,
+            after_lib_tomls,
         })
     }
 }

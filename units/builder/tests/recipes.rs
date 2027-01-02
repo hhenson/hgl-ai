@@ -2147,6 +2147,95 @@ fn hgl_compiler_and_core_steps_can_overlap() {
     );
 }
 
+/// hgl-ai#8460: a shared library (`libs/<name>/`) has a `lib.toml` (`file.lib.v1`),
+/// `recipe.toml` and `tests.toml` of its own, validated as a unit's recipes are.
+#[test]
+fn shared_library_fixture_validates_manifest_recipe_and_tests() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::recipe::{Need, ParserKind};
+
+    const LIB_TOML: &str = r#"
+name = "recipe"
+job = "Reads recipe.toml and tests.toml."
+platforms = ["linux-x86_64", "macos-arm64"]
+users = ["builder", "tester", "checks"]
+"#;
+    const RECIPE_TOML: &str = r#"
+repo = "hgl-ai"
+unit = "recipe"
+
+[[step]]
+name = "fmt"
+run = "cargo fmt --check"
+needs = ["tool:cargo"]
+time = "5m"
+
+[[step]]
+name = "clippy"
+run = "cargo clippy --all-targets --locked -- -D warnings"
+parser = "cargo"
+needs = ["tool:cargo", "step:fmt"]
+time = "20m"
+
+[[step]]
+name = "compile"
+run = "cargo test --locked --no-run --message-format=json"
+parser = "cargo"
+needs = ["tool:cargo", "step:clippy"]
+memcap_gb = 4
+time = "20m"
+"#;
+    const TESTS_TOML: &str = r#"
+repo = "hgl-ai"
+unit = "recipe"
+
+[[step]]
+name = "unit"
+run = "tests/hgl_ai_recipe"
+time = "10m"
+"#;
+
+    let manifest: serde_json::Value = toml::from_str(LIB_TOML).unwrap();
+    assert_eq!(manifest["name"], "recipe");
+    assert_eq!(
+        manifest["platforms"],
+        serde_json::json!(["linux-x86_64", "macos-arm64"])
+    );
+    assert_eq!(
+        manifest["users"],
+        serde_json::json!(["builder", "tester", "checks"])
+    );
+
+    let recipe = Recipe::parse(RECIPE_TOML).unwrap();
+    recipe.validate().unwrap();
+    assert_eq!(recipe.repo, "hgl-ai");
+    assert_eq!(recipe.unit.as_deref(), Some("recipe"));
+    for platform in [Platform::Linux, Platform::Macos] {
+        let plan = recipe.plan(platform, None).unwrap();
+        assert_eq!(
+            plan.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["fmt", "clippy", "compile"]
+        );
+    }
+    let compile = step_of(&recipe, "compile");
+    assert_eq!(compile.parser, ParserKind::Cargo);
+    assert_eq!(
+        compile.needs(),
+        vec![Need::Tool("cargo".into()), Need::Step("clippy".into())]
+    );
+
+    let tests = Recipe::parse(TESTS_TOML).unwrap();
+    tests.validate().unwrap();
+    assert_eq!(tests.repo, "hgl-ai");
+    assert_eq!(tests.unit.as_deref(), Some("recipe"));
+    for platform in [Platform::Linux, Platform::Macos] {
+        let plan = tests.plan(platform, None).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].name, "unit");
+        assert_eq!(plan[0].run_for(platform), Some("tests/hgl_ai_recipe"));
+    }
+}
+
 #[path = "support/pathspec.rs"]
 mod pathspec;
 

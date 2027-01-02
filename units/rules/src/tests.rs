@@ -2560,7 +2560,7 @@ async fn notification_policy() {
         .await
         .unwrap();
     let doc = current(&ctx).await;
-    // v2's rows, then what v3 alone has to tell the owner (#2400, #3329, #4748).
+    // v2's rows, then what v3 alone has to tell the owner (#2400, #3329, #4748, #8131, #8416).
     let mut urgent = fleet()["urgent"].clone();
     urgent.as_array_mut().unwrap().extend([
         json!({"event":"evt.coordinator.decision",
@@ -2568,6 +2568,9 @@ async fn notification_policy() {
         json!({"event":"evt.deploy.rolled_back"}),
         json!({"event":"evt.receiver.report"}),
         json!({"event":"evt.release.stopped"}),
+        json!({"event":"evt.watcher.stall",
+            "when":{"kind":["hub_store"],"level":["critical"]}}),
+        json!({"event":"evt.watcher.stall","when":{"kind":["bucket_size"]}}),
     ]);
     assert_eq!(doc["urgent"], urgent);
     assert_eq!(doc["stall_limits"], fleet()["stall_limits"]);

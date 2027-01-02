@@ -392,7 +392,7 @@ fn is_non_noop_command(raw: &[&str]) -> bool {
     ) && !is_control_word(prog)
 }
 
-fn tracked_unit_script(unit: &str, script: &str, ext: &str, files: &BTreeSet<&str>) -> bool {
+fn tracked_package_script(root: &str, script: &str, ext: &str, files: &BTreeSet<&str>) -> bool {
     let rel = script.strip_prefix("./").unwrap_or(script);
     if rel.is_empty()
         || rel.starts_with('/')
@@ -404,7 +404,7 @@ fn tracked_unit_script(unit: &str, script: &str, ext: &str, files: &BTreeSet<&st
     {
         return false;
     }
-    files.contains(format!("units/{unit}/{rel}").as_str())
+    files.contains(format!("{root}/{rel}").as_str())
 }
 
 fn is_cargo_help_or_version(arg: &str) -> bool {
@@ -428,8 +428,8 @@ fn is_cargo_help_or_version(arg: &str) -> bool {
 }
 
 /// Whether `raw` invokes `cargo build`/`cargo rustc` (not help/version) or runs a tracked
-/// `.sh`/`.ps1` script under `units/<unit>/` via an explicit interpreter without shell flags.
-fn is_build_or_pack_command(raw: &[&str], unit: &str, tracked: &BTreeSet<&str>) -> bool {
+/// `.sh`/`.ps1` script under `<root>/` via an explicit interpreter without shell flags.
+fn is_build_or_pack_command(raw: &[&str], root: &str, tracked: &BTreeSet<&str>) -> bool {
     let Some(words): Option<Vec<&str>> = raw.iter().copied().map(unquote_word).collect() else {
         return false;
     };
@@ -446,7 +446,7 @@ fn is_build_or_pack_command(raw: &[&str], unit: &str, tracked: &BTreeSet<&str>) 
             && !cmd[2..].iter().copied().any(is_cargo_help_or_version);
     }
     if matches!(prog, "sh" | "bash") {
-        let ok = |s: &str| tracked_unit_script(unit, s, ".sh", tracked);
+        let ok = |s: &str| tracked_package_script(root, s, ".sh", tracked);
         return cmd.get(1).copied().is_some_and(ok);
     }
     if prog == "pwsh" {
@@ -454,29 +454,29 @@ fn is_build_or_pack_command(raw: &[&str], unit: &str, tracked: &BTreeSet<&str>) 
             Some("-File") => cmd.get(2).copied(),
             other => other,
         };
-        let ok = |s: &str| tracked_unit_script(unit, s, ".ps1", tracked);
+        let ok = |s: &str| tracked_package_script(root, s, ".ps1", tracked);
         return script.is_some_and(ok);
     }
     false
 }
 
-fn unit_needs_build(unit: &str, tracked: &BTreeSet<&str>) -> bool {
-    let src = format!("units/{unit}/src/");
-    let pack = format!("units/{unit}/pack.sh");
+fn package_needs_build(root: &str, tracked: &BTreeSet<&str>) -> bool {
+    let src = format!("{root}/src/");
+    let pack = format!("{root}/pack.sh");
     tracked.contains(pack.as_str()) || tracked.iter().any(|p| p.starts_with(&src))
 }
 
 /// Whether the recipe has a non-omitted pull-request step that builds `(os, arch)`.
-/// Units with tracked sources or `pack.sh` require a build or tracked-script pack command.
+/// Packages with tracked sources or `pack.sh` require a build or tracked-script pack command.
 fn builds_platform(
     recipe: &Recipe,
-    unit: &str,
+    root: &str,
     os: Platform,
     arch: Arch,
     tracked: &BTreeSet<&str>,
 ) -> bool {
-    let needs_build = unit_needs_build(unit, tracked);
-    let ok = |cmd: &[&str]| is_build_or_pack_command(cmd, unit, tracked);
+    let needs_build = package_needs_build(root, tracked);
+    let ok = |cmd: &[&str]| is_build_or_pack_command(cmd, root, tracked);
     recipe.steps.iter().any(|s| {
         runs_on_trigger(s, StepTrigger::PullRequest)
             && (!needs_build || s.cwd == ".")
@@ -499,7 +499,7 @@ fn builds_package(
     pkg: &str,
     tracked: &BTreeSet<&str>,
 ) -> bool {
-    let ok = |cmd: &[&str]| is_build_or_pack_command(cmd, "release", tracked);
+    let ok = |cmd: &[&str]| is_build_or_pack_command(cmd, "units/release", tracked);
     RELEASE_TRIGGERS.iter().all(|&trigger| {
         recipe.steps.iter().any(|s| {
             runs_on_trigger(s, trigger)
@@ -1037,7 +1037,7 @@ fn truncate_to_sep(path: &mut String, windows: bool) {
 /// Resolve a relative path from `base` (segments from the repository root). Returns `None`
 /// for absolute paths (Unix, Windows drive, or UNC), URLs, or paths escaping above the
 /// repository root. Backslashes split segments only when the unit targets Windows.
-fn resolve_repo_path(base: &[&str], rel: &str, windows: bool) -> Option<Vec<String>> {
+pub(crate) fn resolve_repo_path(base: &[&str], rel: &str, windows: bool) -> Option<Vec<String>> {
     if rel.is_empty() || is_abs_path(rel) || rel.contains("://") {
         return None;
     }
@@ -1134,75 +1134,16 @@ fn unit_reads(
 
 /// Path values in a unit's `Cargo.toml` that point to files or crates on disk.
 fn cargo_manifest_paths(text: &str) -> Vec<String> {
-    const DEP_TABLES: [&str; 5] = [
-        "dependencies",
-        "dev-dependencies",
-        "dev_dependencies",
-        "build-dependencies",
-        "build_dependencies",
-    ];
     let Ok(doc) = text.parse::<toml::Table>() else {
         return Vec::new();
     };
-    let mut paths = Vec::new();
-    let collect_deps = |table: &toml::Table, out: &mut Vec<String>| {
-        for dep in table.values() {
-            let Some(dep) = dep.as_table() else {
-                continue;
-            };
-            if let Some(p) = dep.get("path").and_then(toml::Value::as_str) {
-                out.push(p.to_owned());
-            }
-        }
-    };
-    for key in DEP_TABLES.into_iter().chain(["replace"]) {
-        if let Some(table) = doc.get(key).and_then(toml::Value::as_table) {
-            collect_deps(table, &mut paths);
-        }
-    }
-    if let Some(targets) = doc.get("target").and_then(toml::Value::as_table) {
-        for target in targets.values().filter_map(toml::Value::as_table) {
-            for key in DEP_TABLES {
-                if let Some(table) = target.get(key).and_then(toml::Value::as_table) {
-                    collect_deps(table, &mut paths);
-                }
-            }
-        }
-    }
-    if let Some(patches) = doc.get("patch").and_then(toml::Value::as_table) {
-        for patch in patches.values().filter_map(toml::Value::as_table) {
-            collect_deps(patch, &mut paths);
-        }
-    }
-    if let Some(pkg) = doc.get("package").and_then(toml::Value::as_table) {
-        for key in ["build", "readme", "license-file", "license_file"] {
-            if let Some(p) = pkg.get(key).and_then(toml::Value::as_str) {
-                paths.push(p.to_owned());
-            }
-        }
-    }
-    if let Some(lib) = doc.get("lib").and_then(toml::Value::as_table)
-        && let Some(p) = lib.get("path").and_then(toml::Value::as_str)
-    {
-        paths.push(p.to_owned());
-    }
-    for key in ["bin", "example", "test", "bench"] {
-        if let Some(items) = doc.get(key).and_then(toml::Value::as_array) {
-            for item in items.iter().filter_map(toml::Value::as_table) {
-                if let Some(p) = item.get("path").and_then(toml::Value::as_str) {
-                    paths.push(p.to_owned());
-                }
-            }
-        }
-    }
-    if let Some(ws) = doc.get("workspace").and_then(toml::Value::as_table)
-        && let Some(members) = ws.get("members").and_then(toml::Value::as_array)
-    {
-        for member in members.iter().filter_map(toml::Value::as_str) {
-            paths.push(member.to_owned());
-        }
-    }
+    let paths = crate::libs::manifest_paths(&doc);
     paths
+        .deps
+        .into_iter()
+        .chain(paths.overrides)
+        .chain(paths.other)
+        .collect()
 }
 
 fn closing_delimiter(open: u8) -> u8 {
@@ -5885,16 +5826,17 @@ fn unit_read_message(other: &str, raw: &str) -> String {
     )
 }
 
-/// A file of a unit that must be there and of the right form.
+/// A file of a unit or library that must be there and of the right form.
 fn form(
     out: &mut Report,
     head: &dyn Source,
-    unit: &str,
+    root: &str,
+    name: &str,
     file: &str,
     rule: &'static str,
     read: impl Fn(&str) -> Result<Recipe, crate::recipe::RecipeError>,
 ) -> Result<Option<Recipe>> {
-    let path = format!("units/{unit}/{file}");
+    let path = format!("{root}/{file}");
     let Some(text) = head.read(&path)? else {
         out.push(Finding::new(rule, path, format!("{file} is missing")));
         return Ok(None);
@@ -5905,16 +5847,110 @@ fn form(
             Ok(None)
         }
         Ok(recipe) => {
-            if recipe.unit.as_deref().is_some_and(|u| u != unit) {
+            if recipe.unit.as_deref().is_some_and(|u| u != name) {
                 out.push(Finding::new(
                     rule,
                     path,
-                    format!("`unit` is not its directory's, {unit:?}"),
+                    format!("`unit` is not its directory's, {name:?}"),
                 ));
             }
             Ok(Some(recipe))
         }
     }
+}
+
+/// Record a `recipe` finding for any required platform neither built nor recorded in `left_out`,
+/// returning the list of missing platform names.
+fn check_missing_platforms<'a>(
+    recipe: &Recipe,
+    root: &str,
+    required: &BTreeMap<&'a str, (Platform, Arch)>,
+    tracked: &BTreeSet<&str>,
+    out: &mut Report,
+) -> Vec<&'a str> {
+    let missing: Vec<&'a str> = required
+        .iter()
+        .filter(|&(_, &(os, arch))| {
+            !platform_left_out(recipe, os, arch)
+                && !builds_platform(recipe, root, os, arch, tracked)
+        })
+        .map(|(&name, _)| name)
+        .collect();
+    if !missing.is_empty() {
+        out.push(Finding::new(
+            "recipe",
+            format!("{root}/recipe.toml"),
+            format!(
+                "no step builds on {} and none is recorded in `left_out`",
+                missing.join(", ")
+            ),
+        ));
+    }
+    missing
+}
+
+/// Check integration-test lint requirements for a unit or library package with the
+/// `integration` feature in `Cargo.toml`.
+fn check_integration_lint(
+    head: &dyn Source,
+    root: &str,
+    platforms: &[String],
+    recipe: &Recipe,
+    missing: &[&str],
+    out: &mut Report,
+) -> Result<()> {
+    if !head
+        .read(&format!("{root}/Cargo.toml"))?
+        .is_some_and(|manifest| has_integration(&manifest))
+    {
+        return Ok(());
+    }
+    let (manifest_rule, manifest_file) = if root.starts_with("libs/") {
+        ("lib-toml", "lib.toml")
+    } else {
+        ("unit-toml", "unit.toml")
+    };
+    if platforms.is_empty() {
+        out.push(Finding::new(
+            manifest_rule,
+            format!("{root}/{manifest_file}"),
+            "`platforms` is empty: no build lints the integration tests",
+        ));
+    }
+    let path = format!("{root}/integration.toml");
+    let Some(integration) = head
+        .read(&path)?
+        .and_then(|s| Recipe::parse_integration(&s).ok())
+    else {
+        out.push(Finding::new(
+            "recipe",
+            path,
+            "missing or invalid integration recipe",
+        ));
+        return Ok(());
+    };
+    let without: Vec<&str> = platforms
+        .iter()
+        .map(String::as_str)
+        .filter(|p| {
+            !missing.contains(p)
+                && platform(p).is_some_and(|(os, arch)| {
+                    has_pr_step(recipe, os, arch) && !lints_every_feature(&integration, (os, arch))
+                })
+        })
+        .collect();
+    if !without.is_empty() {
+        out.push(Finding::new(
+            "recipe",
+            path,
+            format!(
+                "no step lints the integration tests and fails with the lint on {}: \
+                 run `{LINT}` in a step of its own, with no `env` in the step or the recipe",
+                without.join(", ")
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub fn check(input: &Input) -> Result<Report> {
@@ -5931,6 +5967,7 @@ pub fn check(input: &Input) -> Result<Report> {
         .iter()
         .filter_map(|p| p.strip_prefix("units/")?.split_once('/').map(|(u, _)| u))
         .collect();
+    let libs = crate::libs::names(&paths);
     // Every contract by id, and the ids that every unit shares (`contracts/common/`).
     let mut ids = BTreeSet::new();
     let mut common = BTreeSet::new();
@@ -5941,6 +5978,7 @@ pub fn check(input: &Input) -> Result<Report> {
         }
     }
     let mut schemas = Schemas::built();
+    let parsed_libs = crate::libs::check(head, &tracked, &units, &libs, &mut schemas, &mut out)?;
     let mut parsed: BTreeMap<&str, UnitToml> = BTreeMap::new();
     for &unit in &units {
         let path = format!("units/{unit}/unit.toml");
@@ -5997,18 +6035,58 @@ pub fn check(input: &Input) -> Result<Report> {
     }
     let mut recipes: BTreeMap<&str, Recipe> = BTreeMap::new();
     for &unit in &units {
-        let recipe = form(&mut out, head, unit, "recipe.toml", "recipe", Recipe::parse)?;
+        let root = format!("units/{unit}");
+        let recipe = form(
+            &mut out,
+            head,
+            &root,
+            unit,
+            "recipe.toml",
+            "recipe",
+            Recipe::parse,
+        )?;
         if let Some(recipe) = recipe {
             recipes.insert(unit, recipe);
         }
         form(
             &mut out,
             head,
+            &root,
             unit,
             "tests.toml",
             "tests",
             Recipe::parse_tests,
         )?;
+    }
+    for &lib in &libs {
+        let root = format!("libs/{lib}");
+        let recipe = form(
+            &mut out,
+            head,
+            &root,
+            lib,
+            "recipe.toml",
+            "recipe",
+            Recipe::parse,
+        )?;
+        form(
+            &mut out,
+            head,
+            &root,
+            lib,
+            "tests.toml",
+            "tests",
+            Recipe::parse_tests,
+        )?;
+        if let (Some(recipe), Some(toml)) = (recipe, parsed_libs.get(lib)) {
+            let required: BTreeMap<&str, (Platform, Arch)> = toml
+                .platforms
+                .iter()
+                .filter_map(|p| Some((p.as_str(), platform(p)?)))
+                .collect();
+            let missing = check_missing_platforms(&recipe, &root, &required, &tracked, &mut out);
+            check_integration_lint(head, &root, &toml.platforms, &recipe, &missing, &mut out)?;
+        }
     }
     let release = match head.read(RELEASE_LIST)? {
         None => None,
@@ -6060,24 +6138,8 @@ pub fn check(input: &Input) -> Result<Report> {
                 required.insert(pkg.made_on.as_str(), (pkg.os, pkg.arch));
             }
         }
-        let missing: Vec<&str> = required
-            .iter()
-            .filter(|&(_, &(os, arch))| {
-                !platform_left_out(recipe, os, arch)
-                    && !builds_platform(recipe, unit, os, arch, &tracked)
-            })
-            .map(|(&name, _)| name)
-            .collect();
-        if !missing.is_empty() {
-            out.push(Finding::new(
-                "recipe",
-                format!("units/{unit}/recipe.toml"),
-                format!(
-                    "no step builds on {} and none is recorded in `left_out`",
-                    missing.join(", ")
-                ),
-            ));
-        }
+        let unit_root = format!("units/{unit}");
+        let missing = check_missing_platforms(recipe, &unit_root, &required, &tracked, &mut out);
         if let Some(rows) = carried.get(unit) {
             for rp in rows {
                 if !target_left_out(recipe, rp.os, rp.arch, &rp.target)
@@ -6101,53 +6163,15 @@ pub fn check(input: &Input) -> Result<Report> {
             }
         }
         // Keep the integration lint (#4320) in the opt-in recipe (#5807).
-        if let Some(toml) = parsed.get(unit)
-            && head
-                .read(&format!("units/{unit}/Cargo.toml"))?
-                .is_some_and(|manifest| has_integration(&manifest))
-        {
-            if toml.platforms.is_empty() {
-                out.push(Finding::new(
-                    "unit-toml",
-                    format!("units/{unit}/unit.toml"),
-                    "`platforms` is empty: no build lints the integration tests",
-                ));
-            }
-            let path = format!("units/{unit}/integration.toml");
-            let Some(integration) = head
-                .read(&path)?
-                .and_then(|s| Recipe::parse_integration(&s).ok())
-            else {
-                out.push(Finding::new(
-                    "recipe",
-                    path,
-                    "missing or invalid integration recipe",
-                ));
-                continue;
-            };
-            let without: Vec<&str> = toml
-                .platforms
-                .iter()
-                .map(String::as_str)
-                .filter(|p| {
-                    !missing.contains(p)
-                        && platform(p).is_some_and(|(os, arch)| {
-                            has_pr_step(recipe, os, arch)
-                                && !lints_every_feature(&integration, (os, arch))
-                        })
-                })
-                .collect();
-            if !without.is_empty() {
-                out.push(Finding::new(
-                    "recipe",
-                    path,
-                    format!(
-                        "no step lints the integration tests and fails with the lint on {}: \
-                         run `{LINT}` in a step of its own, with no `env` in the step or the recipe",
-                        without.join(", ")
-                    ),
-                ));
-            }
+        if let Some(toml) = parsed.get(unit) {
+            check_integration_lint(
+                head,
+                &unit_root,
+                &toml.platforms,
+                recipe,
+                &missing,
+                &mut out,
+            )?;
         }
     }
     if let Some(release) = &release
@@ -6169,11 +6193,12 @@ pub fn check(input: &Input) -> Result<Report> {
             }
         }
     }
-    // Rule 3: the locks of the kit and of each unit that has a manifest.
+    // Rule 3: the locks of the kit, of each library, and of each unit that has a manifest.
     let mut locks_of: Vec<String> = Vec::new();
     if tracked.contains("kit/Cargo.toml") {
         locks_of.push("kit/Cargo.lock".into());
     }
+    locks_of.extend(crate::libs::locks_of(&libs));
     for &unit in &units {
         if tracked.contains(format!("units/{unit}/Cargo.toml").as_str()) {
             locks_of.push(format!("units/{unit}/Cargo.lock"));
@@ -7526,7 +7551,10 @@ mod tests {
         ] {
             let mut mem = with_unit_reads(None);
             set(&mut mem, file, body);
-            let found = findings(mem);
+            let found: Vec<_> = findings(mem)
+                .into_iter()
+                .filter(|f| f.0 == "unit-read")
+                .collect();
             assert_eq!(found.len(), 1, "{file}: {body} -> {found:?}");
             assert_eq!(found[0].0, "unit-read", "{found:?}");
             assert_eq!(found[0].1, file, "{found:?}");
@@ -7624,9 +7652,11 @@ mod tests {
         ] {
             let mut mem = with_unit_reads(None);
             set(&mut mem, file, body);
-            let found = findings(mem);
+            let found: Vec<_> = findings(mem)
+                .into_iter()
+                .filter(|f| f.0 == "unit-read")
+                .collect();
             assert_eq!(found.len(), 1, "{file}: {found:?}");
-            assert_eq!(found[0].0, "unit-read", "{found:?}");
             assert_eq!(found[0].1, file, "{found:?}");
             assert!(found[0].2.contains(needle), "{found:?}");
         }
@@ -7687,9 +7717,19 @@ mod tests {
         set(
             &mut declared,
             "units/tree/Cargo.toml",
+            "[package]\n[[test]]\nname = \"x\"\npath = \"../cap/tests/x.rs\"\n",
+        );
+        assert_eq!(judged(declared.clone()), []);
+        // A declared file read still does not permit a Cargo dependency on another unit (V4).
+        set(
+            &mut declared,
+            "units/tree/Cargo.toml",
             "[package]\n[build_dependencies]\ncap = { path = \"../cap\" }\n",
         );
-        assert_eq!(judged(declared), []);
+        assert_eq!(
+            judged(declared),
+            [("library", "units/tree/Cargo.toml".into())]
+        );
     }
 
     #[test]
