@@ -159,7 +159,7 @@ fn references<'a>(
             || !peers.is_empty()
             || map
                 .keys()
-                .any(|k| !matches!(k.as_str(), "$ref" | "$schema" | "description"))
+                .any(|k| !matches!(k.as_str(), "$ref" | "$schema" | "description" | "default"))
         {
             visit(path, file);
         }
@@ -776,9 +776,10 @@ fn apart(a: &Value, b: &Value, parent: Option<&Value>) -> bool {
 
 /// A branch that says nothing matches every value.
 fn unconditional(branch: &Value) -> bool {
-    branch
-        .as_object()
-        .is_some_and(|map| map.keys().all(|key| key == "description"))
+    branch.as_object().is_some_and(|map| {
+        map.keys()
+            .all(|key| matches!(key.as_str(), "description" | "default"))
+    })
 }
 
 /// With the new fields absent, exactly one branch must match every old object.
@@ -795,7 +796,7 @@ fn requires_new_field(branch: &Value, is_new: &impl Fn(&str) -> bool) -> bool {
     if !map.keys().all(|key| {
         matches!(
             key.as_str(),
-            "description" | "required" | "properties" | "oneOf"
+            "description" | "default" | "required" | "properties" | "oneOf"
         )
     }) {
         return false;
@@ -1303,6 +1304,9 @@ mod tests {
                 json!({"description": "b"}),
                 false,
             ),
+            (json!({"default": 1}), json!({"default": 2}), false),
+            (json!({}), json!({"default": {"a": 1}}), false),
+            (json!({"default": "a"}), json!({}), false),
         ];
         for (old, new, refused) in table {
             let found = kinds(old.clone(), new.clone());
@@ -1352,6 +1356,7 @@ mod tests {
         for branches in [
             json!([{"required": ["b"]}]),
             json!([{}, {"description": "also matches"}, {"required": ["b"]}]),
+            json!([{}, {"default": 1}, {"required": ["b"]}]),
             json!([{}, {"required": ["a"]}]),
             json!([{}, {"required": ["undeclared"]}]),
             json!([{}, {"properties": {"a": {"const": 1}}}]),
@@ -1389,6 +1394,57 @@ mod tests {
                 [(Kind::Stricter, "oneOf".to_owned())],
                 "{old}"
             );
+        }
+    }
+
+    #[test]
+    fn default_is_a_note_in_choices_and_references() {
+        // New oneOf with `default` on both the unconditional branch and the exclusion branch.
+        let mut old = props(json!({"a": {}}));
+        old["default"] = json!({"b": 1});
+        let mut new = old.clone();
+        new["properties"]["b"] = json!({"type": "integer", "default": 1});
+        new["oneOf"] = json!([
+            {"default": {"a": 1}},
+            {"required": ["b"], "default": {"b": 2}},
+        ]);
+        let found = compare(&old, &new);
+        assert!(found.refused.is_empty(), "{found:?}");
+        assert_eq!(found.added, ["properties.b"]);
+
+        // Existing oneOf whose unconditional branch holds `default` allows appending an exclusion.
+        let mut existing = props(json!({"a": {}}));
+        existing["oneOf"] = json!([{"default": {"a": 1}}, {"required": ["a"]}]);
+        let mut appended = existing.clone();
+        appended["properties"]["b"] = json!({});
+        appended["oneOf"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"required": ["b"], "default": 0}));
+        let found = compare(&existing, &appended);
+        assert!(found.refused.is_empty(), "{found:?}");
+        assert_eq!(found.added, ["properties.b"]);
+
+        // `default` beside `$ref` does not make the target shared, and beside another
+        // constraint does not mark the caller unread in `callers.rs`.
+        let bare_caller = props(json!({
+            "target": props(json!({"a": {}})),
+            "caller": {"$ref": "#/properties/target", "default": {"b": 1, "$ref": "#/properties/target"}}
+        }));
+        assert!(shared_targets(&BTreeMap::from([("", &bare_caller)])).is_empty());
+
+        for caller in [
+            json!({"$ref": "#/properties/target", "default": {"b": 1}}),
+            json!({"$ref": "#/properties/target", "required": ["a"], "default": {"b": 1}}),
+        ] {
+            let old = props(json!({
+                "target": props(json!({"a": {}})),
+                "caller": caller
+            }));
+            let mut new = old.clone();
+            new["properties"]["target"]["properties"]["b"] = json!({});
+            new["properties"]["target"]["oneOf"] = json!([{}, {"required": ["a", "b"]}]);
+            assert!(kinds(old, new).is_empty(), "{caller}");
         }
     }
 
@@ -1932,6 +1988,7 @@ mod tests {
                 vec!["properties.n.maxLength"],
             ),
             (json!({"type": "string", "description": "n"}), vec![]),
+            (json!({"type": "string", "default": "x"}), vec![]),
         ] {
             let found = compare(&map, &with(map.clone(), "properties", json!({"n": value})));
             let at: Vec<&str> = found.refused.iter().map(|c| c.at.as_str()).collect();

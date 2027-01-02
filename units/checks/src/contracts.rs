@@ -1093,6 +1093,11 @@ mod tests {
         };
         for (caller, expected) in [
             (json!({"$ref": target}), vec![]),
+            (json!({"$ref": target, "default": {"b": "y"}}), vec![]),
+            (
+                json!({"$ref": target, "properties": {"a": {}}, "default": {"b": "y"}}),
+                vec![],
+            ),
             (request("body"), vec![]),
             (request("env"), vec!["stricter"]),
             (
@@ -1311,6 +1316,9 @@ mod tests {
             json!({"properties": {"kind": {}}, "required": ["about"]}),
             json!({"oneOf": [{"required": ["seat"]}, {"required": ["to"]}]}),
             json!({"enum": [{"kind": "req.demo.run"}]}),
+            json!({"default": {"host": "a"}}),
+            json!({"required": ["about"], "default": {"host": "a"}}),
+            json!({"default": {"$ref": "../common/envelope.v1.schema.json"}}),
         ] {
             let env = beside(words);
             let [old, new] = [&old, &new].map(|schema| callers(schema, &env, &none));
