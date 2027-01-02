@@ -66,9 +66,8 @@ pub async fn run_check_with_placements(hub: &dyn Hub, fallback: &Placements) -> 
     let (stalls, picture) = service::check_once_with_placements(hub, fallback).await?;
     let bodies: Vec<Value> = stalls.iter().map(|s| s.body.clone()).collect();
     for stall in &stalls {
-        let (id, _) = stall::contract(&stall.body);
-        if !schema::accepts(id, &stall.body) {
-            return Err(anyhow!("{}: invalid {id}", stall.key));
+        if !schema::accepts(stall::CONTRACT, &stall.body) {
+            return Err(anyhow!("{}: invalid {}", stall.key, stall::CONTRACT));
         }
     }
     let incomplete = if picture.rules.limits().reader_stopped.is_some()

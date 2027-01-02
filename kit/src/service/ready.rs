@@ -125,9 +125,18 @@ pub(super) struct Ready {
 
 impl Ready {
     pub(super) fn new(target: Target, file: Option<PathBuf>, now: crate::Time) -> Self {
+        Self::with_timing(target, file, now, crate::settings::Timing::default())
+    }
+
+    pub(super) fn with_timing(
+        target: Target,
+        file: Option<PathBuf>,
+        now: crate::Time,
+        timing: crate::settings::Timing,
+    ) -> Self {
         Self {
             target,
-            every: Every::new(file, "ready_every", DEFAULT, MOST),
+            every: Every::new(file, "ready_every", DEFAULT, MOST).with_timing(timing),
             again: now,
             trouble: Trouble::default(),
         }

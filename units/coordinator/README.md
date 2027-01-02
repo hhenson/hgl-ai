@@ -131,12 +131,28 @@ An event looks at the tasks that wait for what it gives, and at no other (#8273)
 
 | Event | Reviews that it routes |
 |---|---|
-| An end, a helper's finished ask, or a rule whose keys are all of `tasks_in_hand`, `dispatch_hold` and `fleet.open_prs` | Those that wait for a place, those with a pick that is not out yet, and those that are due with nothing out. Where a hold changed, also those that wait for an allowance or were told to the controller |
+| An end, a helper's finished ask, or a rule whose keys are all of `tasks_in_hand`, `dispatch_hold` and `fleet.open_prs` | Those that wait for a place, those with a pick that is not out yet, and those that are due with nothing out. Where a hold changed, also those that wait for an allowance or were told to the controller. A rule also moves a pin update parked by the pause, a hold or a limit of zero, unless more than that holds it |
 | A landing | Those too, and each of its repository, whose main moved. For a train its first member alone does that. Each member routes the changes that waited for it in the landing group, but for one whose bind waits for its next try |
 | A refusal by the lander | Its own. Each of its repository only if it names a main that is new |
-| Any other rule, an allowance or a login that is back, and the regular round (`recheck-queue`, each `progress_seconds`) | Each open one |
+| Any other rule, an allowance or a login that is back, and the regular round (`recheck-queue`, each `progress_seconds`) | Each open one, but for those that are out and unchanged (below) |
 
 A task that waits for the issue that ends, as its worker said, is routed by each end at once.
+
+A look at each open review passes over one whose request is out while nothing that its last
+route went by has changed (#8287, `src/dispatch/still.rs`): its row, its seats, state's
+document, the rules, main, what the lander's queue has of its pull request, the open
+questions and the settings. It is routed in any case while its reviewer's account is
+spent, signed out or held, while the lander's queue cannot be read, and while anything else
+of it is due or waits for a time. Once an account is back that a reviewer of the mix could
+not have at the last route, it is routed again: an earlier path of the policy can take it.
+A change of another task alone moves no request that is out. This is kept in memory, so a
+fresh process routes each review once.
+
+The places that the reviews of the other tasks in hand claim are kept from pick to pick
+(#8334, `src/dispatch/claims.rs`). Each pick compares what they go by with its own
+reading, and works out those alone whose row, labels, seats, rules, review policy, main
+or settings have changed. The policy is that of the pick's own revision of the rules. If
+they are written while an admission reads it, both are read again.
 
 What ends one after the other is one look (`src/dispatch/ends.rs`). Each end is folded as
 it comes, and the last of those that wait in EVT offers what all of them freed, at most

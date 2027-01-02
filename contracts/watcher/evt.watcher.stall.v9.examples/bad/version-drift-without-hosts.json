@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "stall-version-drift-bridge-20261230-201500",
+    "kind": "evt.watcher.stall",
+    "v": 9,
+    "time": "20261231T021600Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "version_drift",
+    "unit": "bridge",
+    "since": "20261230T201500Z",
+    "limit": {
+      "name": "version_drift",
+      "seconds": 21600
+    }
+  }
+}

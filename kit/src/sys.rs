@@ -93,7 +93,8 @@ impl Cmd {
         self
     }
 
-    /// Maximum stdout and stderr retained per pipe.
+    /// The most bytes of stdout that it may answer: [`RealSystem`] gives an error for more.
+    /// Stderr is not kept, so a reason that the command writes only there is lost.
     pub fn bounded_output(mut self, limit: u64) -> Self {
         self.output_limit = limit;
         self
@@ -175,6 +176,7 @@ pub struct Output {
     pub stdout: String,
     /// Stdout was not UTF-8; `stdout` is its lossy representation.
     pub stdout_invalid: bool,
+    /// Always empty from [`RealSystem`], which drops it.
     pub stderr: String,
 }
 
@@ -305,7 +307,8 @@ impl<S: System> System for Within<'_, S> {
 
 #[cfg(unix)]
 async fn run_child(cmd: &Cmd) -> io::Result<Output> {
-    run_until(cmd, expiry(cmd.time_limit)).await
+    let grace = crate::adaptor::proc::Limits::default().kill_grace;
+    run_until(cmd, expiry(cmd.time_limit), grace).await
 }
 
 /// Ends when a command that starts now is at its limit, and never where it has none.
@@ -319,9 +322,14 @@ async fn expiry(limit: Limit) {
 }
 
 // new-copy: exception: hgl-ai#8214 deletes install's copy.
-/// Run the command until it ends, or stop it once `expired` does.
+/// Run the command until it ends, or stop it once `expired` does: it is asked to end, and
+/// killed where it has not after `grace`.
 #[cfg(unix)]
-async fn run_until(cmd: &Cmd, expired: impl Future<Output = ()>) -> io::Result<Output> {
+async fn run_until(
+    cmd: &Cmd,
+    expired: impl Future<Output = ()>,
+    grace: Duration,
+) -> io::Result<Output> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let mut child = tokio::process::Command::from(cmd.command())
@@ -370,7 +378,6 @@ async fn run_until(cmd: &Cmd, expired: impl Future<Output = ()>) -> io::Result<O
                 // SAFETY: the child is not reaped yet, so the pid is still its own.
                 unsafe { libc::kill(pid as i32, libc::SIGTERM) };
             }
-            let grace = crate::adaptor::proc::Limits::default().kill_grace;
             if tokio::time::timeout(grace, child.wait()).await.is_err() {
                 let _ = child.start_kill();
                 child.wait().await?;
@@ -479,9 +486,11 @@ mod integration {
         let mut event = pipe::OpenOptions::new().open_receiver(&ready).unwrap();
         // A writer of the test's own: without one the pipe could be at its end at once.
         let _writer = pipe::OpenOptions::new().open_sender(&ready).unwrap();
-        // As `runuser` does: it passes the signal on, and ends after its child.
+        // As `runuser` does: it passes the signal on, and ends after its child. The child says
+        // that it is at work, from a shell of its own: a mere fork may still have the trap and
+        // lose the signal.
         let script = r#"trap 'kill $!; wait $!; echo "$?" >"$1"; exit' TERM
-            tail -f /dev/null & echo >"$2"; wait"#;
+            sh -c 'echo >"$0"; exec tail -f /dev/null' "$2" & wait"#;
         let cmd = Cmd::new("sh")
             .args(["-c", script, "sh"])
             .args([&told, &ready].map(|path| path.to_str().unwrap()));
@@ -493,7 +502,8 @@ mod integration {
         };
         // Also where the guard ends the wait: the runner then ends the shell, and its trap
         // the child.
-        let output = run_until(&cmd, at_work).await.unwrap();
+        // The grace is a hang guard too: a busy host may take long to run the trap.
+        let output = run_until(&cmd, at_work, TIME_LIMIT).await.unwrap();
         assert!(
             told_us,
             "the shell did not say that it is at work: {output:?}"

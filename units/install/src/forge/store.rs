@@ -1,8 +1,8 @@
-use anyhow::{Result, anyhow};
+use crate::refusal::{Found, look};
+use anyhow::{Context, Result, anyhow};
 use hgl_ai_kit::hub::nats::{REPLIES, REQUESTS, bucket};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub(super) fn stream_of(unit: &str) -> String {
@@ -68,27 +68,25 @@ impl Inventory {
 
     fn walk(&mut self, root: &Path, relative: &Path) -> Result<()> {
         let dir = root.join(relative);
-        for entry in std::fs::read_dir(&dir)? {
+        for entry in
+            std::fs::read_dir(&dir).with_context(|| format!("cannot list {}", dir.display()))?
+        {
             let entry = entry?;
             let name = relative.join(entry.file_name());
             let path = entry.path();
-            let metadata = entry.metadata()?;
+            let metadata = look(&path)?;
+            let found = Found::new(&metadata).one_link();
             if name == Path::new("nats.pid") {
-                anyhow::ensure!(
-                    metadata.is_file() && metadata.nlink() == 1,
-                    "invalid store PID entry"
-                );
+                found.file().accept("invalid store PID entry", &path)?;
                 continue;
             }
+            let known = metadata.is_dir() || metadata.is_file();
+            let found = found.also(known, "it is no plain file or folder");
+            found.accept("unexpected entry in the hub store", &path)?;
             if metadata.is_dir() {
                 self.walk(root, &name)?;
-            } else if metadata.is_file() && metadata.nlink() == 1 {
-                self.0.insert(name, metadata.len());
             } else {
-                return Err(anyhow!(format!(
-                    "unexpected file type in hub store: {}",
-                    path.display()
-                )));
+                self.0.insert(name, metadata.len());
             }
         }
         Ok(())
@@ -160,6 +158,48 @@ mod tests {
     /// What nats-server 2.15.3 left of a new bucket, and how it began for one with a record.
     const EMPTY: &[u8] = b"\x0b\x04\0\0\0\0\0\0\0\x01\x01\0\x01\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\x26\x48\x55\xb3\x59\xae\x58\x11";
     const HOLDS: &[u8] = b"\x0b\x04\x01\x2d\x01\xa0\x90\xf8\0\0\0\0\0\0\0\0";
+
+    #[test]
+    fn a_refused_entry_of_a_store_is_named_with_what_is_wrong() {
+        use crate::refusal::tests::{file, place, why};
+        let (_dir, root, _) = place();
+        let read = || why(Inventory::read(&root).map(drop));
+        let pid = root.join("nats.pid");
+        fs::create_dir(&pid).unwrap();
+        let invalid = format!("invalid store PID entry {}: ", pid.display());
+        assert_eq!(read(), format!("{invalid}it is no plain file"));
+        fs::remove_dir(&pid).unwrap();
+        file(&pid, "1", 0o600);
+        let second = root.join("second");
+        fs::hard_link(&pid, &second).unwrap();
+        // Whichever name is read first, it is no matter of its type.
+        let said = read();
+        assert!(said.ends_with(": it has 2 hard links, not 1"), "{said}");
+        fs::remove_file(&pid).unwrap();
+        Inventory::read(&root).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::rename(&second, root.join("sub/one")).unwrap();
+        fs::hard_link(root.join("sub/one"), root.join("sub/two")).unwrap();
+        let said = read();
+        let at = format!(
+            "unexpected entry in the hub store {}",
+            root.join("sub").display()
+        );
+        assert!(
+            said.starts_with(&at) && said.ends_with(": it has 2 hard links, not 1"),
+            "{said}"
+        );
+        fs::remove_dir_all(root.join("sub")).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert_eq!(
+            read(),
+            format!(
+                "unexpected entry in the hub store {}: it is no plain file or folder",
+                link.display()
+            )
+        );
+    }
 
     #[test]
     fn a_hub_without_a_record_is_whole_only_if_each_bucket_says_so() -> Result<()> {

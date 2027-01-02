@@ -437,7 +437,8 @@ Even the quick listing waits for each place that another command of tree has. So
 listing has told, a turn that is to start has its own tree alone asked for: a `tree free`
 in the name of a turn that never was frees nothing, and its `in-use` names who is there.
 A turn there that runs no more is freed as one from the listing. Where tree does not say,
-the turn starts all the same.
+the turn waits, the check `claims` warns, and tree is asked again at each beat until it
+says or a listing has told. An answer that comes after the listing counts for nothing.
 
 - `trees` is `hgl-ai tree list --local --json`, by the front on the PATH as `roles`
   calls it, without the paths and what the event has no field for.
@@ -851,8 +852,10 @@ If the place is still open, the bridge handling `--over` takes it with
 `evt.bridge.fence` before replacing the binding. The fence says nothing
 about the turn's start or end. A Ready that won the place stays published.
 After each reservation the bridge reads again the run and the build that the
-Ready names in `tested`. Where one was replaced or fenced, or has no valid
-record, the Ready is refused with the reason. To find a fenced retry it uses
+Ready names in `tested`. Where one is of another head, was replaced or
+fenced, or has no valid record, the Ready is refused with the reason. So it
+is where the run is no clean release pass of a Ready build that passed, or
+another attempt at it has a result of its own. To find a fenced retry it uses
 the index of the runs that the replies use. At the end of each try one
 catch-up of the index, with a list where it needs one, shows that no retry is
 missing and that nothing read has changed. Otherwise the bridge reads again.

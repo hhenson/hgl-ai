@@ -13,6 +13,7 @@ use hgl_ai_kit::{
 use replies::{builder_wrote, direct_wrote, ready_pass, tester_wrote};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 kit::command_player_test!();
 
@@ -83,9 +84,15 @@ fn hold() -> Value {
 }
 
 /// What a gate test plays for each command that the bridge would start: none is there.
-/// The integration tier has the real ones.
-fn no_command() -> Option<PlayedCommand> {
-    let none = |_: &str, _: &Value| Err(std::io::ErrorKind::NotFound.into());
+/// The integration tier has the real ones. `turns` counts the turns that it would start.
+fn no_command(turns: &std::sync::Arc<AtomicUsize>) -> Option<PlayedCommand> {
+    let turns = turns.clone();
+    let none = move |command: &str, _: &Value| {
+        if command == "turn" {
+            turns.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(std::io::ErrorKind::NotFound.into())
+    };
     (!cfg!(feature = "integration")).then(|| std::sync::Arc::new(none) as PlayedCommand)
 }
 
@@ -168,7 +175,7 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         file: None,
         played: Some(reads(dir.into())),
         played_tree: Some(std::sync::Arc::new(no_claims)),
-        played_command: no_command(),
+        played_command: no_command(&Default::default()),
         played_user: played_user(),
     }
 }
@@ -498,6 +505,8 @@ struct H {
     trees: Vec<std::sync::Arc<scope::Shared>>,
     p: Player,
     roles: CommandPlayer,
+    /// The turns that the bridge tried to start, where [`no_command`] plays them.
+    turns: std::sync::Arc<AtomicUsize>,
     opts: Options,
 }
 
@@ -538,6 +547,8 @@ impl H {
         let program = stand_ins::preparing(dir.path(), roles.program());
         let mut opts = options(dir.path(), program);
         opts.tree = Some(single);
+        let turns = Default::default();
+        opts.played_command = no_command(&turns);
         let reasons = Reasons {
             hub: p.hub.clone(),
             dir: dir.path().into(),
@@ -548,7 +559,16 @@ impl H {
             trees: vec![shared],
             p,
             roles,
+            turns,
             opts,
+        }
+    }
+    /// How many turns the bridge started, or tried to start where none can.
+    fn ran(&self) -> usize {
+        if cfg!(feature = "integration") {
+            self.roles.runs().len()
+        } else {
+            self.turns.load(Ordering::Relaxed)
         }
     }
     async fn start(&self) -> Running {
@@ -1102,7 +1122,7 @@ async fn a_lost_note_comparison_takes_the_seat_write_back() {
     gate.open();
     h.ack(&place).await;
     assert!(h.record().await.get("turn").is_none());
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     running.stop().await.unwrap();
     h.check();
 }
@@ -1185,7 +1205,7 @@ async fn an_ending_note_waits_and_keeps_its_place() {
     h.ack(&end).await;
     h.ack(&place).await;
     // The closure ends the topic with no turn, so both notes are dropped.
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     for note in ["closed", "queued"] {
         let end = &h.doc(&format!("doc.bridge.note.{note}")).await["end"];
         assert_eq!(end["kind"], "drop");
@@ -1359,7 +1379,7 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire() {
         h.p.clock.advance(chrono::Duration::seconds(60));
         let ended = running.join().await.unwrap_err();
         assert!(ended.to_string().contains("overdue"), "{ended}");
-        assert!(h.roles.runs().is_empty());
+        assert_eq!(h.ran(), 0);
         h.check();
     }
 }
@@ -1382,7 +1402,7 @@ async fn a_lost_seat_lease_stops_the_seat() {
     assert!(matches!(ended, kit::HubError::Conflict { .. }), "{ended}");
     assert!(h.p.hub.events(&place).is_empty());
     assert_eq!(h.record().await["serving"], "other");
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     h.check();
 }
 
@@ -1812,7 +1832,7 @@ async fn retire_without_saved_start(helped: bool) {
         if helped { json!("claude") } else { Value::Null }
     );
     assert_eq!(turns[1].body["task"], task);
-    assert!(h.roles.runs().is_empty());
+    assert_eq!(h.ran(), 0);
     running.stop().await.unwrap();
     h.check();
 }

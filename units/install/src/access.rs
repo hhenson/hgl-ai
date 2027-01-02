@@ -570,8 +570,7 @@ impl Door {
             return Ok(None);
         }
         let dir = std::fs::File::open(self.admin_token.parent().context("bad path")?)?;
-        let name = self.admin_token.file_name().and_then(|n| n.to_str());
-        let bytes = crate::files::read_at(&dir, name.context("bad path")?, 4096)
+        let bytes = crate::files::read_at(&dir, &self.admin_token, 4096)
             .with_context(|| format!("{} is not this command's", self.admin_token.display()))?;
         let mut lines = std::str::from_utf8(&bytes)?.lines().map(str::to_owned);
         let mut next = || lines.next().unwrap_or_default();
