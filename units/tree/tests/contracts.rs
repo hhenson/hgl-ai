@@ -243,3 +243,169 @@ fn health_output_matches_health_v1_schema() {
     assert_eq!(result["checks"][0]["name"], "settings");
     assert_eq!(result["checks"][0]["level"], "fail");
 }
+
+#[test]
+fn set_branch_in_use_and_bad_request_match_the_contract() {
+    let (_data, contracts, _) = unpack_contracts();
+    let roots = [contracts];
+    let root = tempfile::tempdir().unwrap();
+    let host = root.path().join("host.toml");
+    std::fs::write(
+        &host,
+        format!(
+            "[tree]\nhost='host-a'\nwork_root='{}'\nclone_url='{{repo}}'\n",
+            root.path().display()
+        ),
+    )
+    .unwrap();
+    let dir = root.path().join(".tasks/demo#12/demo#12");
+    std::fs::create_dir_all(&dir).unwrap();
+    let holder = json!({
+        "kind": "turn",
+        "seat": {
+            "kind": "worker",
+            "role": "review",
+            "repo": "demo",
+            "issue": 12
+        },
+        "turn": "20270102T101400Z-host-a-review-demo-12-1-1"
+    });
+    std::fs::write(dir.join("user.json"), holder.to_string()).unwrap();
+
+    let caller = json!({
+        "kind": "turn",
+        "seat": {
+            "kind": "worker",
+            "role": "impl",
+            "repo": "demo",
+            "issue": 12
+        },
+        "turn": "20270102T101500Z-host-a-impl-demo-12-1-2"
+    });
+    let request = json!({
+        "key": "host-a=demo=12",
+        "branch": "v3/q12-task",
+        "user": caller,
+    });
+    let input = request.to_string();
+    let argv = ["tree", "set-branch", "--request", "-", "--json"].map(str::to_owned);
+    let mut out = Vec::new();
+    let code = hgl_ai_kit::command::run(
+        &ExampleHost(host.clone()),
+        &argv,
+        &mut input.as_bytes(),
+        &mut out,
+        &mut std::io::sink(),
+    );
+    let result: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!((code, &result["code"]), (1, &json!("in-use")), "{result}");
+    assert_eq!(result["holder"], holder, "{result}");
+    let record = json!({
+        "args": ["--request", "-", "--json"],
+        "request": request,
+        "exit": code,
+        "result": result,
+    });
+    let errors = hgl_ai_kit::testing::contract::check(&roots, "cmd.tree.set-branch.v1", &record);
+    assert!(errors.is_empty(), "{errors:?}\n{record}");
+
+    // Direct CLI form when held also returns `in-use` + `holder` matching the contract.
+    let direct_argv = [
+        "tree",
+        "set-branch",
+        "host-a=demo=12",
+        "v3/q12-task",
+        "--json",
+    ]
+    .map(str::to_owned);
+    let mut direct_out = Vec::new();
+    let direct_code = hgl_ai_kit::command::run(
+        &ExampleHost(host),
+        &direct_argv,
+        &mut std::io::empty(),
+        &mut direct_out,
+        &mut std::io::sink(),
+    );
+    let direct_result: Value = serde_json::from_slice(&direct_out).unwrap();
+    assert_eq!(
+        (direct_code, &direct_result["code"]),
+        (1, &json!("in-use")),
+        "{direct_result}"
+    );
+    assert_eq!(direct_result["holder"], holder, "{direct_result}");
+    let direct_record = json!({
+        "args": ["host-a=demo=12", "v3/q12-task", "--json"],
+        "exit": direct_code,
+        "result": direct_result,
+    });
+    let errors =
+        hgl_ai_kit::testing::contract::check(&roots, "cmd.tree.set-branch.v1", &direct_record);
+    assert!(errors.is_empty(), "{errors:?}\n{direct_record}");
+}
+
+#[test]
+fn reopen_with_branch_matches_the_contract() {
+    let (_data, contracts, _) = unpack_contracts();
+    let roots = [contracts];
+    let root = tempfile::tempdir().unwrap();
+    let host = root.path().join("host.toml");
+    std::fs::write(
+        &host,
+        format!(
+            "[tree]\nhost='host-a'\nwork_root='{}'\nclone_url='{{repo}}'\n",
+            root.path().display()
+        ),
+    )
+    .unwrap();
+    let tasks = root.path().join(".tasks");
+    std::fs::create_dir_all(&tasks).unwrap();
+    std::fs::write(
+        tasks.join(".removed-demo-12"),
+        json!({
+            "result": {"key": "host-a=demo=12", "branch": "q12-assign", "salvage": null},
+            "old": null,
+            "life": 120345,
+            "unknown": false,
+            "opened": [],
+            "saved": [],
+            "files": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        tasks.join(".life-demo-12"),
+        json!({"life": 120345}).to_string(),
+    )
+    .unwrap();
+
+    let args = [
+        "host-a=demo=12",
+        "--reason",
+        "hgl-ai#4308 was opened again",
+        "--branch",
+        "v3/q12-task",
+        "--json",
+    ];
+    let mut argv = vec!["tree".to_owned(), "reopen".to_owned()];
+    argv.extend(args.iter().map(|s| (*s).to_owned()));
+    let mut out = Vec::new();
+    let code = hgl_ai_kit::command::run(
+        &ExampleHost(host),
+        &argv,
+        &mut std::io::empty(),
+        &mut out,
+        &mut std::io::sink(),
+    );
+    let result: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["branch"], "v3/q12-task", "{result}");
+    assert_eq!(result["life"], 120345, "{result}");
+    let record = json!({
+        "args": args,
+        "exit": code,
+        "result": result,
+    });
+    let errors = hgl_ai_kit::testing::contract::check(&roots, "cmd.tree.reopen.v1", &record);
+    assert!(errors.is_empty(), "{errors:?}\n{record}");
+}
