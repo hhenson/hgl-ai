@@ -7,7 +7,7 @@ use std::{collections::HashSet, iter::Peekable, str::Chars};
 /// of its own.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Call {
-    /// Without quotes. A backslash before a letter or digit stays, for a Windows path.
+    /// Without quotes. A backslash before a letter, digit, dot or underscore stays, for a Windows path.
     pub words: Vec<String>,
     pub redirected: bool,
     /// The files that it reads.
@@ -18,6 +18,8 @@ pub(super) struct Call {
     pub split: HashSet<String>,
     /// A word holds an expansion, also in double quotes.
     pub expands: bool,
+    /// The shell goes on before it ends. After a block the call has no words.
+    pub background: bool,
 }
 
 /// The text has an open quote or block, or a form that this reader does not follow, such
@@ -30,7 +32,6 @@ pub(super) fn read(text: &str) -> Result<Vec<Call>, Unreadable> {
     let mut reader = Reader {
         text: text.chars().peekable(),
         calls: Vec::new(),
-        ticks: 0,
         depth: 0,
     };
     reader.list(None)?;
@@ -40,8 +41,6 @@ pub(super) fn read(text: &str) -> Result<Vec<Call>, Unreadable> {
 struct Reader<'a> {
     text: Peekable<Chars<'a>>,
     calls: Vec<Call>,
-    /// How many backtick substitutions are open.
-    ticks: usize,
     /// How many blocks and substitutions are open.
     depth: usize,
 }
@@ -60,6 +59,8 @@ struct Open {
     braces: usize,
     /// The next word is the target of a redirection.
     target: Option<Target>,
+    /// It has a block, as in `(a) &`.
+    block: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +76,12 @@ impl Open {
 
     fn add(&mut self, text: &str) {
         self.word.get_or_insert_default().push_str(text);
+    }
+
+    /// At the start of a command `&` calls a program in PowerShell.
+    fn is_begun(&self) -> bool {
+        let call = &self.call;
+        self.block || self.word.is_some() || !call.words.is_empty() || call.redirected
     }
 
     fn end_word(&mut self) {
@@ -118,23 +125,17 @@ impl Reader<'_> {
                 '\'' => self.single(&mut open)?,
                 '"' => self.double(&mut open)?,
                 '\\' => self.escape(&mut open)?,
-                // PowerShell continues a line so.
-                '`' if self.text.next_if_eq(&'\n').is_some() => {}
-                '`' => {
-                    open.split = true;
-                    self.ticks(&mut open)?;
-                }
+                // PowerShell uses a backtick as an escape, and `sh` as a substitution.
+                '`' => return Err(Unreadable),
                 '$' => {
                     open.split |= self.text.peek() != Some(&'\'');
                     self.dollar(&mut open)?;
                 }
-                '#' if open.word.is_none() => {
-                    let last = |c: &char| *c == '\n' || (end == Some('`') && *c == '`');
-                    while self.text.next_if(|c| !last(c)).is_some() {}
-                }
+                '#' if open.word.is_none() => while self.text.next_if(|c| *c != '\n').is_some() {},
                 ' ' | '\t' | '\r' => open.end_word(),
                 '(' => {
                     self.list(Some(')'))?;
+                    open.block = true;
                     if open.word.is_some() || !open.call.words.is_empty() {
                         open.add("()");
                         open.split = true;
@@ -142,6 +143,7 @@ impl Reader<'_> {
                 }
                 '{' if open.word.as_ref().is_none_or(|word| word.ends_with("()")) => {
                     self.list(Some('}'))?;
+                    open.block = true;
                     if open.word.is_some() || !open.call.words.is_empty() {
                         open.add("{}");
                         open.split = true;
@@ -157,10 +159,15 @@ impl Reader<'_> {
                     open.push(c);
                 }
                 '<' | '>' => self.redirect(c, &mut open)?,
-                '&' if self.text.peek() == Some(&'>') => open.end_word(),
+                // `bash` redirects so, and for `sh` the command goes on in the background.
+                '&' if self.text.peek() == Some(&'>') => return Err(Unreadable),
+                '&' => {
+                    open.call.background = self.text.next_if_eq(&'&').is_none() && open.is_begun();
+                    self.finish(&mut open);
+                }
                 // No block is open, so the word is a pattern of `case`, such as `*)`.
                 ')' if open.call.words.is_empty() => open = Open::default(),
-                ';' | '|' | '&' | '\n' | ')' | '}' => self.finish(&mut open),
+                ';' | '|' | '\n' | ')' | '}' => self.finish(&mut open),
                 _ => {
                     // `@a` is a list in PowerShell.
                     open.split |= matches!(c, '*' | '?' | '[') || c == '@' && open.word.is_none();
@@ -179,7 +186,7 @@ impl Reader<'_> {
     fn finish(&mut self, open: &mut Open) {
         open.end_word();
         let call = std::mem::take(open).call;
-        if !call.words.is_empty() || call.redirected {
+        if !call.words.is_empty() || call.redirected || call.background {
             self.calls.push(call);
         }
     }
@@ -199,12 +206,13 @@ impl Reader<'_> {
         loop {
             match self.text.next().ok_or(Unreadable)? {
                 '"' => return Ok(()),
-                '`' => self.ticks(open)?,
+                // PowerShell uses a backtick as an escape, and `sh` as a substitution.
+                '`' => return Err(Unreadable),
                 '$' if self.text.peek() != Some(&'\'') => self.dollar(open)?,
                 '\\' => match self.text.next().ok_or(Unreadable)? {
-                    '`' if self.ticks > 0 => return Err(Unreadable),
+                    '`' => return Err(Unreadable),
                     '\n' => {}
-                    c @ ('"' | '\\' | '$' | '`') => open.push(c),
+                    c @ ('"' | '\\' | '$') => open.push(c),
                     c => {
                         open.push('\\');
                         open.push(c);
@@ -218,24 +226,14 @@ impl Reader<'_> {
     fn escape(&mut self, open: &mut Open) -> Result<(), Unreadable> {
         match self.text.next() {
             Some('\n') => {}
-            // A nested backtick substitution.
-            Some('`') if self.ticks > 0 => return Err(Unreadable),
-            Some(c) if c.is_alphanumeric() => {
+            Some('`') => return Err(Unreadable),
+            Some(c) if c.is_alphanumeric() || matches!(c, '.' | '_') => {
                 open.push('\\');
                 open.push(c);
             }
             Some(c) => open.push(c),
             None => open.push('\\'),
         }
-        Ok(())
-    }
-
-    fn ticks(&mut self, open: &mut Open) -> Result<(), Unreadable> {
-        self.ticks += 1;
-        self.list(Some('`'))?;
-        self.ticks -= 1;
-        open.call.expands = true;
-        open.add("$()");
         Ok(())
     }
 
@@ -342,16 +340,14 @@ mod tests {
             ("a b;c|d&&e\nf", &["a b", "c", "d", "e", "f"][..]),
             ("a>log", &["a"]),
             ("a 2>&1 b", &["a b"]),
-            ("a &>log b >| c", &["a b"]),
+            ("a >log b >| c", &["a b"]),
             ("a 5 >x", &["a 5"]),
             ("a # b\nc#d", &["a", "c#d"]),
             ("# a \\\nb", &["b"]),
             ("a \\\n b", &["a b"]),
-            ("a `\n b", &["a b"]),
             ("a\\\r\nb", &["ab"]),
             ("'a' \"b\"c '' '#'", &["a bc  #"]),
             ("a \"$(b 'c)')\"", &["b c)", "a $()"]),
-            ("x=`a # b`; c", &["a", "x=$()", "c"]),
             ("{ a; }; (b)", &["a", "b"]),
             ("f() { a; }", &["a", "f() {}"]),
             ("g { a }", &["a", "g {}"]),
@@ -366,6 +362,10 @@ mod tests {
                 &["case a in b", "c", "d", "esac"],
             ),
             ("C:\\bin\\a.exe", &["C:\\bin\\a.exe"]),
+            (
+                "sub\\test .\\test test\\. test\\sub\\..",
+                &["sub\\test .\\test test\\. test\\sub\\.."],
+            ),
         ] {
             let read: Vec<_> = words(text).iter().map(|call| call.join(" ")).collect();
             assert_eq!(read, expected, "{text}");
@@ -414,7 +414,6 @@ mod tests {
             "a$x",
             "${x}",
             "$(b)",
-            "`b`",
             "\"a\"$x",
             "\"${x[@]}\"",
             "a*",
@@ -447,12 +446,33 @@ mod tests {
         for (text, expected) in [
             ("a \"$x\"", true),
             ("a $x", true),
-            ("a \"`b`\"", true),
             ("a '$x'", false),
             ("a \\$x", false),
         ] {
             let calls = read(text).unwrap();
             assert_eq!(calls.last().unwrap().expands, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_command_in_the_background_is_noted() {
+        for (text, expected) in [
+            ("a & b", &[true, false][..]),
+            ("a&", &[true]),
+            ("a >b&", &[true]),
+            ("a 2>&1 & b", &[true, false]),
+            ("(a) &", &[false, true]),
+            ("{ a; }& b", &[false, true, false]),
+            ("a && b", &[false, false]),
+            ("a 2>&1", &[false]),
+            ("& a", &[false]),
+            ("a; & b", &[false, false]),
+            ("a | & b", &[false, false]),
+            ("a '&' \\&", &[false]),
+        ] {
+            let calls = read(text).unwrap();
+            let read: Vec<_> = calls.iter().map(|call| call.background).collect();
+            assert_eq!(read, expected, "{text}");
         }
     }
 
@@ -479,6 +499,14 @@ mod tests {
             "a $'\\x62'",
             "a ${b:-$(c)}",
             "`a \\`b\\``",
+            "a `b`",
+            "a \"`b`\"",
+            "a \"`\n\"",
+            "a \\`b",
+            "a \"\\`b\"",
+            "a `\n b",
+            "a `\nb\n`",
+            "a &>b",
         ] {
             assert_eq!(read(text), Err(Unreadable), "{text}");
         }

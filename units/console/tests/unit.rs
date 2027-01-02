@@ -963,3 +963,304 @@ async fn usual_step_durations_enforce_reader_checks() {
     })
     .await;
 }
+
+mod swept_prefix {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use futures::StreamExt;
+    use hgl_ai_kit::{
+        Answer, Clock, Deliveries, Doc, EventStep, Hub, Message, Place, Revision, Revisions, Seat,
+        SendReceipt, Time,
+        hub::{Draft, Result as HubResult, memory::MemoryClient},
+    };
+    use serde_json::Value;
+    use tokio::sync::{Notify, oneshot};
+
+    pub struct Race {
+        pub armed: bool,
+        pub calls: usize,
+        pub delete: Option<(String, Revision)>,
+        pub create: Option<(String, Value)>,
+        pub swept_key: Option<String>,
+        pub markers_dropped: usize,
+        pub end_first_watch: Option<oneshot::Receiver<()>>,
+    }
+
+    pub struct SweptPrefix {
+        pub inner: MemoryClient,
+        pub writer: MemoryClient,
+        pub prefix: &'static str,
+        pub race: Arc<Mutex<Race>>,
+        pub after_pair: Arc<Notify>,
+    }
+
+    impl SweptPrefix {
+        async fn between_calls(&self, prefix: &str) -> bool {
+            if prefix != self.prefix {
+                return false;
+            }
+            let action = {
+                let mut race = self.race.lock().unwrap();
+                if !race.armed {
+                    return false;
+                }
+                race.calls += 1;
+                if race.calls == 2 {
+                    race.armed = false;
+                    let delete = race.delete.take();
+                    let create = race.create.take();
+                    if let Some((name, _)) = &delete {
+                        race.swept_key = Some(name.clone());
+                    }
+                    Some((delete, create))
+                } else {
+                    None
+                }
+            };
+            if let Some((delete, create)) = action {
+                if let Some((name, rev)) = delete {
+                    self.writer.doc_delete(&name, rev).await.unwrap();
+                }
+                if let Some((name, value)) = create {
+                    self.writer.doc_create(&name, value).await.unwrap();
+                }
+                return true;
+            }
+            false
+        }
+    }
+
+    #[async_trait]
+    impl Hub for SweptPrefix {
+        fn identity(&self) -> &str {
+            self.inner.identity()
+        }
+        fn host(&self) -> Option<&str> {
+            self.inner.host()
+        }
+        fn clock(&self) -> Arc<dyn Clock> {
+            self.inner.clock()
+        }
+        async fn publish(&self, event: Draft) -> HubResult<SendReceipt> {
+            self.inner.publish(event).await
+        }
+        async fn send_note(&self, seat: &str, note: Draft) -> HubResult<SendReceipt> {
+            self.inner.send_note(seat, note).await
+        }
+        async fn send_note_to(&self, seat: &Seat, note: Draft) -> HubResult<SendReceipt> {
+            self.inner.send_note_to(seat, note).await
+        }
+        async fn request(&self, request: Draft, until: Time) -> HubResult<Answer> {
+            self.inner.request(request, until).await
+        }
+        async fn requests(&self, unit: &str) -> HubResult<Deliveries> {
+            self.inner.requests(unit).await
+        }
+        async fn pass(&self, request: &Message, host: &str) -> HubResult<SendReceipt> {
+            self.inner.pass(request, host).await
+        }
+        async fn answer(&self, request: &Message, body: Value) -> HubResult<()> {
+            self.inner.answer(request, body).await
+        }
+        async fn consume(&self, durable: &str, filters: &[String]) -> HubResult<Deliveries> {
+            self.inner.consume(durable, filters).await
+        }
+        async fn fetch(&self, id: &str) -> HubResult<Option<Message>> {
+            self.inner.fetch(id).await
+        }
+        async fn events_tail(&self) -> HubResult<Place> {
+            self.inner.events_tail().await
+        }
+        async fn event_next(
+            &self,
+            filters: &[String],
+            after: &Place,
+            through: &Place,
+        ) -> HubResult<EventStep> {
+            self.inner.event_next(filters, after, through).await
+        }
+        async fn settled(&self, identity: &str, durable: &str, place: &Place) -> HubResult<bool> {
+            self.inner.settled(identity, durable, place).await
+        }
+        async fn doc_get(&self, name: &str) -> HubResult<Option<Doc>> {
+            self.inner.doc_get(name).await
+        }
+        async fn doc_get_at(&self, name: &str, revision: Revision) -> HubResult<Option<Doc>> {
+            self.inner.doc_get_at(name, revision).await
+        }
+        async fn doc_create(&self, name: &str, value: Value) -> HubResult<Revision> {
+            self.inner.doc_create(name, value).await
+        }
+        async fn doc_update(
+            &self,
+            name: &str,
+            value: Value,
+            revision: Revision,
+        ) -> HubResult<Revision> {
+            self.inner.doc_update(name, value, revision).await
+        }
+        async fn doc_watch(&self, name: &str) -> HubResult<Revisions> {
+            self.inner.doc_watch(name).await
+        }
+        async fn doc_watch_all(&self, prefix: &str) -> HubResult<Revisions> {
+            let finished_pair = self.between_calls(prefix).await;
+            let stream = self.inner.doc_watch_all(prefix).await?;
+            let end_first = if prefix == self.prefix {
+                self.race.lock().unwrap().end_first_watch.take()
+            } else {
+                None
+            };
+            let race = self.race.clone();
+            let stream: Revisions = if let Some(end) = end_first {
+                stream
+                    .take_until(async move {
+                        let _ = end.await;
+                    })
+                    .boxed()
+            } else if prefix == self.prefix {
+                stream
+                    .filter_map(move |item| {
+                        let race = race.clone();
+                        async move {
+                            if let Ok(doc) = &item
+                                && doc.is_deleted()
+                            {
+                                let mut r = race.lock().unwrap();
+                                if r.swept_key.as_deref() == Some(doc.name.as_str()) {
+                                    r.markers_dropped += 1;
+                                    return None;
+                                }
+                            }
+                            Some(item)
+                        }
+                    })
+                    .boxed()
+            } else {
+                stream
+            };
+            if finished_pair {
+                self.after_pair.notify_one();
+            }
+            Ok(stream)
+        }
+        async fn doc_keys(&self, prefix: &str) -> HubResult<Vec<String>> {
+            let finished_pair = self.between_calls(prefix).await;
+            let keys = self.inner.doc_keys(prefix).await?;
+            if finished_pair {
+                self.after_pair.notify_one();
+            }
+            Ok(keys)
+        }
+    }
+}
+
+async fn run_swept_prefix_race(with_sibling: bool) {
+    use std::sync::Mutex;
+
+    use swept_prefix::{Race, SweptPrefix};
+    use tokio::sync::{Notify, oneshot};
+
+    const PREFIX: &str = "doc.state.task.";
+    const KEPT: &str = "doc.state.task.hgl-ai.2449";
+    const ADDED: &str = "doc.state.task.hgl-ai.2450";
+    const AFTER: &str = "doc.state.task.hgl-ai.2451";
+
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let task_rev = state.doc_create(TASK, building()).await.unwrap();
+    if with_sibling {
+        state.doc_create(KEPT, building()).await.unwrap();
+    }
+
+    let (end_tx, end_rx) = oneshot::channel();
+    let race = Arc::new(Mutex::new(Race {
+        armed: false,
+        calls: 0,
+        delete: None,
+        create: None,
+        swept_key: None,
+        markers_dropped: 0,
+        end_first_watch: Some(end_rx),
+    }));
+    let after_pair = Arc::new(Notify::new());
+    let hub = SweptPrefix {
+        inner: page.hub.connect("console"),
+        writer: page.hub.connect("state"),
+        prefix: PREFIX,
+        race: race.clone(),
+        after_pair: after_pair.clone(),
+    };
+    let source = feed::sources().find(|s| s.of == PREFIX).unwrap();
+    let live = Live::fixed(Settings::default());
+    let mut reader = page.reader();
+
+    let follow = pin!(page.feed.follow(&hub, &live, &source));
+    let test = async {
+        reader
+            .until(|u| u["status"]["sources"][PREFIX] == Value::Null)
+            .await;
+        let before_race = reader.from;
+        let now = hub.clock().now();
+        let initial = page.feed.since(0, now).1;
+        assert_eq!(initial["docs"][TASK], building());
+        if with_sibling {
+            assert_eq!(initial["docs"][KEPT], building());
+        }
+
+        // Delete `TASK` and remove its deletion marker between watching and listing on reconnect.
+        {
+            let mut r = race.lock().unwrap();
+            r.armed = true;
+            r.delete = Some((TASK.to_owned(), task_rev));
+            if with_sibling {
+                r.create = Some((ADDED.to_owned(), building()));
+            }
+        }
+        end_tx.send(()).unwrap();
+        reader
+            .until(|u| u["status"]["sources"][PREFIX].is_string())
+            .await;
+        after_pair.notified().await;
+
+        // Write a follow-up document so we observe the feed after initial replay without a sleep.
+        state.doc_create(AFTER, building()).await.unwrap();
+        reader.until(|u| u["docs"].get(AFTER).is_some()).await;
+
+        let now = hub.clock().now();
+        let (_, delta) = page.feed.since(before_race, now);
+        assert_eq!(delta["docs"].get(TASK), Some(&Value::Null));
+        assert_eq!(delta["status"]["sources"][PREFIX], Value::Null);
+
+        let (_, whole) = page.feed.since(0, now);
+        assert!(whole["docs"].get(TASK).is_none());
+        assert_eq!(whole["docs"][AFTER], building());
+        if with_sibling {
+            assert_eq!(whole["docs"][KEPT], building());
+            assert_eq!(whole["docs"][ADDED], building());
+        }
+        assert_eq!(whole["status"]["sources"][PREFIX], Value::Null);
+        assert!(
+            !page
+                .feed
+                .check()
+                .detail
+                .contains(&format!("{PREFIX} is not followed"))
+        );
+        assert_eq!(race.lock().unwrap().markers_dropped, 1);
+    };
+    tokio::select! {
+        () = follow => panic!("the feed ended"),
+        () = test => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_swept_prefix_key_is_dropped_and_the_source_becomes_ready() {
+    run_swept_prefix_race(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_swept_last_prefix_key_clears_the_cache_and_marks_the_source_ready() {
+    run_swept_prefix_race(false).await;
+}
