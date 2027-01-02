@@ -1294,7 +1294,7 @@ impl Scope {
     }
 
     pub fn receipt(&self, j: &Job, review: &Review, text: &str) -> Result<Value> {
-        let receipt: ReviewReceipt =
+        let mut receipt: ReviewReceipt =
             serde_json::from_str(text).context("invalid review receipt")?;
         ensure!(
             receipt.kind == review.kind.word()
@@ -1348,6 +1348,10 @@ impl Scope {
             }
             return Ok(json!({"text":crate::redact::redact(&text)}));
         }
+        // Of a clean answer it says nothing, and a sign-off has no such field.
+        if matches!(receipt.verdict, Verdict::Clean) {
+            receipt.worst = None;
+        }
         let mut body = serde_json::to_value(receipt)?;
         let request = j.items()[0].seq;
         if review.kind == Kind::Signoff {
@@ -1383,6 +1387,14 @@ struct ReviewReceipt {
     family: String,
     model: String,
     verdict: Verdict,
+    /// The worst finding. Absent with findings: the coordinator counts it as P1.
+    /// The contract has no null, so one is refused.
+    #[serde(
+        default,
+        deserialize_with = "crate::job::named",
+        skip_serializing_if = "Option::is_none"
+    )]
+    worst: Option<Severity>,
     evidence: String,
     #[serde(default)]
     limitations: String,
@@ -1404,6 +1416,13 @@ fn review_kind() -> String {
 enum Verdict {
     Clean,
     Findings,
+}
+
+#[derive(Deserialize, Serialize)]
+enum Severity {
+    P1,
+    P2,
+    P3,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -2340,6 +2359,7 @@ pub(crate) mod tests {
         let first = render(&j, &scope);
         assert!(first.contains("Read the whole diff and report every finding now"));
         assert!(!first.contains("git diff"));
+        assert!(first.contains("add `worst` to the receipt") && first.contains("P1 blocks"));
         let head = j["target"]["head"].clone();
         let stamp = json!({"round":3,"earlier":"d".repeat(40),"earlier_scope":[scope.main,null],
             "findings":[{"seq":41,"reviewer":j["seat"],"link":"pulls/40","text":"src/x.rs:4 P2 leaks\u{1b}"}]});
@@ -2436,6 +2456,15 @@ pub(crate) mod tests {
         let accepted = check(&receipt).unwrap();
         assert_eq!(accepted["disputes"], receipt["disputes"]);
         assert_eq!(accepted["receipt_checkout"]["request"], j.items()[0].seq);
+        // Not named, it stays so: the coordinator counts that as P1.
+        assert!(accepted.get("worst").is_none());
+        for worst in ["P1", "P2", "P3"] {
+            let mut named = receipt.clone();
+            named["worst"] = json!(worst);
+            assert_eq!(check(&named).unwrap()["worst"], worst);
+            named["verdict"] = json!("clean");
+            assert!(check(&named).unwrap().get("worst").is_none());
+        }
         for field in [
             "head",
             "main",
@@ -2462,6 +2491,9 @@ pub(crate) mod tests {
             ("main", json!("f".repeat(40))),
             ("review_base", json!("f".repeat(40))),
             ("verdict", json!("maybe")),
+            ("worst", json!("P4")),
+            ("worst", json!("p2")),
+            ("worst", Value::Null),
             ("evidence", json!(" \n")),
             ("receipt_checkout", json!({})),
             ("receipt_identity", json!([])),
