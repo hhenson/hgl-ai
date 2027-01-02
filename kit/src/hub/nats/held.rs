@@ -693,17 +693,11 @@ impl Bucket for Kept {
     }
 
     async fn last(&mut self) -> Result<Option<At>> {
-        let (conn, filter) = (&self.conn, &self.filter);
-        let subject = format!("{API_PREFIX}.DIRECT.GET.{}.{filter}", self.stream);
-        let stream = conn.stream(&self.stream).await?;
-        conn.retry(&subject, || async {
-            match stream.direct_get_last_for_subject(filter).await {
-                Ok(m) => Ok(Some((m.sequence, m.time))),
-                Err(e) if e.kind() == jetstream::stream::DirectGetErrorKind::NotFound => Ok(None),
-                Err(e) => Err(conn.failed(&format!("reading the last of {filter}"), e)),
-            }
-        })
-        .await
+        Ok(self
+            .conn
+            .last_for_subject(&self.stream, &self.filter)
+            .await?
+            .map(|m| (m.sequence, m.time)))
     }
 
     fn unended(&self, why: &str) -> HubError {
