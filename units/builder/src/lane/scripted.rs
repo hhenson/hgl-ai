@@ -547,14 +547,12 @@ impl Script {
                     ""
                 }
             }
-            ["cat-file", "blob", path] if *path == head_tests => {
-                file = fs::read_to_string(Path::new(src).join(&tests))
+            ["cat-file", "blob", path] if [head_tests.as_str(), &head_pack].contains(path) => {
+                file = fs::read_to_string(Path::new(src).join(path.trim_start_matches("HEAD:")))
                     .map_err(|error| HostError::Failed(error.to_string()))?;
                 &file
             }
-            ["show", path]
-                if [head_tests.as_str(), &head_pack, "HEAD:tests.toml"].contains(path) =>
-            {
+            ["show", path] if [head_tests.as_str(), "HEAD:tests.toml"].contains(path) => {
                 file = fs::read_to_string(Path::new(src).join(path.trim_start_matches("HEAD:")))
                     .map_err(|error| HostError::Failed(error.to_string()))?;
                 &file

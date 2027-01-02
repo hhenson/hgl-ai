@@ -2,6 +2,7 @@
 //! input to packing, never a source of steps for this build.
 use super::*;
 use crate::recipe::{CompileKind, RecipeError};
+use hgl_ai_kit::compile_command::{self, Kind, Refused};
 use std::collections::BTreeSet;
 
 const UNIT_LINT: &str = "cargo clippy --all-targets --locked -- -D warnings";
@@ -50,53 +51,53 @@ pub(super) fn add_integration_lint(
     Ok(None)
 }
 
-// Only reviewed shell commands and literal Cargo arguments. In particular
-// never accept Cargo aliases or arguments after a test separator.
-fn classify(cmd: &str) -> Option<CompileKind> {
-    match cmd {
-        "sh pack.sh"
-        | "cargo test --locked --manifest-path units/checks/Cargo.toml --lib --no-run --message-format=json"
-        | "cargo build --release --locked --test contracts --message-format=json"
-        | "cargo build --release --locked --tests --features integration --message-format=json" => {
-            return Some(CompileKind::Suites);
-        }
-        "cargo fmt --check"
-        | "cargo fmt --check && rustfmt --edition 2024 --check src/lib.rs"
-        | "cargo fmt --check && rustfmt --edition 2024 --check src/main.rs"
-        | "cargo clippy --all-targets --all-features --locked -- -D warnings"
-        | "cargo clippy"
-        | UNIT_LINT => return Some(CompileKind::Check),
-        _ => (),
-    }
-    let mut words = cmd.split_ascii_whitespace();
-    if cmd.contains(['\n', '\r']) || words.next()? != "cargo" {
-        return None;
-    }
-    let action = words.next()?;
-    let mut no_run = false;
-    let mut suites = action == "test";
-    let mut messages = false;
-    for arg in words {
-        match arg {
-            "--no-run" => no_run = true,
-            "--tests" | "--all-targets" => suites = true,
-            "--message-format=json" | "--message-format=json-render-diagnostics" => messages = true,
-            "--locked" | "--release" | "--bins" | "--all-features" | "--workspace" => (),
-            _ => return None,
-        }
-    }
-    match action {
-        "check" => Some(CompileKind::Check),
-        "test" if !no_run => None,
-        "build" | "test" if suites && messages => Some(CompileKind::Suites),
-        "build" | "test" => Some(CompileKind::Build),
-        _ => None,
+/// A step as the kit's compile command list judges it. Only the check of a pinned script
+/// needs the unit.
+fn judged<'a>(
+    step: &'a crate::Step,
+    unit: &'a str,
+    platform: Platform,
+) -> compile_command::Step<'a> {
+    compile_command::Step {
+        unit,
+        name: &step.name,
+        run: step.run_for(platform).unwrap_or_default(),
+        cwd: &step.cwd,
+        mark: step.compile.and_then(|mark| match mark {
+            CompileKind::Check => Some(Kind::Check),
+            CompileKind::Build => Some(Kind::Build),
+            CompileKind::Suites => Some(Kind::Suites),
+            CompileKind::Invalid => None,
+        }),
+        cargo_parser: step.parser == crate::ParserKind::Cargo,
+        needs: &step.needs,
     }
 }
 
-pub(super) fn compile_kind(step: &crate::Step, platform: Platform) -> Option<CompileKind> {
-    step.compile
-        .or_else(|| classify(step.run_for(platform).unwrap_or_default()))
+fn refused(why: Refused) -> InvalidSteps {
+    invalid(why.to_string())
+}
+
+pub(super) fn is_check(step: &crate::Step, platform: Platform) -> bool {
+    step.compile.map_or_else(
+        || matches!(judged(step, "", platform).classify(), Ok(Some(c)) if c.kind == Kind::Check),
+        |mark| mark == CompileKind::Check,
+    )
+}
+
+/// The test programs in the archive `<unit>-tests.tar` of a reviewed pack script. A script
+/// that makes no such archive leaves its programs to Cargo's messages.
+fn archive_members(unit: &str, script: &str) -> &'static [&'static str] {
+    if !script.contains(&format!("{unit}-tests.tar")) {
+        return &[];
+    }
+    match unit {
+        "bridge" => &["lib", "contracts"],
+        "coordinator" => &["lib", "unit", "contracts"],
+        "deploy" => &["unit", "agent", "contracts"],
+        "install" => &["unit", "contracts"],
+        _ => &[],
+    }
 }
 
 // Execute the reviewed text itself. A checkout can change pack.sh independently
@@ -110,52 +111,37 @@ pub(super) fn pin_packers(
     whole: Option<&whole::Whole>,
     b: &Value,
 ) -> Result<&'static [&'static str]> {
-    let mut archived: &[&str] = &[];
+    let mut archived: Option<&'static [&'static str]> = None;
     let trigger = request::trigger(b);
-    let mut packers = recipe.steps.iter_mut().filter(|step| {
-        step.run_for(platform) == Some("sh pack.sh") && !skipped(step, whole, &trigger)
-    });
-    if let Some(step) = packers.next() {
-        ensure!(packers.next().is_none(), invalid("ambiguous pack scripts"));
-        ensure!(
-            matches!(step.cwd.as_str(), "" | "."),
-            invalid("unexpected pack directory")
-        );
-        let path = crate::unit::path(unit, "pack.sh");
-        let script = lane.git(src, &["show", &format!("HEAD:{path}")])?;
-        let digest = hex::encode(Sha256::digest(script.as_bytes()));
-        // SHA-256 of reviewed pack.sh files without trailing whitespace.
-        archived = match (unit, digest.as_str()) {
-            (_, "b959b39c2c692d7a04b12da578ec13eef76d8a6a72f87db3ce26c337784f3f7b")
-            | ("checks", "0b3cd3d05ccf69ebfbe9f5ffb913bddbdbbe0883f403698125ae656b0a6bc493") => &[],
-            ("deploy", "11f2f1f32e00231c1b94b11ad440e865bb637f905af5ca83fbae939e9be1f159") => {
-                &["unit", "agent", "contracts"]
-            }
-            ("install", "7c33dd739445b0fb3f98d86ed5ce449b3073c7d2c0e8005d769a3067eb6c8cd2") => {
-                &["unit", "contracts"]
-            }
-            ("coordinator", "7e08d0bfe3bf62ad0b7c23e5aeb7eccf841d190352901f005077283e50c656c8") => {
-                &["lib", "unit", "contracts"]
-            }
-            ("bridge", "b128922ede791668e7c4f5af774ff99f84556ec5beac6f2c1cede028a03195d0") => {
-                &["lib", "contracts"]
-            }
-            _ => {
-                return Err(
-                    invalid(format!("unreviewed compile-only pack script for {unit}")).into(),
-                );
-            }
+    for step in &mut recipe.steps {
+        if !step.applies(platform) || skipped(step, whole, &trigger) {
+            continue;
+        }
+        // Selection has judged each command. What has no script here is not pinned.
+        let Ok(Some(compile_command::Command {
+            script: Some(script),
+            ..
+        })) = judged(step, unit, platform).classify()
+        else {
+            continue;
         };
-        if !archived.is_empty() {
+        ensure!(archived.is_none(), invalid("ambiguous pack scripts"));
+        let path = crate::unit::path(unit, script.path());
+        // The list pins the exact bytes, also the last line end.
+        let text = lane.git_exact(src, &["cat-file", "blob", &format!("HEAD:{path}")])?;
+        script.check(text.as_bytes()).map_err(refused)?;
+        let members = archive_members(unit, &text);
+        if !members.is_empty() {
             // The release recipe unpacks artifacts/compile/<unit>-tests.tar.
             ensure!(
                 step.name == "compile",
                 invalid("wrong archive output directory")
             );
         }
-        step.run = crate::recipe::Run::One(script);
+        archived = Some(members);
+        step.run = crate::recipe::Run::One(text.trim_end().into());
     }
-    Ok(archived)
+    Ok(archived.unwrap_or_default())
 }
 
 pub(crate) fn requested(b: &Value, name: &str) -> bool {
@@ -277,20 +263,12 @@ fn select_steps(
         if !s.applies(platform) || skipped(s) {
             continue;
         }
-        let cargo = s.parser == crate::ParserKind::Cargo;
-        match compile_kind(s, platform) {
-            Some(command @ (CompileKind::Suites | CompileKind::Build)) => {
-                suites |= command == CompileKind::Suites && (s.compile.is_some() || cargo);
-                names.insert(s.name.clone());
-            }
-            None if cargo || matches!(s.name.as_str(), "compile" | "build" | "pack") => {
-                return Err(invalid(format!(
-                    "unknown compile producer {}: recipe step lacks compile",
-                    s.name
-                ))
-                .into());
-            }
-            _ => (),
+        // The list refuses a step that looks like a producer and is none that it knows.
+        let command = judged(s, "", platform).classify().map_err(refused)?;
+        if let Some(command) = command.filter(|command| command.kind.is_producer()) {
+            suites |= command.kind == Kind::Suites
+                && (s.compile.is_some() || s.parser == crate::ParserKind::Cargo);
+            names.insert(s.name.clone());
         }
     }
     ensure!(suites, invalid("no test executable producer"));
@@ -312,20 +290,18 @@ fn select_steps(
                 step.applies(platform) && !skipped(step),
                 invalid(format!("step {} unavailable at gate", step.name))
             );
-            ensure!(
-                compile_kind(step, platform).is_some()
-                    || guards
-                        .as_ref()
-                        .is_some_and(|r| r.steps.iter().any(|guard| matches!(
+            if let Err(why) = judged(step, "", platform).prerequisite() {
+                let guard = guards.as_ref().is_some_and(|r| {
+                    r.steps.iter().any(|guard| {
+                        matches!(
                             guard.name.as_str(),
                             "test-plans" | "layers" | "literals" | "structure"
                         ) && guard.name == step.name
-                            && guard.run_for(platform) == step.run_for(platform))),
-                invalid(format!(
-                    "unknown compile step {}: recipe step lacks compile",
-                    step.name
-                ))
-            );
+                            && guard.run_for(platform) == step.run_for(platform)
+                    })
+                });
+                ensure!(guard, refused(why));
+            }
             for need in step.needs() {
                 if let crate::Need::Step(name) = need {
                     names.insert(name);
@@ -583,5 +559,42 @@ run="sh tests/run.sh"
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn an_unmarked_cargo_command_outside_the_list_is_refused() {
+        let plan = |run: &str| {
+            let mut recipe = Recipe::parse(&format!(
+                "repo = 'demo'\n[[step]]\nname = 'compile'\nparser = 'cargo'\n\
+                 run = 'cargo test --no-run --message-format=json'\n\
+                 [[step]]\nname = 'other'\nrun = '{run}'\n"
+            ))
+            .unwrap();
+            let b = json!({"purpose":"gate","compile_only":{}});
+            select(&mut recipe, &b, Platform::Linux).map(|()| recipe.steps.len())
+        };
+        assert_eq!(
+            plan("cargo xtask").unwrap_err().to_string(),
+            "recipe: unknown compile step other: recipe step lacks compile"
+        );
+        for left_out in ["cargo test", "sh report.sh"] {
+            assert_eq!(plan(left_out).unwrap(), 1, "{left_out}");
+        }
+    }
+
+    #[test]
+    fn only_a_script_that_makes_the_archive_has_members() {
+        for (unit, members) in [
+            ("bridge", &["lib", "contracts"][..]),
+            ("coordinator", &["lib", "unit", "contracts"]),
+            ("deploy", &["unit", "agent", "contracts"]),
+            ("install", &["unit", "contracts"]),
+            ("console", &[]),
+        ] {
+            let script = format!("tar -cf \"$out/{unit}-tests.tar\" units contracts\n");
+            assert_eq!(archive_members(unit, &script), members, "{unit}");
+            let plain = include_str!("../../pack.sh");
+            assert!(archive_members(unit, plain).is_empty(), "{unit}");
+        }
     }
 }

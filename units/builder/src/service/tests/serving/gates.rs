@@ -295,11 +295,39 @@ parser = "cargo"
         if readable {
             assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
             assert_eq!(
-                row["reason"], "recipe: unreviewed compile-only pack script for demo",
+                row["reason"], "recipe: unreviewed compile script pack.sh of demo",
                 "{row}"
             );
         } else {
             assert!(row["not_run_cause"].is_null(), "{row}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn kept_compile_runs_the_text_of_a_reviewed_packer() {
+    let steps = "[[step]]\nname='compile'\nrun='sh pack.sh'\nparser='cargo'\n";
+    let reviewed = include_str!("../../../../pack.sh");
+    // The list pins each byte, also the last line end.
+    for (text, passes) in [(reviewed, true), (reviewed.trim_end(), false)] {
+        let site = compile_site("demo", steps, "compile").await;
+        fs::write(site.root.path().join("task/src/units/demo/pack.sh"), text).unwrap();
+        let produce = site.script.run.lock().unwrap().clone().unwrap();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let seen = ran.clone();
+        site.run(move |ws, step, log, cancel| {
+            if step.name == "compile" {
+                seen.lock().unwrap().push(step.script.clone());
+            }
+            produce(ws, step, log, cancel)
+        });
+        let row = kept_compile(&site, FIRST, "demo", |body| body["full"] = true.into()).await;
+        if passes {
+            assert_eq!(row["proof"], "compiled", "{row}");
+            assert_eq!(*ran.lock().unwrap(), [reviewed.trim_end()]);
+        } else {
+            assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+            assert!(ran.lock().unwrap().is_empty());
         }
     }
 }
@@ -513,7 +541,7 @@ run = "build-macos"
             assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
             assert!(
                 row["reason"].as_str().is_some_and(|reason| reason
-                    .contains("unknown compile producer clippy: recipe step lacks compile")),
+                    .contains("unknown compile step clippy: recipe step lacks compile")),
                 "{row}"
             );
             continue;

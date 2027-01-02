@@ -10,11 +10,14 @@ In the activated recipe, `compile = "build"` selects a producer and
 `compile = "suites"` selects a test program producer. A step marked
 `compile = "check"` runs when requested or needed. These steps can use
 multiline scripts. Quick steps and prerequisites need a `compile` role or
-a recognized command. Steps without the key use the existing command
-rules for Cargo builds, test compilation with `--no-run`, reviewed
-`sh pack.sh` scripts and checks. The Cargo parser collects programs from
-JSON compiler messages. Packing checks the release plan against the compiled
-suites. Reuse checks the original file inventory again.
+a recognized command. For steps without the key the kit's compile command
+list (`compile_command`) decides. It refuses a Cargo command that it does
+not know, and leaves out a step that only runs tests. With or without the
+key, it refuses a selected step that runs tests and pins the exact bytes
+of each `pack.sh`. Add the new pin there before the script changes. The
+Cargo parser collects programs from JSON compiler messages. Packing
+checks the release plan against the compiled suites. Reuse checks the
+original file inventory again.
 
 With `compile_only.keep`, the stack generation and UTC deadline are
 recorded from acceptance. The pass and its charge for the producer's

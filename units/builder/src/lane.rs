@@ -549,12 +549,17 @@ impl Lane {
     }
 
     pub(crate) fn git(&self, src: &str, args: &[&str]) -> Result<String> {
+        Ok(self.git_exact(src, args)?.trim_end().into())
+    }
+
+    /// What Git prints, with the line ends at its end.
+    fn git_exact(&self, src: &str, args: &[&str]) -> Result<String> {
         let out = self
             .exec
             .git(src, args)
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         ensure!(out.ok, "cannot verify checkout ({})", args[0]);
-        Ok(out.stdout.trim_end().into())
+        Ok(out.stdout)
     }
     pub(crate) fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<()> {
         ensure!(hgl_ai_kit::hub::is_repo(repo), "invalid repository");
