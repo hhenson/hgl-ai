@@ -127,8 +127,10 @@ pub(super) fn pin_packers(
         };
         ensure!(archived.is_none(), invalid("ambiguous pack scripts"));
         let path = crate::unit::path(unit, script.path());
-        // The list pins the exact bytes, also the last line end.
-        let text = lane.git_exact(src, &["cat-file", "blob", &format!("HEAD:{path}")])?;
+        // The list pins the exact bytes, also the last line end. The step runs this text, so
+        // the text is what is checked: a script that is not UTF-8 is refused, as its decoded
+        // text is not what was reviewed.
+        let text = lane.blob(src, &format!("HEAD:{path}"))?;
         script.check(text.as_bytes()).map_err(refused)?;
         let members = archive_members(unit, &text);
         if !members.is_empty() {
