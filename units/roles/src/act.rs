@@ -37,7 +37,6 @@ static SECTIONS: LazyLock<Value> = LazyLock::new(|| {
 
 /// One act as the command line has it.
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Act {
     thread: String,
     sentence: String,
@@ -46,7 +45,7 @@ pub struct Act {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 enum What {
     Task {
         repo: String,

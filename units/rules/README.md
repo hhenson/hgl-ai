@@ -91,6 +91,11 @@ or for a restart.
 A value is JSON. Use null to remove it. A request file holds the body of
 `req.rules.set.v1`. A stale conditional write exits 3.
 
+Use `roles.author_cargo.HOST.REPO` with true or false and
+`builder.test_slots.HOST.REPO` with a slot count. Each edit affects one
+repository on one host. The command refuses a `HOST.REPO` longer than 100
+characters, including the dot, before sending the request.
+
 An edit or revert whose result equals the current document returns
 `unchanged` at the current revision, with no event or history entry. A revert
 compares after its holds are renumbered, and the order of holds is no change.

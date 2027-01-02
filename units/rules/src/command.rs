@@ -1,6 +1,6 @@
 //! Commands read the public document and its archive. All edits go through
 //! req.rules.set with the caller's hub identity.
-use crate::{flow, hold, store, view, waiver, ways};
+use crate::{edit, flow, hold, store, view, waiver, ways};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, builder::NonEmptyStringValueParser};
 use hgl_ai_kit::{
@@ -148,6 +148,7 @@ impl Meta {
 }
 
 pub(crate) async fn ask(h: &dyn Hub, body: Value) -> Result<Value> {
+    edit::check_pair_length(&body)?;
     let deadline = h.clock().now() + chrono::Duration::minutes(5);
     match h
         .request(Draft::new("req.rules.set", body), deadline)

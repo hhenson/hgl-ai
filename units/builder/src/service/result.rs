@@ -91,9 +91,10 @@ impl Worker {
     pub(super) async fn finish(&self, h: &dyn Hub, mut d: Doc, why: Option<&str>) -> Result<()> {
         deadline::clear(&mut d.value);
         let mut stop = cancel::reason(h, &d.value).await?;
-        // A stop, or the end of an author's wait, stands also while the list of builds cannot
-        // be read. Else a build that another one replaces could be made again.
-        let known = why == Some("ended") || d.value["note_owed"] == true;
+        // A stop, or the end of an author's wait or of the task, stands also while the list of
+        // builds cannot be read. Else a build that another one replaces could be made again.
+        let known =
+            matches!(why, Some("ended" | absent::TASK_OVER)) || d.value["note_owed"] == true;
         let unlisted = |error: &anyhow::Error| known && error.is::<listed::Unlisted>();
         if stop.is_none() {
             let by = match self.superseded(h, &d.value).await {

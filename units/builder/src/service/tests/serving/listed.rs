@@ -344,6 +344,28 @@ async fn a_queued_build_is_left_during_its_read_of_the_list() {
     assert_eq!(row["status"], "queued", "{row}");
 }
 
+/// The answer of the read and the takeover come together.
+#[tokio::test(start_paused = true)]
+async fn a_builder_that_was_taken_over_does_not_state_the_wait() {
+    let site = Site::new(LINT).await;
+    let stated = Arc::new(Mutex::new(false));
+    let seen = stated.clone();
+    let h = Faulty::picked(&site.h, move |_, _, value| {
+        *seen.lock().unwrap() |= says_wait(value);
+        Fault::No
+    });
+    let read = site.memory.gate(LIST);
+    site.unlist(0, 1000);
+    site.worker.submit(h, site.ask(FIRST)).await.unwrap();
+    read.reached().await;
+    let before = site.saved(FIRST).await;
+    site.worker.fence();
+    read.open();
+    site.worker.drained().await;
+    assert!(!*stated.lock().unwrap());
+    assert_eq!(site.saved(FIRST).await, before);
+}
+
 /// The next builder takes it from the queue.
 #[tokio::test(start_paused = true)]
 async fn a_queued_build_that_waits_stays_queued_when_the_builder_stops() {

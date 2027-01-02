@@ -77,6 +77,11 @@ pub struct Limits {
     /// The least time to ask a version already put back, for an agent that
     /// was away. A roll never gets more than its deadline.
     pub health_restored_seconds: u64,
+    /// How long a healthy process may stand by until the old one hands over to it. The roll
+    /// is then taken back. Keep it above the unit's own limit for a handoff.
+    ///
+    /// setting: 10800 | file | move: service policy #7618
+    pub takeover_seconds: u64,
     /// The least time for an agent to see its new program and end: a few of its
     /// looks. A roll waits this long, or `health_seconds` if that is more.
     pub own_end_seconds: u64,
@@ -138,6 +143,7 @@ impl Default for Limits {
             health_every_seconds: 2,
             health_seconds: 300,
             health_restored_seconds: 30,
+            takeover_seconds: 10_800,
             own_end_seconds: 120,
             authorisation_seconds: 30,
             missing_round_seconds: 900,
@@ -248,6 +254,7 @@ impl Limits {
                 self.missing_round_seconds,
             ),
             ("ready_seconds", self.ready_seconds, day),
+            ("takeover_seconds", self.takeover_seconds, day),
             ("behind_seconds", self.behind_seconds, day),
             ("exit_poll_milliseconds", self.exit_poll_milliseconds, 1000),
         ] {
@@ -518,6 +525,11 @@ mod tests {
             ("rights_seconds = 0", "0 < rights_seconds 0"),
             ("rights_seconds = 901", "rights_seconds 901 <= 900"),
             ("ready_seconds = 0", "0 < ready_seconds 0"),
+            ("takeover_seconds = 0", "0 < takeover_seconds 0"),
+            (
+                "takeover_seconds = 86401",
+                "takeover_seconds 86401 <= 86400",
+            ),
             ("behind_seconds = 0", "0 < behind_seconds 0"),
             (
                 "binary_every_seconds = 151",

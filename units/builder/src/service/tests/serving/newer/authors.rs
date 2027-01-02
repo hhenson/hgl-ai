@@ -155,6 +155,45 @@ async fn the_wait_for_the_list_of_builds_counts_as_one_for_a_place() {
     }
 }
 
+/// No answer goes to the author of a task that is over, and nothing names a newer build.
+#[tokio::test(start_paused = true)]
+async fn a_moved_build_of_an_ended_task_ends_without_the_list() {
+    let mut site = Site::answering(WAIT).await;
+    let mut row = site.row(&ask(OLD, HEAD, |_| {})).await;
+    row["moved"] = json!(["host-b"]);
+    row["queue_position"] = 2.into();
+    row["admission"] = json!({"waits_for":"a place"});
+    let task = landing::landing(
+        site.h.as_ref(),
+        row["repo"].as_str().unwrap(),
+        row["issue"].as_u64().unwrap(),
+    );
+    site.h.doc_create(&key(OLD), row).await.unwrap();
+    site.unlist(0, 1000);
+    let worker = site.worker.clone();
+    worker.start_queued(site.h.clone(), OLD).await.unwrap();
+    site.pauses().await;
+    let row = site.saved(OLD).await;
+    assert!(listed::says_wait(&row), "{row}");
+    assert_eq!(row["queue_position"], 2, "{row}");
+    site.h
+        .doc_create(&task, json!({"ended":true}))
+        .await
+        .unwrap();
+    site.clock.advance(minutes(20));
+    tokio::select! {
+        () = worker.drained() => {}
+        () = site.pauses() => panic!("its end waits for the list"),
+    }
+    let row = site.saved(OLD).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert_eq!(row["reason"], crate::service::absent::TASK_OVER, "{row}");
+    assert_eq!(row["not_run_cause"], "ended", "{row}");
+    assert!(row["queue_position"].is_null(), "{row}");
+    assert!(row["admission"].is_null(), "{row}");
+    assert!(site.notes(OLD).is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_build_without_a_place_ends_with_an_answer() {
     for drained in [false, true] {

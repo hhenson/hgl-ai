@@ -230,6 +230,7 @@ impl Worker {
     /// has no author to answer.
     async fn end_waited_out(&self, h: &dyn Hub, d: &mut Doc) -> Result<bool> {
         if self.moved_task_over(h, &d.value).await? {
+            waits_no_more(&mut d.value);
             d.value["not_run_cause"] = "ended".into();
             self.conclude(h, d.clone(), Some(absent::TASK_OVER)).await?;
             return Ok(true);
@@ -273,6 +274,8 @@ impl Worker {
         if wait.stated {
             return Ok(());
         }
+        // The read goes before the fence in `unless_ended`, and the record is the successor's.
+        ensure!(!self.fenced.is_cancelled(), "successor took over");
         let mut shown = d.value.clone();
         if shown["status"] == "running" {
             deadline::progress(h, &mut shown, "read: list of builds");
