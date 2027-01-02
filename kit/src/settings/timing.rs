@@ -43,6 +43,14 @@ impl Timing {
         self.state.borrow().refusal.clone()
     }
 
+    /// Waits until the rules give `key` this value, or none.
+    #[cfg(test)]
+    pub(crate) async fn until(&self, key: &str, value: Option<u64>) {
+        let mut updates = self.state.subscribe();
+        let given = |state: &Snapshot| state.values.get(key).copied() == value;
+        updates.wait_for(given).await.unwrap();
+    }
+
     fn apply(&self, host: &str, value: Option<&Value>) {
         let candidate = parse(host, value);
         self.state.send_if_modified(|current| match candidate {
@@ -312,57 +320,6 @@ mod tests {
             &clock,
         )
         .await;
-    }
-
-    /// Without the rule it takes the host file's wait, and again once the rule is gone.
-    #[tokio::test]
-    async fn a_standby_gives_requests_back_after_the_wait_of_the_rules() {
-        use crate::hub::memory::Ev;
-        use crate::{Draft, Message, Place};
-        use std::time::Duration;
-
-        let (memory, clock) = MemoryHub::scripted();
-        let rules = memory.connect("rules");
-        let worker: Arc<dyn Hub> = Arc::new(memory.connect("worker"));
-        let mut updates = worker.kit_timing().state.subscribe();
-        let dir = OwnedDir::new("kit-timing-standby").unwrap();
-        let file = dir.path().join("host.toml");
-        std::fs::write(&file, "[kit]\nreturn_after_s = 7\n").unwrap();
-        let open = watch::Sender::new(false);
-        let running = Service::new("worker", "test", worker)
-            .boot(clock.now(), Some("test-host"))
-            .host_file(&file)
-            .standby(open.subscribe())
-            .start(Worker)
-            .await
-            .unwrap();
-        let returned = async |id: &str| {
-            let kind = "req.worker.work";
-            let draft = Draft::new(kind, json!({})).id(id);
-            let (mut env, body) = draft.stamp("operator", &clock);
-            env.until = Some(clock.now() + chrono::Duration::minutes(1));
-            env.reply = Some(format!("_INBOX.operator.{id}"));
-            let place = Place::new("REQ", 0);
-            let place = memory.inject(kind, Message { env, body, place }.encode());
-            memory.until(|hub| !hub.events(&place).is_empty()).await;
-            memory.events(&place)
-        };
-        let after = |secs| [Ev::Nak(Duration::from_secs(secs))];
-        assert_eq!(returned("before").await, after(7));
-
-        // `stop_for` makes this an update also where the wait is not read.
-        let value = json!({"kit": {
-            "return_after_s": {"test-host": 30, "other-host": 40},
-            "stop_for": {"test-host": 20}
-        }});
-        let rev = rules.doc_create(RULES, value).await.unwrap();
-        updates.changed().await.unwrap();
-        assert_eq!(returned("ruled").await, after(30));
-
-        rules.doc_delete(RULES, rev).await.unwrap();
-        updates.changed().await.unwrap();
-        assert_eq!(returned("removed").await, after(7));
-        running.stop().await.unwrap();
     }
 
     /// The kit's own read is no read of the unit, and the unit's own is still found.

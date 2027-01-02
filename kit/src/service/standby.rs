@@ -134,6 +134,7 @@ mod tests {
 
     use super::*;
     use crate::hub::memory::{Ev, MemoryHub};
+    use crate::settings::TIMING_RULES;
     use crate::testing::hub_process::OwnedDir;
     use crate::{
         Clock, Ctx, Draft, Handled, Hub, Message, Place, Reply, Running, ScriptedClock, Service,
@@ -162,13 +163,28 @@ mod tests {
         hub: MemoryHub,
         clock: ScriptedClock,
         dir: OwnedDir,
+        /// The service's connection, which its timing rules come over.
+        worker: Arc<dyn Hub>,
+        host: Option<&'static str>,
     }
 
     impl Bench {
         fn new() -> Self {
+            Self::on(None)
+        }
+
+        /// The service runs on `host`, whose timing rules it then follows.
+        fn on(host: Option<&'static str>) -> Self {
             let (hub, clock) = MemoryHub::scripted();
             let dir = OwnedDir::new("kit-standby").unwrap();
-            let bench = Self { hub, clock, dir };
+            let worker = Arc::new(hub.connect("worker"));
+            let bench = Self {
+                hub,
+                clock,
+                dir,
+                worker,
+                host,
+            };
             bench.write("[kit]\nreturn_after_s = 7\n");
             bench
         }
@@ -186,8 +202,8 @@ mod tests {
         }
 
         fn service(&self, open: &watch::Sender<bool>, event: &str) -> Service {
-            let mut service = Service::new("worker", "v1", Arc::new(self.hub.connect("worker")))
-                .boot(self.clock.now(), None)
+            let mut service = Service::new("worker", "v1", self.worker.clone())
+                .boot(self.clock.now(), self.host)
                 .host_file(&self.dir.path().join("host.toml"))
                 .consume(&[event])
                 .standby(open.subscribe());
@@ -420,6 +436,36 @@ mod tests {
         assert_eq!(bench.hub.events(&work), [Ev::Nak(Duration::from_secs(7))]);
         let checks = bench.health(&mut running, "health").await;
         assert!(names(&checks).contains(&"standby"), "{checks:?}");
+        running.stop().await.unwrap();
+    }
+
+    /// Without the rule it takes the host file's wait, and again once the rule is gone.
+    #[tokio::test]
+    async fn the_wait_of_the_rules_goes_before_the_host_files() {
+        let bench = Bench::on(Some("test-host"));
+        let (rules, timing) = (bench.hub.connect("rules"), bench.worker.kit_timing());
+        let open = watch::Sender::new(false);
+        let running = bench.start(&open).await;
+        let returned = async |id: &str| {
+            let place = bench.ask("req.worker.work", id);
+            bench.hub.until(|h| !h.events(&place).is_empty()).await;
+            bench.hub.events(&place)
+        };
+        let after = |secs| [Ev::Nak(Duration::from_secs(secs))];
+        assert_eq!(returned("before").await, after(7));
+
+        // `stop_for` shows that the rules are in force, also where the wait is not read.
+        let value = json!({"kit": {
+            "return_after_s": {"test-host": 30, "other-host": 40},
+            "stop_for": {"test-host": 20}
+        }});
+        let rev = rules.doc_create(TIMING_RULES, value).await.unwrap();
+        timing.until("stop_for", Some(20)).await;
+        assert_eq!(returned("ruled").await, after(30));
+
+        rules.doc_delete(TIMING_RULES, rev).await.unwrap();
+        timing.until("stop_for", None).await;
+        assert_eq!(returned("removed").await, after(7));
         running.stop().await.unwrap();
     }
 

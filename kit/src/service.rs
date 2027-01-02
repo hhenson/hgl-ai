@@ -400,9 +400,10 @@ impl Service {
 
     /// Start beside the service that this one replaces. Until `open` is true it takes no
     /// work: it publishes `up`, answers `health` with the check `standby` and the unit's
-    /// own, gives every other request that it can read back to the hub after
-    /// `[kit] return_after_s`, and opens no consumer of events. Once seen true it stays open.
-    /// A sender that is dropped before that leaves it a standby.
+    /// own, gives every other request that it can read back to the hub, and opens no consumer of
+    /// events. A request given back comes again after the live rule `kit.return_after_s` of the
+    /// host, or where there is none after `[kit] return_after_s` of the host file. Once seen
+    /// true it stays open. A sender that is dropped before that leaves it a standby.
     pub fn standby(mut self, open: watch::Receiver<bool>) -> Self {
         self.standby = Some(open);
         self

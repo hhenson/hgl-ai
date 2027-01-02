@@ -719,9 +719,10 @@ Where `open` is true already as it starts, it is no standby but an ordinary serv
 return_after_s = 2   # when the hub gives a returned request again: the default; from 1 to 300
 ```
 
+- A rule `kit.return_after_s` for the host goes before the table ("Shared service timing").
+  A bad update of the rules keeps the last good ones, and health has the warning `kit_rules`.
 - The table is read again at each return, so a change needs no restart. A bad value keeps the
-  last good one, and health has the warning `return_after_s`. A rule for the host goes first
-  ("Shared service timing").
+  last good one. Health has the warning `return_after_s` for it while no rule gives the wait.
 - The running service of a standby opens the events' consumer, once `open` is true. Where that
   fails, the service ends with the error: `Running::join` and the stops return it. Where
   `open` was true as it started, `start` opens the consumer and returns the error.
