@@ -1496,21 +1496,30 @@ async fn iterate_placement_uses_in_force_test_slots_ignores_unplaced_and_exclude
     dbg.env.role = Some("debugger".into());
     assert_eq!(worker.route(h, &dbg).await.unwrap().as_deref(), Some(LINUX));
 
-    // Give host-a 1 test_slot in force and an unplaced iterate record accepted by host-a.
-    // Unplaced records without a choice do not count against the accepting host.
+    // Give host-a 1 test_slot in force and remove busy_b so host-b has a free test_slot.
+    // With host-b's general load higher (1/2 vs 0/2), an unplaced record accepted by host-a
+    // without a choice must not charge host-a (charging host-a would pick host-b instead).
     worker
         .slots
         .resize(2, BTreeMap::from([("demo".to_owned(), 1)]));
+    h.doc_delete(&key(SECOND), get(h, SECOND).await.unwrap().revision)
+        .await
+        .unwrap();
     let mut unplaced = worker.initial(h, THIRD, json!({"request":ask.to_json()}));
     unplaced["host"] = LINUX.into();
     unplaced["placing"] = json!({});
     let rev = h.doc_create(&key(THIRD), unplaced.clone()).await.unwrap();
     assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
-    // An unplaced record whose choice is host-b counts against host-b, not host-a.
-    unplaced["placing"] = json!({"choice":{"host":MAC,"reason":"room"}});
-    h.doc_update(&key(THIRD), unplaced, rev).await.unwrap();
-    h.doc_delete(&key(SECOND), get(h, SECOND).await.unwrap().revision)
+
+    // Now make general load favor host-b (host-b 0/2 vs host-a 1/2): without a choice,
+    // both have a free test_slot so host-b wins; once the unplaced record chooses host-b,
+    // host-b's test_slot is charged and routing flips to host-a.
+    owner::replace(&peer, name, peer_row(2, 0, 1))
         .await
         .unwrap();
+    let _busy_a = worker.slots.acquire().await.unwrap();
+    assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(MAC));
+    unplaced["placing"] = json!({"choice":{"host":MAC,"reason":"room"}});
+    h.doc_update(&key(THIRD), unplaced, rev).await.unwrap();
     assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
 }

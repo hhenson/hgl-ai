@@ -849,4 +849,66 @@ async fn an_authors_build_does_not_hang_on_a_zero_slot_host_without_a_pair() {
         (&json!("not-run"), &json!(MAC)),
         "{away_row}"
     );
+
+    // During restart, B claims a new owner epoch before publishing its new resources row;
+    // the old 4-slot row fails the epoch check, yet A must still not trap the build on 0 slots.
+    owner::replace(&b_hub, &owner::owner_doc(MAC), json!({"epoch":1}))
+        .await
+        .unwrap();
+    assert_eq!(a.worker.route(a.h.as_ref(), &ask).await.unwrap(), None);
+    let mut restart_away = a
+        .worker
+        .initial(a.h.as_ref(), FIRST, json!({"request":ask.to_json()}));
+    a.worker
+        .admit_request(a.h.as_ref(), &ask, &mut restart_away)
+        .await
+        .unwrap();
+    assert_eq!(
+        (&restart_away["status"], &restart_away["away"]),
+        (&json!("not-run"), &json!(MAC)),
+        "{restart_away}"
+    );
+
+    // Once B's sign is live for epoch 1, before its new resources row is posted, route to B.
+    owner::replace(
+        &b_hub,
+        &format!("doc.builder.sign.{MAC}"),
+        json!({"host":MAC,"owner":1,"holds_secs":120,"runs":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        a.worker.route(a.h.as_ref(), &ask).await.unwrap().as_deref(),
+        Some(MAC)
+    );
+    let mut wrong = a
+        .worker
+        .initial(a.h.as_ref(), FIRST, json!({"request":ask.to_json()}));
+    assert!(
+        a.worker
+            .admit_request(a.h.as_ref(), &ask, &mut wrong)
+            .await
+            .is_err()
+    );
+    let mut admitted_b = b
+        .worker
+        .initial(b.h.as_ref(), FIRST, json!({"request":ask.to_json()}));
+    b.worker
+        .admit_request(b.h.as_ref(), &ask, &mut admitted_b)
+        .await
+        .unwrap();
+    assert!(pending(&admitted_b), "{admitted_b}");
+
+    // Once B publishes confirmed 0 slots for epoch 1, both are confirmed 0 and A takes it.
+    owner::replace(
+        &b_hub,
+        &format!("doc.builder.resources.{MAC}"),
+        json!({"host":MAC,"owner":1,"in_force":{"figures":{"slots":4},"set":{"test_slots":{"demo":0}}},"used":0,"waiting":0}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        a.worker.route(a.h.as_ref(), &ask).await.unwrap().as_deref(),
+        Some(LINUX)
+    );
 }

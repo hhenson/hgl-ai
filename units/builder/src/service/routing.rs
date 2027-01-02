@@ -522,14 +522,20 @@ impl Worker {
                 test_limits.insert(row.label.clone(), limit);
             }
         }
-        let has_test_slot =
-            |row: &BuilderRecord| test_limits.get(&row.label).copied().unwrap_or(0) > 0;
+        let test_slots = |host: &str| {
+            test_limits
+                .get(host)
+                .copied()
+                .unwrap_or(own::TestSlots::InForce(0))
+        };
+        let has_test_slot = |row: &BuilderRecord| test_slots(&row.label).confirmed();
+        let may_have_test_slot = |row: &BuilderRecord| test_slots(&row.label).may_have_slot();
         let keep_own = |own: &str| {
             !needs_test_slot
-                || test_limits.get(own).copied().unwrap_or(0) > 0
+                || test_slots(own).confirmed()
                 || !rows
                     .iter()
-                    .any(|r| r.label != own && can_serve(r) && has_test_slot(r))
+                    .any(|r| r.label != own && can_serve(r) && may_have_test_slot(r))
         };
         if let Some(own) = own
             && !defer_affinity
@@ -578,12 +584,19 @@ impl Worker {
             return Ok(Placement::away(&gone, &why));
         }
         // Do not trap an iterate build on a host with 0 TEST slots while
-        // another eligible host has one, live or away.
+        // another eligible host has one (or has not published its new epoch's
+        // figures yet), live or away.
         if needs_test_slot && !matches!(target, Target::Pair(..)) {
             if rows.iter().any(has_test_slot) {
                 rows.retain(has_test_slot);
+            } else if rows.iter().any(may_have_test_slot) {
+                rows.retain(may_have_test_slot);
             } else {
-                let away: Vec<_> = gone.iter().filter(|r| has_test_slot(r)).cloned().collect();
+                let away: Vec<_> = gone
+                    .iter()
+                    .filter(|r| may_have_test_slot(r))
+                    .cloned()
+                    .collect();
                 if !away.is_empty() {
                     return Ok(Placement::away(&away, &why));
                 }
@@ -686,7 +699,7 @@ impl Worker {
             if rows.len() > 1 && needs_test_slot {
                 let repo = field(b, "repo")?;
                 let rank = |row: &BuilderRecord| {
-                    let limit = test_limits.get(&row.label).copied().unwrap_or(0);
+                    let limit = test_slots(&row.label).count();
                     let used = saved
                         .iter()
                         .filter(|r| {
