@@ -1229,6 +1229,44 @@ fn review_stall_uses_its_own_wait_and_waits_for_the_gate() {
     assert_eq!(alone[0].body["limit"], stalls[0].body["limit"]);
 }
 
+#[test]
+fn review_stall_reads_the_summary_of_a_task_without_open_waits() {
+    let head = "1f0d3c4b5a69788796a5b4c3d2e1f00112233445";
+    let mut pr = json!({ "repo": "demo", "number": 5, "head": head, "draft": false });
+    let mut task = json!({
+        "repo": "demo", "issue": 42, "pr": { "number": 5, "head": head },
+        "waits": { "on": "review", "since": "20261220T110000Z" }
+    });
+    let rules = Rules::from_value(&json!({ "stall_limits": { "ready_stalled": "15m" } })).unwrap();
+    let check = |pr: &Value, task: &Value, at| {
+        check_ready_stalled(
+            std::slice::from_ref(pr),
+            std::slice::from_ref(task),
+            &rules,
+            &rules.limits(),
+            t(at),
+            &mut FirstSeen::new(),
+        )
+    };
+    assert!(check(&pr, &task, "20261220T111459Z").is_empty());
+    let stalls = check(&pr, &task, "20261220T113000Z");
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].body["since"], "20261220T110000Z");
+    assert!(schema::accepts("evt.watcher.stall.v2", &stalls[0].body));
+
+    // A summary of another wait does not hide the pull request's own review.
+    pr["waits"] = json!({ "on": "review", "since": "20261220T110500Z" });
+    task["waits"]["on"] = json!("build");
+    let stalls = check(&pr, &task, "20261220T113000Z");
+    assert_eq!(stalls.len(), 1);
+    assert_eq!(stalls[0].body["since"], "20261220T110500Z");
+
+    // An empty list means that no wait is open, whatever the summaries say.
+    task["waits"]["on"] = json!("review");
+    task["open_waits"] = json!([]);
+    assert!(check(&pr, &task, "20261220T113000Z").is_empty());
+}
+
 #[tokio::test]
 async fn landing_wait_is_reported_at_the_live_limit() {
     let clock = ScriptedClock::new(t("20261220T120000Z"));

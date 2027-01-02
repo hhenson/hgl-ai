@@ -614,6 +614,10 @@ pub fn resources(rows: &[Value]) -> String {
         "CPUS/STEP",
         "LOAD 1M",
         "FOR STEPS",
+        "RESERVED",
+        "IN USE",
+        "GROWTH",
+        "OLDEST WAIT",
         "AFTER FAILURE",
         "SHORT MIN",
         "STATUS",
@@ -626,7 +630,18 @@ pub fn resources(rows: &[Value]) -> String {
         let load = row["load"]
             .as_f64()
             .map_or_else(|| "-".into(), |n| format!("{n:.2}"));
+        let memory = &row["memory"];
+        let bytes = |name: &str| memory[name].as_u64().map_or("-".into(), size);
+        let wait = (memory["oldest_wait"]["seconds"].as_u64())
+            .map_or("-".into(), |s| ms(s.saturating_mul(1000)));
         let mut notes = Vec::new();
+        if let Some(alarm) = memory["alarm"].as_str() {
+            let fix = memory["fix"].as_str().unwrap_or("-");
+            notes.push(format!("ALARM: {alarm}; {fix}"));
+        }
+        if memory["unavailable"] == true {
+            notes.push("step memory not read, shown as it was".into());
+        }
         if let Some(reason) = row["reason"].as_str() {
             notes.push(reason.to_owned());
         }
@@ -674,6 +689,10 @@ pub fn resources(rows: &[Value]) -> String {
             cell(&fig["step_jobs"]),
             load,
             pool,
+            bytes("reserved_bytes"),
+            bytes("in_use_bytes"),
+            bytes("growth_bytes"),
+            wait,
             cell(&fig["after_failure"]),
             cell(&fig["after_failure_minutes"]),
             notes.join("; "),

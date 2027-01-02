@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "offer.v1: what one host offers for one kind of work, and its line (hgl-ai#8361). A part: the value of `doc.builder.offer.<host>`, `doc.tester.offer.<host>` and `doc.bridge.offer.<host>`, which $ref it. An example is the value. The unit on that host alone writes it, and again every `every_s` seconds. The facts of the machine come from the system, and the tools, SDKs and repositories from what is installed, never from a file about the host. The owner's settings are in doc.rules.v2 `hosts`. No event tells of it. New: v2 has no such record.",
+  "properties": {
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "The host, as in the key."
+    },
+    "kind": {
+      "enum": [
+        "build",
+        "test",
+        "turn"
+      ],
+      "description": "The kind of work: the builder's, the tester's or the bridge's."
+    },
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When this was written, UTC."
+    },
+    "every_s": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295,
+      "description": "How many seconds lie between two writes, by the setting in force."
+    },
+    "silent_after": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295,
+      "description": "The offer is silent, and its host takes no work, where `at` is older than so many times `every_s`. Readers use 3 when absent."
+    },
+    "machine": {
+      "type": "object",
+      "description": "The machine, as the system states it.",
+      "properties": {
+        "platform": {
+          "enum": [
+            "linux",
+            "macos",
+            "windows"
+          ],
+          "description": "The platform."
+        },
+        "arch": {
+          "enum": [
+            "x86_64",
+            "aarch64"
+          ],
+          "description": "The CPU."
+        },
+        "cores": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "How many processors the system has."
+        },
+        "memory_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "All its memory."
+        }
+      },
+      "required": [
+        "platform",
+        "arch",
+        "cores",
+        "memory_bytes"
+      ]
+    },
+    "memory_available_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The memory available at `at`. Absent: not known."
+    },
+    "tools": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 256
+      },
+      "description": "The version of each tool installed, by the name that a recipe's `tool:` has. An empty version: the tool is installed and its version is not known, and it still meets a `tool:`. A tool that is not named is not installed. Absent: none."
+    },
+    "sdks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.+-]+$"
+      },
+      "description": "The SDKs installed, each by the name that a recipe's `sdk:` has, once. Absent: none."
+    },
+    "repos": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+      },
+      "description": "The repositories that the host can work on, each once. Absent: not known yet, which is not the same as the empty list, none."
+    },
+    "takes": {
+      "description": "Whether the host takes new work.",
+      "oneOf": [
+        {
+          "const": "yes"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "no": {
+              "type": "object",
+              "properties": {
+                "why": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024,
+                  "description": "The reason in words, such as a drain, a hand-over or a stop."
+                }
+              },
+              "required": [
+                "why"
+              ]
+            }
+          },
+          "required": [
+            "no"
+          ]
+        }
+      ]
+    },
+    "places": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "How many places the host gives this kind, by the settings in force. 0: closed."
+    },
+    "used": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "How many places are in use. More than `places` where that was lowered while work ran."
+    },
+    "running_gates": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 4294967295
+      },
+      "description": "How many gates of each repository run here, by repository. Of two gates that wait, neither aged and alike in priority, the one whose repository has fewer goes first. A repository that is not named has none. Absent: not known, which is not 0."
+    },
+    "waiting": {
+      "type": "array",
+      "description": "The work that waits here for a place and for nothing else, the first to start first. A writer that cuts the list, even to an empty one, leaves out the last and counts them in `waiting_more`. Empty: none is listed, and none waits only where `waiting_more` is 0 too.",
+      "items": {
+        "type": "object",
+        "description": "One ask that waits.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The id of the build or the run; for a turn, of the note that waits for it."
+          },
+          "class": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "description": "What doc.rules.v2 `hosts.order` orders by. A release build is `artifact`; work of none of the four, such as a custom build or a turn, is `other`. Open list: `gate`, `ready`, `iterate`, `artifact`; a reader takes any other as \"other\"."
+          },
+          "priority": {
+            "type": "boolean",
+            "description": "Whether its task has priority. Absent: no."
+          },
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+            "description": "The repository. Absent: the work is of none, such as a deputy's turn."
+          },
+          "asked_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "When it was asked for, UTC. A move to another host keeps it."
+          }
+        },
+        "required": [
+          "id",
+          "class",
+          "asked_at"
+        ]
+      }
+    },
+    "waiting_more": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "How many more wait for a place and for nothing else after those in `waiting`, where the writer cut the list. To count the work ahead of an ask, a reader adds all of them, whatever the ask's rank: by the reader's time and rules, any of them can have come ahead. Absent: 0."
+    }
+  },
+  "required": [
+    "host",
+    "kind",
+    "at",
+    "every_s",
+    "machine",
+    "takes",
+    "places",
+    "used",
+    "waiting"
+  ]
+}

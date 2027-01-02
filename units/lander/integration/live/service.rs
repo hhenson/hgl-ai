@@ -495,7 +495,8 @@ pub(super) async fn until(
 }
 
 /// One read of the risk that the lander asked for: when the hub took the request, until when the
-/// lander waits for the answer, its ID, and each status stated from then to the next request. The first is the decision of its attempt.
+/// lander waits for the answer, its ID, and each status stated from then to the next request.
+/// The first is the decision of its attempt.
 pub(super) struct Try {
     pub at: Time,
     pub until: Option<Time>,

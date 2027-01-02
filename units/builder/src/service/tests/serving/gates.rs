@@ -1337,6 +1337,16 @@ async fn a_fenced_lender_leaves_without_waiting_for_a_writer() {
     assert_eq!(site.script.tree.lock().unwrap().events.len(), 1);
 }
 
+/// The review of #8382: the look for a Ready result asks the installed checks program for
+/// its health. One that hangs is stopped with the build, and counts as its writer until then.
+#[tokio::test(start_paused = true)]
+async fn a_hanging_health_ends_with_the_gate_that_looks_for_a_ready_result() {
+    let site = kit().await;
+    let gate = gate(&site, FIRST, "demo");
+    let look = site.worker.ready_gate(site.h.as_ref(), &gate);
+    stops_as_a_writer(&site, &site.script.health, look).await;
+}
+
 /// hgl-ai#8061. It was 101 for each build with 12 members, and 297 with 40. Each member
 /// changes attributes, by which the next one is merged.
 #[tokio::test(start_paused = true)]
@@ -1359,7 +1369,8 @@ async fn the_processes_of_a_preparation_do_not_grow_with_the_group() {
             assert!(lane.free(&job.tree_key, id).unwrap());
         }
         // The first one proves the group. A unit's recipe is read from Git once.
-        let expected = [22, 16, 17];
+        // Each asks twice for the versions of the checks program on main (hgl-ai#8350).
+        let expected = [24, 18, 19];
         assert_eq!(counts, expected[..counts.len()], "{members} members");
     }
 }
