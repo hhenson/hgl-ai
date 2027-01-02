@@ -56,17 +56,15 @@ struct T {
     pending_asked: Option<Answer>,
     /// The listings without the sizes.
     quick: mpsc::UnboundedReceiver<Answer>,
-    room: Room,
+    shown: Shown,
+    reporter: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
     first: oneshot::Receiver<Vec<Value>>,
 }
 
-fn scripted_room(
-    bus: &Bus,
+fn scripted_play(
     dir: &Path,
-    tuning: &tuning::Shown,
-    first: oneshot::Sender<Vec<Value>>,
     quick: Option<mpsc::UnboundedSender<Answer>>,
-) -> (Room, Arc<Play>, mpsc::UnboundedReceiver<Answer>) {
+) -> (PathBuf, Arc<Play>, mpsc::UnboundedReceiver<Answer>) {
     let file = dir.join("host.toml");
     std::fs::write(&file, "[tree]\nwork_root = '/work'\n").unwrap();
     let (asks, asked) = mpsc::unbounded_channel();
@@ -76,6 +74,17 @@ fn scripted_room(
         free: Mutex::new(Some(41_999_999_999)),
         stuck: Default::default(),
     });
+    (file, play, asked)
+}
+
+fn scripted_room(
+    bus: &Bus,
+    dir: &Path,
+    tuning: &tuning::Shown,
+    first: oneshot::Sender<Vec<Value>>,
+    quick: Option<mpsc::UnboundedSender<Answer>>,
+) -> (Room, Arc<Play>, mpsc::UnboundedReceiver<Answer>) {
+    let (file, play, asked) = scripted_play(dir, quick);
     let host = bus.host().unwrap();
     let room = Room::of(bus, host, Some(file), tuning, play.clone(), first);
     (room, play, asked)
@@ -104,7 +113,9 @@ impl T {
         let (first, listed) = oneshot::channel();
         let (asks, quick) = mpsc::unbounded_channel();
         let asks = held.then_some(asks);
-        let (room, play, asked) = scripted_room(&bus, dir.path(), &tuning, first, asks);
+        let (file, play, asked) = scripted_play(dir.path(), asks);
+        let host = bus.host().unwrap();
+        let (shown, reporter) = Room::driven(&bus, host, Some(file), &tuning, play.clone(), first);
         Self {
             p,
             dir,
@@ -113,56 +124,77 @@ impl T {
             asked,
             pending_asked: None,
             quick,
-            room,
+            shown,
+            reporter,
             first: listed,
         }
     }
 
+    /// Poll the controlled reporter directly until it parks on its next pending future.
+    async fn poll(&mut self) {
+        assert!(
+            futures::poll!(&mut self.reporter).is_pending(),
+            "reporter ended"
+        );
+    }
+
+    /// Receive the next size-listing request, polling the reporter until it asks.
+    async fn next_asked(&mut self) -> Answer {
+        if let Some(answer) = self.pending_asked.take() {
+            return answer;
+        }
+        tokio::select! {
+            biased;
+            answer = self.asked.recv() => answer.expect("no listing is asked for"),
+            () = &mut self.reporter => panic!("reporter ended"),
+        }
+    }
+
+    /// Receive the next `--no-size` listing request, polling the reporter until it asks.
+    async fn next_quick(&mut self) -> Answer {
+        tokio::select! {
+            biased;
+            answer = self.quick.recv() => answer.expect("no quick listing is asked for"),
+            () = &mut self.reporter => panic!("reporter ended"),
+        }
+    }
+
+    /// Await the first good listing's users, polling the reporter until it hands them on.
+    async fn take_first(&mut self) -> Vec<Value> {
+        tokio::select! {
+            biased;
+            users = &mut self.first => users.unwrap(),
+            () = &mut self.reporter => panic!("reporter ended"),
+        }
+    }
+
     async fn answer(&mut self, exit: i32, result: Value) {
-        let answer = match self.pending_asked.take() {
-            Some(answer) => answer,
-            None => self.asked.recv().await.unwrap(),
-        };
+        let answer = self.next_asked().await;
         let _ = answer.send(Ok(Said { exit, result }));
+        self.poll().await;
     }
 
     async fn answer_quick(&mut self, exit: i32, result: Value) {
-        let answer = self.quick.recv().await.unwrap();
+        let answer = self.next_quick().await;
         let _ = answer.send(Ok(Said { exit, result }));
-    }
-
-    async fn wait_progress(&self, pred: impl Fn(&Progress) -> bool) {
-        let mut progress = self.room.progress();
-        let _ = progress.wait_for(pred).await.unwrap();
-    }
-
-    async fn wait_sizes_sleep(&self, seconds: i64) {
-        let target = self.p.clock.now() + chrono::Duration::seconds(seconds);
-        self.wait_progress(|p| p.sizes_wait == Some(target)).await;
-    }
-
-    async fn wait_quick_sleep(&self, seconds: i64) {
-        let target = self.p.clock.now() + chrono::Duration::seconds(seconds);
-        self.wait_progress(|p| p.quick_wait == Some(target)).await;
-    }
-
-    async fn wait_quick_done(&self) {
-        self.wait_progress(|p| p.quick_done).await;
+        self.poll().await;
     }
 
     /// No listing is asked for until `seconds` from now, and then one is.
     async fn asks_after(&mut self, seconds: i64) {
         assert!(self.pending_asked.is_none());
-        self.wait_sizes_sleep(seconds).await;
+        self.poll().await;
         assert!(self.asked.try_recv().is_err(), "a listing is asked for");
-        self.advance(seconds - 1);
+        self.advance(seconds - 1).await;
         assert!(self.asked.try_recv().is_err(), "a listing is asked for");
-        self.advance(1);
-        self.pending_asked = Some(self.asked.recv().await.expect("no listing is asked for"));
+        self.advance(1).await;
+        self.pending_asked = Some(self.next_asked().await);
     }
 
-    fn advance(&self, seconds: i64) {
+    /// Advance the scripted clock and poll the reporter through the new time.
+    async fn advance(&mut self, seconds: i64) {
         self.p.clock.advance(chrono::Duration::seconds(seconds));
+        self.poll().await;
     }
 
     fn events(&self) -> Vec<Message> {
@@ -171,34 +203,26 @@ impl T {
         of.map(|s| s.decode().unwrap()).collect()
     }
 
-    async fn wait_events(&self, count: usize) -> Vec<Message> {
-        self.p
-            .hub
-            .until(|hub| {
-                hub.stored()
-                    .iter()
-                    .filter(|s| s.subject == "evt.bridge.host")
-                    .count()
-                    >= count
-            })
-            .await;
+    async fn wait_events(&mut self, count: usize) -> Vec<Message> {
+        let hub = self.p.hub.clone();
+        let until = hub.until(|hub| {
+            hub.stored()
+                .iter()
+                .filter(|s| s.subject == "evt.bridge.host")
+                .count()
+                >= count
+        });
+        tokio::select! {
+            biased;
+            () = until => {}
+            () = &mut self.reporter => panic!("reporter ended"),
+        }
+        self.poll().await;
         self.events()
     }
 
-    async fn wait_shows(&self, level: &str, what: &str) {
-        let mut changes = self.room.changes();
-        loop {
-            changes.borrow_and_update();
-            let line = self.room.check().line();
-            if line.starts_with(level) && line.contains(what) {
-                return;
-            }
-            changes.changed().await.unwrap();
-        }
-    }
-
     fn shows(&self, level: &str, what: &str) {
-        let line = self.room.check().line();
+        let line = self.shown.check().line();
         assert!(line.starts_with(level) && line.contains(what), "{line}");
     }
 }
@@ -284,11 +308,10 @@ async fn the_event_has_the_free_room_and_each_tree_without_its_path() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].body, expected);
     let at = utc_stamp(t.p.clock.now());
-    t.wait_shows(
+    t.shows(
         "ok",
         &format!("last published: {at}, with the sizes of {at}"),
-    )
-    .await;
+    );
 
     // Room that is not known is 0, and says so. A host can have no trees.
     *t.play.free.lock().unwrap() = None;
@@ -297,8 +320,7 @@ async fn the_event_has_the_free_room_and_each_tree_without_its_path() {
     let expected =
         json!({"host":PLAYED_HOST,"work_root_free_gb":0,"free_measured":false,"trees":[]});
     assert_eq!(t.wait_events(2).await[1].body, expected);
-    t.wait_shows("warn", "free room of the work root is not known")
-        .await;
+    t.shows("warn", "free room of the work root is not known");
 }
 
 #[tokio::test(start_paused = true)]
@@ -322,31 +344,30 @@ async fn a_failed_listing_publishes_nothing_and_the_next_beat_tries_again() {
     ] {
         t.asks_after(wait).await;
         t.answer(exit, result).await;
-        t.wait_shows("warn", why).await;
+        t.shows("warn", why);
         t.shows("warn", &format!("last published: {first}"));
-        assert!(!t.room.check().line().contains("private"));
+        assert!(!t.shown.check().line().contains("private"));
         assert_eq!(t.events().len(), 1, "{why}");
         wait = 30;
     }
     t.asks_after(30).await;
     t.answer(0, listing()).await;
     assert_eq!(t.wait_events(2).await.len(), 2);
-    t.wait_shows("ok", "last published").await;
+    t.shows("ok", "last published");
     t.asks_after(600).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_listing_that_does_not_end_is_the_only_one_and_health_says_so() {
     let mut t = T::new();
-    let answer = t.asked.recv().await.unwrap();
+    let answer = t.next_asked().await;
     let since = utc_stamp(t.p.clock.now());
-    t.advance(599);
+    t.advance(599).await;
     assert!(t.asked.try_recv().is_err(), "a listing is asked for");
     t.shows("ok", "nothing yet");
-    t.advance(1);
-    t.wait_shows("warn", &format!("tree list runs since {since}"))
-        .await;
-    t.advance(6000);
+    t.advance(1).await;
+    t.shows("warn", &format!("tree list runs since {since}"));
+    t.advance(6000).await;
     assert!(t.asked.try_recv().is_err(), "a listing is asked for");
     assert!(t.events().is_empty());
     let result = listing();
@@ -354,11 +375,10 @@ async fn a_listing_that_does_not_end_is_the_only_one_and_health_says_so() {
     assert_eq!(t.wait_events(1).await.len(), 1);
     // The sizes are as old as the start of their listing.
     let at = utc_stamp(t.p.clock.now());
-    t.wait_shows(
+    t.shows(
         "ok",
         &format!("last published: {at}, with the sizes of {since}"),
-    )
-    .await;
+    );
     // The next is as long after its end as any.
     t.asks_after(600).await;
 }
@@ -368,13 +388,14 @@ async fn an_event_that_the_hub_did_not_confirm_goes_again_without_a_new_listing(
     let mut t = T::new();
     t.p.hub.cut("evt.bridge.host", 0);
     t.answer(0, listing()).await;
-    t.wait_shows("warn", "not confirmed").await;
-    t.wait_sizes_sleep(30).await;
+    t.shows("warn", "not confirmed");
     assert!(t.events().is_empty());
     assert!(t.asked.try_recv().is_err(), "a listing is asked for");
-    t.advance(30);
+    t.advance(29).await;
+    assert!(t.events().is_empty());
+    t.advance(1).await;
     assert_eq!(t.wait_events(1).await.len(), 1);
-    t.wait_shows("ok", "last published").await;
+    t.shows("ok", "last published");
     assert!(t.asked.try_recv().is_err(), "a listing is asked for");
 }
 
@@ -385,8 +406,7 @@ async fn an_event_that_the_contract_refuses_waits_for_the_next_interval() {
     let mut old = listing();
     old[1].as_object_mut().unwrap().remove("build_bytes");
     t.answer(0, old).await;
-    t.wait_shows("warn", "not published: invalid evt.bridge.host.v1")
-        .await;
+    t.shows("warn", "not published: invalid evt.bridge.host.v1");
     assert!(t.events().is_empty());
     t.asks_after(600).await;
 }
@@ -396,7 +416,6 @@ async fn the_interval_and_the_work_root_are_taken_without_a_restart() {
     let mut t = T::new();
     t.answer(0, listing()).await;
     t.wait_events(1).await;
-    t.wait_sizes_sleep(600).await;
     let tuning = Tuning {
         host_every_s: 5,
         ..Default::default()
@@ -405,12 +424,11 @@ async fn the_interval_and_the_work_root_are_taken_without_a_restart() {
     t.asks_after(5).await;
     t.answer(0, listing()).await;
     t.wait_events(2).await;
-    t.wait_sizes_sleep(5).await;
 
     let file = t.dir.path().join("host.toml");
     std::fs::write(&file, "[tree]\nhost = 'one'\n").unwrap();
-    t.advance(5);
-    t.wait_shows("warn", "no [tree] work_root").await;
+    t.advance(5).await;
+    t.shows("warn", "no [tree] work_root");
     assert!(t.asked.try_recv().is_err(), "a listing is asked for");
     std::fs::write(&file, "[tree]\nwork_root = '/work'\n").unwrap();
     t.asks_after(5).await;
@@ -430,18 +448,16 @@ async fn the_first_listing_that_is_good_is_handed_on_with_its_users() {
     for writer in [None, Some(turn("impl"))] {
         let mut t = T::of(true);
         t.answer_quick(2, Value::Null).await;
-        t.wait_shows(
+        t.shows(
             "warn",
             "who has the trees is not known: tree list failed with exit 2",
-        )
-        .await;
+        );
         t.answer(2, Value::Null).await;
-        t.wait_shows(
+        t.shows(
             "warn",
             "who has the trees is not known: tree list failed with exit 2; tree list failed with \
              exit 2",
-        )
-        .await;
+        );
         assert!(t.first.try_recv().is_err());
         t.asks_after(30).await;
         let mut rows = listing();
@@ -459,7 +475,7 @@ async fn the_first_listing_that_is_good_is_handed_on_with_its_users() {
         let task = task.chain([turn("review"), turn("review-final")]);
         let mut expected: Vec<_> = task.map(|user| row("demo=12", user)).collect();
         expected.push(row("demo=12=gate", build.clone()));
-        assert_eq!((&mut t.first).await.unwrap(), expected);
+        assert_eq!(t.take_first().await, expected);
         // The event has neither the readers nor their paths.
         let event = t.wait_events(1).await[0].body.clone();
         assert_eq!(event["trees"][1].get("user"), writer.as_ref());
@@ -475,7 +491,7 @@ async fn a_listing_without_readers_hands_on_the_users_of_its_rows() {
     t.answer_quick(0, unsized_listing()).await;
     let gate = &listing()[2];
     let expected = vec![json!({"key":gate["key"],"user":gate["user"]})];
-    assert_eq!(t.first.await.unwrap(), expected);
+    assert_eq!(t.take_first().await, expected);
 }
 
 #[tokio::test(start_paused = true)]
@@ -486,7 +502,7 @@ async fn a_volume_that_does_not_answer_keeps_no_listing_back() {
         .stuck
         .store(true, std::sync::atomic::Ordering::Relaxed);
     t.answer(0, listing()).await;
-    assert_eq!((&mut t.first).await.unwrap().len(), 1, "the gate's user");
+    assert_eq!(t.take_first().await.len(), 1, "the gate's user");
     assert!(t.events().is_empty());
 }
 
@@ -495,7 +511,7 @@ async fn a_volume_that_does_not_answer_keeps_no_listing_back() {
 #[tokio::test(start_paused = true)]
 async fn the_users_of_the_trees_do_not_wait_for_the_sizes() {
     let mut t = T::of(true);
-    let quick = t.quick.recv().await.unwrap();
+    let quick = t.next_quick().await;
     assert!(
         t.asked.try_recv().is_err(),
         "size listing started before quick"
@@ -505,23 +521,21 @@ async fn the_users_of_the_trees_do_not_wait_for_the_sizes() {
         exit: 1,
         result: json!({"code":"tree","error":"gone"}),
     }));
-    t.wait_shows("warn", "tree list failed: tree").await;
-    let sizes = t.asked.recv().await.expect("the listing with the sizes");
-    t.wait_quick_sleep(30).await;
-    t.advance(29);
+    let sizes = t.next_asked().await;
+    t.shows("warn", "tree list failed: tree");
+    t.advance(29).await;
     assert!(
         t.quick.try_recv().is_err(),
         "asked again before the next beat"
     );
-    t.advance(1);
+    t.advance(1).await;
     t.answer_quick(0, unsized_listing()).await;
-    assert_eq!((&mut t.first).await.unwrap().len(), 1, "the gate's user");
-    t.wait_shows("ok", "nothing yet").await;
-    t.wait_quick_done().await;
+    assert_eq!(t.take_first().await.len(), 1, "the gate's user");
+    t.shows("ok", "nothing yet");
     assert!(t.events().is_empty());
 
     // It has told all that it is for. The event has the sizes.
-    t.advance(60);
+    t.advance(60).await;
     assert!(
         t.quick.try_recv().is_err(),
         "asked again after a good answer"
@@ -536,20 +550,21 @@ async fn the_users_of_the_trees_do_not_wait_for_the_sizes() {
 async fn health_names_a_listing_without_sizes_that_does_not_end() {
     let mut t = T::of(true);
     let since = utc_stamp(t.p.clock.now());
-    let quick = t.quick.recv().await.unwrap();
+    let quick = t.next_quick().await;
     assert!(
         t.asked.try_recv().is_err(),
         "size listing started before quick"
     );
-    t.advance(600);
-    t.wait_shows("warn", &format!("tree list runs since {since}"))
-        .await;
+    t.advance(599).await;
+    t.shows("ok", "nothing yet");
+    t.advance(1).await;
+    t.shows("warn", &format!("tree list runs since {since}"));
     let _ = quick.send(Ok(Said {
         exit: 0,
         result: unsized_listing(),
     }));
-    t.wait_shows("ok", "nothing yet").await;
-    let _sizes = t.asked.recv().await.expect("no listing with the sizes");
+    let _sizes = t.next_asked().await;
+    t.shows("ok", "nothing yet");
 }
 
 /// Each listing has a fault of its own, and the way to look at it.
@@ -558,16 +573,11 @@ async fn a_good_answer_on_the_users_hides_no_listing_of_the_sizes_that_does_not_
     let mut t = T::of(true);
     t.answer_quick(2, Value::Null).await;
     let since = utc_stamp(t.p.clock.now());
-    let sizes = t.asked.recv().await.expect("the listing with the sizes");
+    let sizes = t.next_asked().await;
     // The second try, which takes longer than the first listing with the sizes may.
-    t.advance(30);
-    let quick = t.quick.recv().await.unwrap();
-    t.advance(570);
-    t.wait_shows(
-        "warn",
-        &format!("; tree list runs since {since}; last published: nothing yet"),
-    )
-    .await;
+    t.advance(30).await;
+    let quick = t.next_quick().await;
+    t.advance(570).await;
     let both = [
         "who has the trees is not known: tree list failed with exit 2".to_owned(),
         format!("; tree list runs since {since}; last published: nothing yet"),
@@ -578,11 +588,12 @@ async fn a_good_answer_on_the_users_hides_no_listing_of_the_sizes_that_does_not_
         exit: 0,
         result: unsized_listing(),
     }));
-    t.wait_shows("warn", "run `hgl-ai tree list --local --json` as")
-        .await;
+    t.poll().await;
     t.shows("warn", &format!("tree list runs since {since}"));
-    assert!(!t.room.check().line().contains("who has the trees"));
+    t.shows("warn", "run `hgl-ai tree list --local --json` as");
+    assert!(!t.shown.check().line().contains("who has the trees"));
     let result = listing();
     let _ = sizes.send(Ok(Said { exit: 0, result }));
-    t.wait_shows("ok", "last published").await;
+    t.wait_events(1).await;
+    t.shows("ok", "last published");
 }

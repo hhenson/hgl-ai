@@ -82,60 +82,18 @@ struct State {
     users: Option<String>,
 }
 
-#[cfg(test)]
-#[derive(Clone, Default, PartialEq, Eq)]
-struct Progress {
-    sizes_wait: Option<Time>,
-    quick_wait: Option<Time>,
-    quick_done: bool,
-}
-
 /// For health.
-#[derive(Clone)]
-struct Shown {
-    state: Arc<Mutex<State>>,
-    changed: watch::Sender<u64>,
-    #[cfg(test)]
-    progress: watch::Sender<Progress>,
-}
-
-impl Default for Shown {
-    fn default() -> Self {
-        let (changed, _) = watch::channel(0);
-        Self {
-            state: Default::default(),
-            changed,
-            #[cfg(test)]
-            progress: watch::channel(Progress::default()).0,
-        }
-    }
-}
+#[derive(Clone, Default)]
+struct Shown(Arc<Mutex<State>>);
 
 impl Shown {
-    #[cfg(test)]
-    fn sizes_wait(&self, until: Option<Time>) {
-        self.progress.send_modify(|p| p.sizes_wait = until);
-    }
-
-    #[cfg(test)]
-    fn quick_wait(&self, until: Option<Time>) {
-        self.progress.send_modify(|p| p.quick_wait = until);
-    }
-
-    #[cfg(test)]
-    fn quick_done(&self) {
-        self.progress.send_modify(|p| {
-            p.quick_wait = None;
-            p.quick_done = true;
-        });
-    }
     fn wrong(&self, why: impl Into<String>) {
         self.set(None, Some(why.into()));
     }
 
     /// `published` has the time of an event and that of its sizes.
     fn set(&self, published: Option<(String, String)>, wrong: Option<String>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
         if let Some(why) = wrong
             .as_ref()
             .filter(|why| state.wrong.as_ref() != Some(why))
@@ -147,12 +105,10 @@ impl Shown {
             state.sizes = Some(sizes);
         }
         state.wrong = wrong;
-        drop(state);
-        self.changed.send_modify(|n| *n += 1);
     }
 
     fn users(&self, wrong: Option<String>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
         if let Some(why) = wrong
             .as_ref()
             .filter(|why| state.users.as_ref() != Some(why))
@@ -160,12 +116,10 @@ impl Shown {
             tracing::warn!("who has the trees of this host: {why}");
         }
         state.users = wrong;
-        drop(state);
-        self.changed.send_modify(|n| *n += 1);
     }
 
     fn check(&self) -> Check {
-        let state = self.state.lock().unwrap();
+        let state = self.0.lock().unwrap();
         let mut published = state.published.clone().unwrap_or("nothing yet".into());
         if let Some(sizes) = &state.sizes {
             published += &format!(", with the sizes of {sizes}");
@@ -236,18 +190,29 @@ impl Room {
         Self { task, shown }
     }
 
+    #[cfg(test)]
+    fn driven(
+        bus: &Bus,
+        host: &str,
+        file: Option<PathBuf>,
+        tuning: &tuning::Shown,
+        look: Arc<dyn Look>,
+        first: oneshot::Sender<Vec<Value>>,
+    ) -> (Shown, std::pin::Pin<Box<dyn Future<Output = ()> + Send>>) {
+        let shown = Shown::default();
+        let reporter = Reporter {
+            bus: bus.clone(),
+            host: host.into(),
+            file,
+            look,
+            shown: shown.clone(),
+            first: Mutex::new(Some(first)),
+        };
+        (shown, Box::pin(reporter.run(tuning.follow())))
+    }
+
     pub fn check(&self) -> Check {
         self.shown.check()
-    }
-
-    #[cfg(test)]
-    fn changes(&self) -> watch::Receiver<u64> {
-        self.shown.changed.subscribe()
-    }
-
-    #[cfg(test)]
-    fn progress(&self) -> watch::Receiver<Progress> {
-        self.shown.progress.subscribe()
     }
 }
 
@@ -279,20 +244,13 @@ impl Reporter {
     async fn hand_on_later(&self, tuning: &watch::Receiver<tuning::Effective>) {
         let clock = self.bus.hub.clock();
         while self.waits() {
-            let until = clock.now() + tuning::beat();
-            #[cfg(test)]
-            self.shown.quick_wait(Some(until));
-            clock.until(until).await;
-            #[cfg(test)]
-            self.shown.quick_wait(None);
+            clock.until(clock.now() + tuning::beat()).await;
             // The listing with the sizes can have told it meanwhile, as where tree is from
             // before the option.
             if self.waits() {
                 self.hand_on(tuning).await;
             }
         }
-        #[cfg(test)]
-        self.shown.quick_done();
     }
 
     async fn hand_on(&self, tuning: &watch::Receiver<tuning::Effective>) {
@@ -360,19 +318,14 @@ impl Reporter {
                 } else {
                     every
                 };
-                let until = ended + wait;
-                #[cfg(test)]
-                self.shown.sizes_wait(Some(until));
                 tokio::select! {
                     biased;
-                    () = clock.until(until) => break,
+                    () = clock.until(ended + wait) => break,
                     changed = tuning.changed() => if changed.is_err() {
                         return;
                     },
                 }
             }
-            #[cfg(test)]
-            self.shown.sizes_wait(None);
         }
     }
 

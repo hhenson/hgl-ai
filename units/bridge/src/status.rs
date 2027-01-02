@@ -2158,6 +2158,34 @@ mod tests {
             hub.doc_update(RULES, rules, live.revision).await.unwrap();
         }
 
+        /// Bind worker 42 on host `one` with a stopped build `first_b` and queued
+        /// `assign-42` and `other-42` notes, returning its build record and a `Counted` hub.
+        async fn stopped_build_queue(&self, first_b: &str) -> (Value, Arc<Scripted<Counted>>) {
+            let seat_b = worker("impl", 42);
+            let (row_b, _, mut rec_b) = scripted::build(&seat_b, "a-2", first_b);
+            rec_b["status"] = json!("stopped");
+            self.recorded(rec_b.clone()).await;
+            self.bound("impl", 42, "one", json!({ "asks": [row_b] }))
+                .await;
+            self.sent(
+                "coordinator",
+                seat_b.clone(),
+                "assign-42",
+                task(42),
+                Draft::new("note.assign", json!({"text":"work"})),
+            )
+            .await;
+            self.sent(
+                "coordinator",
+                seat_b,
+                "other-42",
+                task(42),
+                Draft::new("note.wakeup", json!({"text":"ping"})),
+            )
+            .await;
+            (rec_b, Counted::new(self.p.connect("operator"), Vec::new()))
+        }
+
         async fn desk(&self, asks: Value) -> Value {
             let desk = json!({"kind":"control","name":"desk"});
             let doc = json!({"seat":desk,"serving":"one","asks":asks});
@@ -3411,6 +3439,17 @@ mod tests {
         }
     }
 
+    fn assert_queue_still_waits(done: &Done, label: &str) {
+        assert_eq!(note(done, "assign-42")["waits"], "wait");
+        assert_eq!(note(done, "other-42")["waits"], "wait");
+        let text = text_of(done, "other-42");
+        assert!(
+            !text.contains("which note assign-42 ends"),
+            "{label}: {text}"
+        );
+        assert!(text.contains("If no reply comes"), "{text}");
+    }
+
     /// A bucket remade during status can reuse a key from an earlier ask for a running
     /// retry of another ask; status must drop the old index and see the running retry.
     #[tokio::test(start_paused = true)]
@@ -3439,33 +3478,10 @@ mod tests {
         )
         .await;
 
-        let seat_b = worker("impl", 42);
-        let (row_b, _, mut rec_b) = scripted::build(&seat_b, "a-2", first_b);
-        rec_b["status"] = json!("stopped");
+        let (rec_b, hub) = rig.stopped_build_queue(first_b).await;
         let mut retry_b = rec_b.clone();
         retry_b["id"] = json!(reused);
         retry_b["status"] = json!("running");
-        rig.recorded(rec_b.clone()).await;
-        rig.bound("impl", 42, "one", json!({ "asks": [row_b] }))
-            .await;
-        rig.sent(
-            "coordinator",
-            seat_b.clone(),
-            "assign-42",
-            task(42),
-            Draft::new("note.assign", json!({"text":"work"})),
-        )
-        .await;
-        rig.sent(
-            "coordinator",
-            seat_b,
-            "other-42",
-            task(42),
-            Draft::new("note.wakeup", json!({"text":"ping"})),
-        )
-        .await;
-
-        let hub = Counted::new(rig.p.connect("operator"), Vec::new());
         let first_b_key = format!("{BUILDS}{first_b}");
         let reused_key = format!("{BUILDS}{reused}");
         // Gate 0 fires during A's initial listing; gate 1 fires when B reads first_b for
@@ -3501,14 +3517,7 @@ mod tests {
             hub.0.gets_of(&reused_key) >= 3,
             "reused key must be re-read after rebuild"
         );
-        assert_eq!(note(&done, "assign-42")["waits"], "wait");
-        assert_eq!(note(&done, "other-42")["waits"], "wait");
-        let text = text_of(&done, "other-42");
-        assert!(
-            !text.contains("which note assign-42 ends"),
-            "running retry hidden by stale key map: {text}"
-        );
-        assert!(text.contains("If no reply comes"), "{text}");
+        assert_queue_still_waits(&done, "running retry hidden by stale key map");
     }
 
     /// An ordinary write forces `settled` to relist; a bucket restore between `settled`'s
@@ -3520,33 +3529,11 @@ mod tests {
         rig.alive("one").await;
         let first_b = "20261217-000000-000042";
         let stray = "20261217-000000-000098";
-        let seat_b = worker("impl", 42);
-        let (row_b, _, mut stopped_b) = scripted::build(&seat_b, "a-2", first_b);
-        stopped_b["status"] = json!("stopped");
-        let mut running_b = stopped_b.clone();
+        let (stopped_b, hub) = rig.stopped_build_queue(first_b).await;
+        let mut running_b = stopped_b;
         running_b["status"] = json!("running");
         let (_, _, stray_rec) = scripted::build(&worker("impl", 99), "a-stray", stray);
-        rig.recorded(stopped_b).await;
-        rig.bound("impl", 42, "one", json!({ "asks": [row_b] }))
-            .await;
-        rig.sent(
-            "coordinator",
-            seat_b.clone(),
-            "assign-42",
-            task(42),
-            Draft::new("note.assign", json!({"text":"work"})),
-        )
-        .await;
-        rig.sent(
-            "coordinator",
-            seat_b,
-            "other-42",
-            task(42),
-            Draft::new("note.wakeup", json!({"text":"ping"})),
-        )
-        .await;
 
-        let hub = Counted::new(rig.p.connect("operator"), Vec::new());
         let mem = rig.p.hub.clone();
         let builder = rig.p.connect(&rig.p.identity("builder"));
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3585,14 +3572,7 @@ mod tests {
 
         let done = rig.look_at(hub.clone()).await;
         assert!(calls.load(std::sync::atomic::Ordering::Relaxed) >= 4);
-        assert_eq!(note(&done, "assign-42")["waits"], "wait");
-        assert_eq!(note(&done, "other-42")["waits"], "wait");
-        let text = text_of(&done, "other-42");
-        assert!(
-            !text.contains("which note assign-42 ends"),
-            "stale stopped record reused across restore: {text}"
-        );
-        assert!(text.contains("If no reply comes"), "{text}");
+        assert_queue_still_waits(&done, "stale stopped record reused across restore");
     }
 
     /// A Ready release pass without an envelope head says why it is refused instead of
