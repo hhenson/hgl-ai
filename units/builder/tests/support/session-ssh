@@ -78,6 +78,18 @@ case $* in *"__remote-helper session"*) set -- "exec $*" ;; esac
 # A login may set it, and `ls` then quotes each name.
 export QUOTING_STYLE=c
 exec 3<&0
+case $* in
+  *'sha256sum < '*)
+    if [ -e "$state/copy-reply-lost" ]; then
+      if command -v setsid > /dev/null; then
+        setsid sh -c "$*" <&3 3<&- >/dev/null 2>&1 &
+      else
+        set -m
+        sh -c "$*" <&3 3<&- >/dev/null 2>&1 &
+      fi
+      exit 255
+    fi ;;
+esac
 if command -v setsid > /dev/null; then
   setsid sh -c "$*" <&3 3<&- &
 else

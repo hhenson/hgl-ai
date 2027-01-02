@@ -317,44 +317,13 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
 #[test]
 fn recorded_inspect_program_cleans_up_after_cancellation_and_retains_failed_removals() {
     use crate::exec::{BUILD_STOP, BuildStop};
+    use crate::remote::Remote;
     use std::fs;
-    let exe = Path::new("bin/hgl-ai-builder");
-    set_helper_source(if exe.is_file() {
-        exe.canonicalize().unwrap()
-    } else {
-        env!("CARGO_BIN_EXE_hgl-ai-builder").into()
-    });
-    let tmp = tempfile::tempdir().unwrap();
-    let remote = tmp.path().canonicalize().unwrap().join("remote");
-    let proxy = tmp.path().canonicalize().unwrap().join("proxy");
-    fs::create_dir_all(&remote).unwrap();
-    fs::create_dir_all(&proxy).unwrap();
-    let support = Path::new("tests/support").canonicalize().unwrap();
-    let root = remote.to_str().unwrap();
-    let conn = Conn::direct(
-        "host-a",
-        root,
-        support.join("session-ssh"),
-        &proxy,
-        Dialect::Posix,
-    )
-    .unwrap();
-    assert!(conn.check());
-    let ssh = Ssh::new(
-        Platform::Linux,
-        Dialect::Posix,
-        root,
-        Default::default(),
-        conn,
-    )
-    .recorded();
-    ssh.set_owner(1, 1).unwrap();
-    ssh.take_over(&Cancel::default()).unwrap();
-
-    let never = remote.join("never");
-    crate::integration::mkfifo(&never);
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    let never = remote.root.join("never");
     let checks_dirs = || {
-        fs::read_dir(&remote)
+        fs::read_dir(&remote.root)
             .unwrap()
             .filter_map(|e| {
                 let entry = e.unwrap();
@@ -364,7 +333,7 @@ fn recorded_inspect_program_cleans_up_after_cancellation_and_retains_failed_remo
             .collect::<Vec<_>>()
     };
     let make_checks = |name: &str, started: &Path| {
-        let path = remote.join(name);
+        let path = remote.root.join(name);
         crate::program::executable(
             &path,
             &format!(
@@ -378,7 +347,7 @@ fn recorded_inspect_program_cleans_up_after_cancellation_and_retains_failed_remo
 
     // Cancelling a recorded lookup after copying stops health and removes work_dir/checks-*
     // independently of the cancelled build stop.
-    let started = remote.join("started-1");
+    let started = remote.root.join("started-1");
     let checks = make_checks("prog-1", &started);
     let build = BuildStop::default();
     let (line, res) = crate::integration::during(
@@ -396,7 +365,7 @@ fn recorded_inspect_program_cleans_up_after_cancellation_and_retains_failed_remo
 
     // When cleanup fails after copying (host unreachable), both the unsettled writer and the
     // scratch directory stay queued and settle removes the directory after stopping the writer.
-    let started2 = remote.join("started-2");
+    let started2 = remote.root.join("started-2");
     let checks2 = make_checks("prog-2", &started2);
     let build2 = BuildStop::default();
     let (line, res) = crate::integration::during(
@@ -417,4 +386,139 @@ fn recorded_inspect_program_cleans_up_after_cancellation_and_retains_failed_remo
     ssh.settle(None).unwrap();
     assert!(checks_dirs().is_empty(), "{:?}", checks_dirs());
     assert!(!ssh.unsettled());
+}
+
+/// hgl-ai#8601: a lost SSH copy reply with a live delayed copy must not fall back to uploading
+/// a competing landed artifact into the same judge directory.
+#[cfg(all(test, feature = "integration", target_os = "linux"))]
+#[tokio::test]
+async fn lost_copy_reply_with_delayed_copy_does_not_fall_back_to_competing_artifact() {
+    use crate::{
+        exec::JUDGE_DIR,
+        lane::{Landed, Lane},
+        remote::{Remote, mkfifo},
+        unit::HOME,
+    };
+    use std::{
+        fs,
+        io::{BufRead as _, BufReader},
+        process::Command,
+    };
+    let remote = Remote::new();
+    let src = remote.place.join("src");
+    let git = crate::integration::git;
+    git(&src, &["init", "--quiet"]);
+    git(&src, &["config", "user.email", "test@example.com"]);
+    git(&src, &["config", "user.name", "Test"]);
+    fs::create_dir_all(src.join("units/checks/src")).unwrap();
+    fs::write(src.join("units/checks/src/rules.txt"), "rule\n").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "--quiet", "-m", "checks"]);
+    let main = git(&src, &["rev-parse", "HEAD"]);
+
+    let bin = remote.root.join("ssh-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let ssh_bin = bin.join("session-ssh");
+    std::os::unix::fs::symlink(crate::remote::support("session-ssh"), &ssh_bin).unwrap();
+    crate::program::executable(
+        &bin.join("scp"),
+        "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\ncp -- \"$1\" \"${2#*:}\"\n",
+    );
+    let ssh = Arc::new(remote.ssh_program(1, ssh_bin));
+    let mut cfg = remote.settings();
+    let remote_cfg = cfg.remote.take();
+    let mut lane = Lane::for_shell(cfg).await.unwrap();
+    lane.cfg.remote = remote_cfg;
+    lane.exec = ssh.clone();
+    let lane = lane.proxy_of(ssh);
+
+    let build = "20261218-163500-4c2a30";
+    let landed = Landed {
+        version: main.clone(),
+        build: build.into(),
+    };
+    let landed_text = "#!/bin/sh\necho landed\n";
+    let packed = lane
+        .cfg
+        .root
+        .join("artifacts")
+        .join(build)
+        .join("pack/bin/hgl-ai-checks");
+    fs::create_dir_all(packed.parent().unwrap()).unwrap();
+    crate::program::executable(&packed, landed_text);
+
+    // Replace the checks symlink with a real installed file.
+    let installed = remote.root.join("checks");
+    fs::remove_file(&installed).unwrap();
+    crate::program::executable(&installed, "#!/bin/sh\necho installed\n");
+
+    // Wrap `cp` so the copy blocks after starting, while session-ssh drops the reply (exit 255)
+    // and leaves the remote session running while the connection still answers.
+    let real_cp = String::from_utf8(
+        Command::new("/bin/sh")
+            .args(["-c", "command -v cp"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let real_cp = real_cp.trim();
+    let started = remote.root.join("copy-started");
+    let release = remote.root.join("copy-release");
+    mkfifo(&started);
+    mkfifo(&release);
+    let _hold_started = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&started)
+        .unwrap();
+    let events = fs::File::open(&started).unwrap();
+    let tools = remote.root.join("step-cleanup-tools");
+    fs::create_dir_all(&tools).unwrap();
+    crate::program::executable(
+        &tools.join("cp"),
+        &format!(
+            "#!/bin/sh\necho started > {}\nread -r _ < {}\nexec {} \"$@\"\n",
+            Dialect::Posix.quote(started.to_str().unwrap()),
+            Dialect::Posix.quote(release.to_str().unwrap()),
+            Dialect::Posix.quote(real_cp),
+        ),
+    );
+    fs::write(remote.root.join("copy-reply-lost"), "").unwrap();
+
+    let ws = remote.workspace();
+    let judge_dir = format!("{}/{JUDGE_DIR}", ws.tmp);
+    let judge_copy = Path::new(&judge_dir).join("hgl-ai-checks");
+
+    let err = lane
+        .judge(HOME, &ws, &main, std::slice::from_ref(&landed))
+        .err()
+        .expect("lost copy reply must fail instead of falling back");
+    assert!(!err.is::<crate::lane::WrongTarget>(), "{err:#}");
+    assert!(lane.exec.unsettled());
+
+    // Confirm the delayed copy is still live in its recorded session and nothing was uploaded.
+    let mut line = String::new();
+    BufReader::new(events).read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "started");
+    assert!(!judge_copy.exists());
+
+    // Settling the judge directory kills the delayed copy cleanly.
+    lane.exec.settle(Some(&judge_dir)).unwrap();
+    assert!(!lane.exec.unsettled());
+    assert!(!judge_copy.exists());
+
+    // Once the installed file is genuinely absent (clean non-zero exit), the competing
+    // landed artifact is selected and uploaded cleanly.
+    fs::remove_file(remote.root.join("copy-reply-lost")).unwrap();
+    fs::remove_dir_all(&tools).unwrap();
+    fs::remove_file(&installed).unwrap();
+    let (judge, seen) = lane
+        .judge(HOME, &ws, &main, std::slice::from_ref(&landed))
+        .unwrap()
+        .unwrap();
+    assert_eq!(judge.program.as_ref(), Some(&landed));
+    assert_eq!(judge.outdated, None);
+    assert!(seen.is_none());
+    assert_eq!(fs::read_to_string(&judge_copy).unwrap(), landed_text);
 }

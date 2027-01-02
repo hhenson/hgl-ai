@@ -1,5 +1,5 @@
 //! What the lander and the receiver say to each other (#2962):
-//! `landing-attempt.v1`, v2, v4, v5, v6, v7 and v9, `receiver-question.v1`,
+//! `landing-attempt.v1`, v2, v4, v5, v6, v7, v8 and v9, `receiver-question.v1`,
 //! `receiver-answer.v1` and `receiver-refusal.v1` and v2. A field that is not known here is ignored, so what the
 //! receiver must enforce comes with a new version.
 use super::hub::{Bound, Passed};
@@ -76,7 +76,7 @@ pub(super) fn stated(message: &str, named: impl FnOnce(&str, bool)) -> Result<Va
     super::unique::check(body.as_bytes()).context("the mark states no valid attempt")?;
     let stated: Value = serde_json::from_str(body).context("the mark states no valid attempt")?;
     if let Some(text) = stated["nonce"].as_str().filter(|n| nonce(n)) {
-        named(text, matches!(stated["v"].as_u64(), Some(5..=7 | 9)));
+        named(text, matches!(stated["v"].as_u64(), Some(5..=9)));
     }
     Ok(stated)
 }

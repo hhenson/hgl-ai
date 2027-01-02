@@ -8,7 +8,7 @@ use crate::{
     exec::{JUDGE_DIR, Workspace},
     unit::HOME,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -31,7 +31,7 @@ pub struct Landed {
 }
 
 /// The program of one build.
-pub(super) struct Judge {
+pub(crate) struct Judge {
     /// Where the executor has the copy of this build.
     pub path: String,
     /// What a result depends on.
@@ -60,6 +60,22 @@ pub(crate) struct Installed {
     sha256: String,
     /// What its health says its version is. None: it did not say.
     version: Option<String>,
+}
+
+/// Failure while snapshotting the installed checks program.
+enum SnapshotError {
+    /// The installed file could not be copied and no copy writer remains running.
+    Absent(anyhow::Error),
+    /// A host, transport, cancellation, or unproven-writer failure.
+    Host(anyhow::Error),
+}
+
+impl SnapshotError {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Absent(err) | Self::Host(err) => err,
+        }
+    }
 }
 
 /// A private copy of the installed checks program for one build, together with the digest
@@ -138,12 +154,18 @@ impl Lane {
 
     /// Copy the installed program `from` into `dir` as [`PROGRAM`], returning the copy path
     /// and its SHA-256. No link, as an update can write in place.
-    fn snapshot_local(&self, from: &str, dir: &str) -> Result<(String, String)> {
+    fn snapshot_local(
+        &self,
+        from: &str,
+        dir: &str,
+    ) -> std::result::Result<(String, String), SnapshotError> {
         let copy = format!("{dir}/{PROGRAM}");
-        fs::create_dir_all(dir)?;
+        fs::create_dir_all(dir).map_err(|e| SnapshotError::Host(e.into()))?;
         // One that is there can be a link to the packed program, which a copy would empty.
         match fs::remove_file(&copy) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(SnapshotError::Host(e.into()));
+            }
             _ => {}
         }
         if let Some(launcher) = self.exec.unit_launcher() {
@@ -151,13 +173,29 @@ impl Lane {
             // started.
             let mut command = Command::new("cp");
             command.args(["--", from, &copy]);
-            let out = launcher.unit_output("checks", &[Path::new(dir)], &mut command)?;
-            ensure!(out.status.success(), "cannot copy {from}");
-        } else {
-            fs::copy(from, &copy).with_context(|| format!("cannot copy {from}"))?;
+            let out = launcher
+                .unit_output("checks", &[Path::new(dir)], &mut command)
+                .map_err(|e| SnapshotError::Host(e.into()))?;
+            if !out.status.success() {
+                return Err(SnapshotError::Absent(anyhow::anyhow!("cannot copy {from}")));
+            }
+        } else if let Err(e) = fs::copy(from, &copy) {
+            let err = anyhow::Error::new(e).context(format!("cannot copy {from}"));
+            return Err(
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                {
+                    SnapshotError::Absent(err)
+                } else {
+                    SnapshotError::Host(err)
+                },
+            );
         }
         let sha256 = hex::encode(Sha256::digest(
-            fs::read(&copy).with_context(|| format!("cannot read {copy}"))?,
+            fs::read(&copy)
+                .with_context(|| format!("cannot read {copy}"))
+                .map_err(SnapshotError::Host)?,
         ));
         Ok((copy, sha256))
     }
@@ -178,7 +216,9 @@ impl Lane {
                 .prefix(".checks-")
                 .tempdir_in(&self.cfg.root)?;
             let dir = temp.path().to_str().context("checks snapshot path")?;
-            let (copy, sha256) = self.snapshot_local(path, dir)?;
+            let (copy, sha256) = self
+                .snapshot_local(path, dir)
+                .map_err(SnapshotError::into_error)?;
             let version = self.installed_version(&copy);
             (sha256, version)
         };
@@ -191,18 +231,25 @@ impl Lane {
 
     /// Snapshot the installed program into `ws`'s judge directory and read its digest and
     /// health from that copy.
-    fn snapshot_checks(&self, ws: &Workspace) -> Result<Snapshot> {
-        let path = self.checks()?;
+    fn snapshot_checks(&self, ws: &Workspace) -> std::result::Result<Snapshot, SnapshotError> {
+        let path = self.checks().map_err(SnapshotError::Host)?;
         // Beside the scratch of the steps, which can read it there and not write it.
         let dir = format!("{}/{JUDGE_DIR}", ws.tmp);
         let (copy, sha256, version) = if let Some(ssh) = &self.ssh {
             let sha256 = ssh
-                .copy_program(path, &dir, PROGRAM)
-                .map_err(|e| anyhow::anyhow!("checks: {e:?}"))?;
+                .copy_program_checked(path, &dir, PROGRAM)
+                .map_err(|e| match e {
+                    crate::exec::ssh::CopyError::Absent(why) => {
+                        SnapshotError::Absent(anyhow::anyhow!("checks: {why}"))
+                    }
+                    crate::exec::ssh::CopyError::Host(err) => {
+                        SnapshotError::Host(anyhow::anyhow!("checks: {err:?}"))
+                    }
+                })?;
             let copy = format!("{dir}/{PROGRAM}");
             let version = ssh
                 .version_at(&copy, &dir)
-                .map_err(|e| anyhow::anyhow!("checks: {e:?}"))?;
+                .map_err(|e| SnapshotError::Host(anyhow::anyhow!("checks: {e:?}")))?;
             (copy, sha256, version)
         } else {
             let (copy, sha256) = self.snapshot_local(path, &dir)?;
@@ -232,9 +279,9 @@ impl Lane {
     /// The newest program that `main` holds: one of `landed`, or the installed one where it
     /// says that it is newer. Without either, the installed one. A version that the operator
     /// set aside counts as none, so the one before it is not outdated. When the installed
-    /// program is absent, a usable landed program still judges; otherwise preparation fails
-    /// with the host error from snapshotting it.
-    pub(super) fn judge(
+    /// program is proven absent with no live writer, a usable landed program still judges;
+    /// otherwise preparation fails with the host error from snapshotting it.
+    pub(crate) fn judge(
         &self,
         repo: &str,
         ws: &Workspace,
@@ -248,8 +295,9 @@ impl Lane {
         let mut versions = crate::history::versions(&crate::unit::dir(UNIT), main, git)?;
         versions.retain(|version| !self.skips_checks(version));
         let snapshot = match self.snapshot_checks(ws) {
-            Err(err) if crate::exec::build_stop().stop.is_cancelled() => return Err(err),
-            other => other,
+            Ok(snapshot) => Ok(snapshot),
+            Err(SnapshotError::Absent(err)) => Err(err),
+            Err(SnapshotError::Host(err)) => return Err(err),
         };
         let commit = snapshot
             .as_ref()
@@ -271,6 +319,11 @@ impl Lane {
             };
             return Ok(Some((judge, Some(snapshot.installed))));
         };
+        // Settle any writer still touching `dir` (such as a timed-out health probe) before
+        // placing the landed executable there.
+        self.exec
+            .settle(Some(&dir))
+            .map_err(|e| anyhow::anyhow!("checks: {e:?}"))?;
         let file = self.packed_checks(build);
         if let Some(ssh) = &self.ssh {
             let packed = file.parent().context("no program directory")?;

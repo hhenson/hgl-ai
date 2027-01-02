@@ -19,6 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+pub(crate) use tree::CopyError;
 
 use crate::build::{Platform, RemoteBoot};
 use chrono::{DateTime, Utc};
@@ -2711,11 +2712,11 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
                     orphans.retain(|queued| queued != orphan);
                     orphans.push(scratch.clone());
                 }
-                self.remove_scratch(runner_tmp)?;
+                self.remove_until(runner_tmp, &Cancel::default())?;
                 self.orphans().retain(|queued| *queued != scratch);
                 Ok(())
             }
-            Orphan::StepScratch(path) => self.remove_scratch(path),
+            Orphan::StepScratch(path) => self.remove_until(path, &Cancel::default()),
             Orphan::Recorded {
                 owner,
                 nonce,
@@ -2896,32 +2897,17 @@ impl Ssh {
         }
     }
     pub(crate) fn remove(&self, path: &str) -> Result<(), HostError> {
-        let o = self.exec_recorded(
-            "remove",
-            &[path.to_string()],
-            &self.dialect.remove(path),
-            FILE_TREE_TIMEOUT,
-        )?;
-        if o.ok {
-            Ok(())
-        } else {
-            Err(HostError::Failed(format!(
-                "removing {path}: {}",
-                failure(&o)
-            )))
-        }
+        self.remove_until(path, &super::build_stop().stop)
     }
 
-    /// Remove a temporary scratch path independently of any cancelled build stop.
-    fn remove_scratch(&self, path: &str) -> Result<(), HostError> {
-        let keep = Cancel::default();
+    fn remove_until(&self, path: &str, cancel: &Cancel) -> Result<(), HostError> {
         let o = self.exec_until(
             "remove",
             &[path.to_string()],
             None,
             (&self.dialect.remove(path), None),
             FILE_TREE_TIMEOUT,
-            &keep,
+            cancel,
         )?;
         if o.ok {
             Ok(())
@@ -4891,7 +4877,7 @@ mod tests {
         }
         assert!(prod.contains("self.exec_recorded(\"git\""));
         assert!(prod.contains("self.exec_recorded(\n            \"mkdirs\""));
-        assert!(prod.contains("self.exec_recorded(\n            \"remove\""));
+        assert!(prod.contains("self.exec_until(\n            \"remove\""));
         assert!(prod.contains("remote_owner::recorded_command("));
         assert!(prod.contains("self.kill_recorded_nonce("));
     }

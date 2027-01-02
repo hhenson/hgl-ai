@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 fn private(dir: &File, path: &Path) -> Result<()> {
     let m = dir.metadata();
@@ -114,6 +115,33 @@ impl DirectoryLock {
     pub fn acquire(file: File) -> Result<Self> {
         file.try_lock()?;
         Ok(Self(file))
+    }
+
+    /// As [`acquire`](Self::acquire), but let those that share it finish first: the sweep has
+    /// the hub's directory for one call at a time, all day long.
+    pub fn after_shared(file: File) -> Result<Self> {
+        const LIMIT: Duration = Duration::from_secs(30);
+        // Less than the sweep leaves between two calls.
+        const EVERY: Duration = Duration::from_millis(10);
+        Self::after(file, LIMIT, || std::thread::sleep(EVERY))
+    }
+
+    /// `pause` is called each time that others share it.
+    fn after(file: File, limit: Duration, mut pause: impl FnMut()) -> Result<Self> {
+        let end = Instant::now() + limit;
+        loop {
+            let busy = match file.try_lock() {
+                Ok(()) => return Ok(Self(file)),
+                Err(e) => e,
+            };
+            // Who has it alone is another installer.
+            if file.try_lock_shared().is_err() || Instant::now() >= end {
+                let _ = file.unlock();
+                return Err(busy.into());
+            }
+            file.unlock()?;
+            pause();
+        }
     }
 
     /// Beside others that only read. [`DirectoryLock::acquire`] is refused meanwhile.

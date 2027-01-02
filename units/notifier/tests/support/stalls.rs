@@ -2517,30 +2517,32 @@ async fn the_v6_stall_examples_are_taken_or_refused() {
     assert_eq!(groups, ["bad", "ok", "reader-bad"]);
 }
 
-/// Every `ok` example of v8 is taken, and every `bad` and `reader-bad` one is refused. So is a
-/// `train_held` that breaks a check of v7, for which v8 has no example.
+/// Every `ok` example of v9 is taken, and every `bad` and `reader-bad` one is refused.
 #[tokio::test]
-async fn the_v8_stall_examples_are_taken_or_refused() {
+async fn the_v9_stall_examples_are_taken_or_refused() {
     let fleet = Fleet::new(&[]).await;
     let mut up = fleet.start().await;
-    let groups = play_stall_examples(&fleet, &mut up, "v8").await;
+    let groups = play_stall_examples(&fleet, &mut up, "v9").await;
     assert_eq!(groups, ["bad", "ok", "reader-bad"]);
-    for name in ["train-held-figures-that-fit", "train-held-member-twice"] {
-        let path = format!("watcher/evt.watcher.stall.v7.examples/reader-bad/{name}.json");
-        let mut event: Value = serde_json::from_str(&CONTRACTS[&path]).unwrap();
-        event["env"]["v"] = json!(8);
-        event["env"]["id"] = json!(name);
+}
+
+/// No unit writes v7 or v8, and they are not read as another version.
+#[tokio::test]
+async fn a_stall_of_v7_or_v8_is_refused() {
+    let fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    for version in [7, 8] {
+        let id = format!("of-v{version}");
+        let mut event = v9_example("disk", &id);
+        event["env"]["v"] = json!(version);
         fleet.inject_stall(&event);
-        let outcome = handled(&mut up, name).await;
-        assert!(
-            matches!(outcome, Handled::Refused(_)),
-            "{name}: {outcome:?}"
-        );
+        let outcome = handled(&mut up, &id).await;
+        assert!(matches!(outcome, Handled::Refused(_)), "{id}: {outcome:?}");
     }
 }
 
-fn v8_example(name: &str, id: &str) -> Value {
-    let mut event = example("watcher/evt.watcher.stall.v8", name);
+fn v9_example(name: &str, id: &str) -> Value {
+    let mut event = example("watcher/evt.watcher.stall.v9", name);
     event["env"]["id"] = json!(id);
     event
 }
@@ -2553,15 +2555,15 @@ const FORGE_KEYS: &str = "forge bucket has 283,566 keys (limit 150,000) since 20
 async fn a_large_bucket_is_told_for_each_unit_and_limit() {
     let mut fleet = Fleet::new(&[]).await;
     let mut up = fleet.start().await;
-    let keys = v8_example("bucket-size-keys", "forge-keys");
-    let mut gb = v8_example("bucket-size-gb", "forge-gb");
+    let keys = v9_example("bucket-size-keys", "forge-keys");
+    let mut gb = v9_example("bucket-size-gb", "forge-gb");
     gb["body"]["unit"] = json!("forge");
     // One byte past the limit is not shown as the limit.
     gb["body"]["bytes"] = json!(40_000_000_001_u64);
     let mut again = keys.clone();
     again["env"]["id"] = json!("forge-keys-again");
     again["body"]["keys"] = json!(290_000);
-    let state = v8_example("bucket-size-gb", "state-gb");
+    let state = v9_example("bucket-size-gb", "state-gb");
     let forge_gb = "forge bucket has 40.1 GB (limit 40 GB) since 20270101T080000Z";
     let state_gb = "state bucket has 41.5 GB (limit 40 GB) since 20270101T080000Z";
     for (event, detail) in [
@@ -2589,7 +2591,7 @@ impl Fleet {
     /// Report the keys of forge's bucket as the event `id`, and expect this start of a title, or
     /// no message.
     async fn bucket(&mut self, up: &mut Up, id: &str, told: Option<&str>) {
-        self.inject_stall(&v8_example("bucket-size-keys", id));
+        self.inject_stall(&v9_example("bucket-size-keys", id));
         assert_eq!(handled(up, id).await, Handled::Done);
         match told {
             Some(start) => {
@@ -2680,13 +2682,175 @@ async fn a_bucket_with_the_longest_interval_stays_tracked() {
     fleet.bucket(&mut up, "centuries-later", None).await;
 }
 
+/// The title says the store, the level, the share, the limit, the growth, the time left and the
+/// largest streams, as far as the watcher knows them.
+#[tokio::test]
+async fn a_full_hub_store_says_how_full_it_is_and_what_fills_it() {
+    const THREE: &str = "; largest: KV_doc_state 21.5 GB, EVT 15.0 GB, KV_doc_forge 9.7 GB";
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    for (n, (name, want, largest)) in [
+        (
+            "file-high",
+            "file store high: 70% of 68.7 GB used, grows 2.1 GB an hour, 9h left",
+            THREE,
+        ),
+        (
+            "file-critical",
+            "file store critical: 93% of 68.7 GB used, grows 11.8 GB an hour, less than 1h left",
+            THREE,
+        ),
+        (
+            "file-critical-below-the-first-share",
+            "file store critical: 50% of 68.7 GB used, grows 8.6 GB an hour, 4h left",
+            "; largest: KV_doc_state 21.5 GB, EVT 8.6 GB",
+        ),
+        (
+            "growth-rounded-up",
+            "file store critical: 99% of 68.7 GB used, grows 1 B an hour, 2h left",
+            THREE,
+        ),
+        (
+            "file-shrinks",
+            "file store high: 70% of 68.7 GB used, shrinks 1.1 GB an hour",
+            THREE,
+        ),
+        (
+            "growth-not-measured",
+            "file store high: 70% of 68.7 GB used, growth not measured yet",
+            THREE,
+        ),
+        (
+            "memory-critical-over-its-limit",
+            "memory store critical: 125% of 4.3 GB used, grows 1.1 GB an hour, full",
+            "; largest: KV_lease 5.4 GB",
+        ),
+        (
+            "memory-high-no-stream-known",
+            "memory store high: 75% of 4.3 GB used, not growing",
+            "",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut event = v9_example(&format!("hub-store-{name}"), name);
+        // Each is a crossing of its own.
+        event["body"]["since"] = json!(format!("20270101T16390{n}Z"));
+        fleet.inject_stall(&event);
+        let sent = fleet.attempts.recv().await.unwrap();
+        assert_eq!(sent.title, format!("stall: hub {want}{largest}"), "{name}");
+    }
+}
+
+/// One message for a crossing of a store and level: none for a report of the same crossing with
+/// other figures, and no reminder. Another store, another level and a later crossing are told.
+#[tokio::test]
+async fn each_crossing_of_the_hub_store_is_told_once() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let first = v9_example("hub-store-file-high", "first");
+    let change = |id: &str, field: &str, value: Value| {
+        let mut event = first.clone();
+        event["env"]["id"] = json!(id);
+        event["body"][field] = value;
+        event
+    };
+    let figures = change("figures", "used_bytes", json!(50_000_000_000_u64));
+    for (event, told) in [
+        (&first, true),
+        (&figures, false),
+        (&change("memory", "store", json!("memory")), true),
+        (&v9_example("hub-store-file-critical", "critical"), true),
+        (&change("later", "since", json!("20270102T163900Z")), true),
+    ] {
+        let id = event["env"]["id"].as_str().unwrap();
+        fleet.inject_stall(event);
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        assert_eq!(fleet.item(id).await.is_some(), told, "{id}");
+        if told {
+            assert!(fleet.attempts.recv().await.is_some());
+        }
+    }
+    for seq in [1, 2] {
+        fleet.after(86_400);
+        fleet.watched(&mut up, seq, "no active stall").await;
+    }
+
+    // Also after a restart.
+    up.stop().await;
+    let mut up = fleet.start().await;
+    let mut replay = first.clone();
+    replay["env"]["id"] = json!("replay");
+    fleet.inject_stall(&replay);
+    assert_eq!(handled(&mut up, "replay").await, Handled::Done);
+    assert_eq!(fleet.item("replay").await, None);
+    assert!(fleet.attempts.try_recv().is_err());
+}
+
+/// Stream names that do not fit in the title follow it whole, in the same message.
+#[tokio::test]
+async fn long_stream_names_of_the_hub_store_are_not_cut() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    let mut event = v9_example("hub-store-file-high", "long-names");
+    let mut names = Vec::new();
+    for (n, size) in ["21.5 GB", "15.0 GB", "9.7 GB"].into_iter().enumerate() {
+        let name = format!("{n}{}", "s".repeat(254));
+        event["body"]["largest"][n]["stream"] = json!(name);
+        names.push(format!("{name} {size}"));
+    }
+    fleet.inject_stall(&event);
+    let sent = fleet.attempts.recv().await.unwrap();
+    let title = "stall: hub file store high: 70% of 68.7 GB used, grows 2.1 GB an hour, 9h left";
+    let want = format!("{title}\nLargest streams: {}", names.join(", "));
+    assert_eq!(sent.title, want);
+}
+
+/// An event that waited in the watcher's outbox for longer than the hub holds one is told, once.
+/// Its record takes no field that the contract does not name.
+#[tokio::test]
+async fn a_late_hub_store_is_told_once() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let mut event = v9_example("hub-store-file-high", "late");
+    event["body"]["since"] = json!("20261218T000000Z");
+    event["body"]["tasks"] = json!("not of this kind");
+    fleet.after(20 * 86_400);
+    fleet.inject_stall(&event);
+    assert_eq!(handled(&mut up, "late").await, Handled::Done);
+    assert!(fleet.attempts.recv().await.is_some());
+    let hub = fleet.notifier();
+    let told = hub.doc_keys(stall::TOLD_PREFIX).await.unwrap();
+    assert_eq!(told.len(), 1);
+    let record = hub.doc_get(&told[0]).await.unwrap().unwrap().value;
+    assert_eq!(record["key"], "hub_store:file:high");
+    assert_eq!(record.get("tasks"), None);
+
+    event["env"]["id"] = json!("late-again");
+    fleet.inject_stall(&event);
+    assert_eq!(handled(&mut up, "late-again").await, Handled::Done);
+    assert_eq!(fleet.item("late-again").await, None);
+}
+
+#[tokio::test]
+async fn a_hub_store_since_no_time_is_refused() {
+    let fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let mut event = v9_example("hub-store-file-high", "no-time");
+    event["body"]["since"] = json!("20261399T000000Z");
+    fleet.inject_stall(&event);
+    let outcome = handled(&mut up, "no-time").await;
+    assert!(matches!(outcome, Handled::Refused(_)), "{outcome:?}");
+}
+
 /// The spaces of a command can be part of an argument, and a secret in it is masked.
 #[tokio::test]
 async fn a_held_train_keeps_the_spaces_of_its_command() {
     let mut fleet = Fleet::new(&[]).await;
     let _up = fleet.start().await;
     let command = "hgl-ai rules set lander.figures.red_builds 63 --reason 'red  build'";
-    let mut event = v8_example("train-held", "spaces");
+    let mut event = v9_example("train-held", "spaces");
     event["body"]["command"] = json!(command);
     fleet.inject_stall(&event);
     let title = fleet.attempts.recv().await.unwrap().title;
@@ -2716,7 +2880,7 @@ async fn a_held_train_is_told_with_its_command() {
         ("train-held", 24),
         ("train-held-figure-raised-too-little", 40),
     ] {
-        let event = v8_example(name, name);
+        let event = v9_example(name, name);
         fleet.inject_stall(&event);
         let want = format!(
             "stall: demo train held by the red build limit since 20270101T082300Z: \

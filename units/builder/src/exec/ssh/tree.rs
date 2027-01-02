@@ -27,6 +27,14 @@ const TREE_CLONE: &str = r#"tree_clone() {
 if tree_clone 2>/dev/null; then set -- "$@" --readable "$common"; fi
 "#;
 
+/// Outcome of copying the installed checks program over SSH.
+pub(crate) enum CopyError {
+    /// The remote copy exited cleanly (`< 128`) with no live writer left behind.
+    Absent(String),
+    /// A transport, cancellation, or lost-reply error where a writer may still run.
+    Host(HostError),
+}
+
 /// The sum that `sha256sum` printed of its input.
 fn summed(out: &Out) -> Option<String> {
     let sum = out.stdout.split_whitespace().next()?;
@@ -271,15 +279,39 @@ impl ShellExecutor {
         dir: &str,
         name: &str,
     ) -> Result<String, HostError> {
+        self.copy_program_checked(from, dir, name)
+            .map_err(|e| match e {
+                CopyError::Absent(why) => HostError::Failed(why),
+                CopyError::Host(err) => err,
+            })
+    }
+
+    /// Copy the program `from` into `dir` as `name`, distinguishing a proven clean copy
+    /// failure (exit `< 128`, session proven empty) from a host or lost-reply error where a
+    /// remote writer may still be running.
+    pub(crate) fn copy_program_checked(
+        &self,
+        from: &str,
+        dir: &str,
+        name: &str,
+    ) -> Result<String, CopyError> {
         let to = format!("{dir}/{name}");
         let [source, parent, copy] = [from, dir, &to].map(|path| self.dialect.quote(path));
         let script = format!(
             "mkdir -p {parent} && rm -f -- {copy} && cp -- {source} {copy} && sha256sum < {copy}"
         );
-        let out = self.exec_recorded("checks", &[dir.to_owned()], &script, GIT_TIMEOUT)?;
-        summed(&out).ok_or_else(|| {
-            HostError::Failed(format!("cannot copy {from} to {to}: {}", failure(&out)))
-        })
+        let out = self
+            .exec_recorded("checks", &[dir.to_owned()], &script, GIT_TIMEOUT)
+            .map_err(CopyError::Host)?;
+        if let Some(sum) = summed(&out) {
+            return Ok(sum);
+        }
+        let why = format!("cannot copy {from} to {to}: {}", failure(&out));
+        if out.code.is_some_and(|code| code < 128) {
+            Err(CopyError::Absent(why))
+        } else {
+            Err(CopyError::Host(HostError::Failed(why)))
+        }
     }
     pub(crate) fn upload_tree(&self, src: &Path, dest: &str) -> Result<(), HostError> {
         let stopped = self.transfer_stopped();

@@ -71,7 +71,7 @@ pub(super) enum State {
 /// Whether the receiver takes `landing-attempt.v6` for this landing: only for a
 /// repository with one gate, passed on the main that the change lands on. The
 /// others keep v1, which refuses more and never less.
-pub(super) fn takes_scope(gate: &Gate<'_>, proofs: &[Proved]) -> bool {
+pub(super) fn takes_scope<M>(gate: &Gate<'_, M>, proofs: &[Proved]) -> bool {
     gate.write_scoped
         && gate.rows.is_some_and(crate::plan::whole)
         && !proofs.is_empty()
@@ -127,7 +127,7 @@ impl Journal {
 
     /// The identity of the forge, where an attempt can be made on it. Before any
     /// write: the receiver that answered for the change takes it.
-    pub(super) async fn primary(&self, remote: &Remotes, gate: &Gate<'_>) -> Result<String> {
+    pub(super) async fn primary<M>(&self, remote: &Remotes, gate: &Gate<'_, M>) -> Result<String> {
         let primary = remote.identity().await?;
         if let Ok(asked) = gate.asked {
             ensure!(asked.receiver == primary, OTHER_PRIMARY);
@@ -138,10 +138,10 @@ impl Journal {
 
     /// The ask of this head, for the proof that [Self::dispatch] needs. A copy of the
     /// forge gets no read of the risk either.
-    pub async fn proving(
+    pub async fn proving<M>(
         &mut self,
         remote: &Remotes,
-        gate: &Gate<'_>,
+        gate: &Gate<'_, M>,
         staged: &Staged,
     ) -> Result<Proving> {
         self.primary(remote, gate).await?;
@@ -171,12 +171,12 @@ impl Journal {
     /// `proof`: of [Self::proving], for this one attempt.
     /// `read`: how far EVT was read, after the last call of `current_evt`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn dispatch<F: Future<Output = Result<u64>>>(
+    pub async fn dispatch<F: Future<Output = Result<u64>>, M: std::borrow::Borrow<Message>>(
         &mut self,
         remote: &Remotes,
         staged: Staged,
         mark: String,
-        gate: &Gate<'_>,
+        gate: &Gate<'_, M>,
         proof: &Proof,
         current_evt: impl Fn() -> F,
         read: impl Fn() -> u64,
