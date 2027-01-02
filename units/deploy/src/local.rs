@@ -255,9 +255,13 @@ pub trait Helper: Send + Sync {
     }
     /// End the hand-over, by the new version or by the one put back.
     async fn settle(&self, success: bool) -> Result<Settled>;
-    /// The new process still stands by after `settle(true)`, or after `settle(false)` put it
-    /// back: ask the old one again to hand over. It does not wait for that. `Pending` while
-    /// the old one still works on this host.
+    /// `Pending` while the old process still works on this host, after `settle(true)`, or
+    /// after `settle(false)` put a version back. It signals nobody.
+    async fn old_works(&self) -> Result<Settled> {
+        Ok(Settled::Done)
+    }
+    /// As `old_works`, and the old process is asked again to hand over, as the new one still
+    /// stands by. It does not wait for that.
     async fn ask_again(&self) -> Result<Settled> {
         Ok(Settled::Done)
     }
@@ -661,13 +665,19 @@ impl Helper for Local {
             _ => Settled::Done,
         })
     }
-    async fn ask_again(&self) -> Result<Settled> {
-        // launchd signals a service that it unloads once. The helper of a Mac has no other way.
+    async fn old_works(&self) -> Result<Settled> {
+        // The helper of a Mac does not tell.
         if !self.service || !cfg!(target_os = "linux") {
             return Ok(Settled::Done);
         }
-        self.staging_file(AGAIN)?.persist(self.stage.join(AGAIN))?;
         self.settle(true).await
+    }
+    async fn ask_again(&self) -> Result<Settled> {
+        // launchd signals a service that it unloads once. The helper of a Mac has no other way.
+        if self.service && cfg!(target_os = "linux") {
+            self.staging_file(AGAIN)?.persist(self.stage.join(AGAIN))?;
+        }
+        self.old_works().await
     }
     async fn command_health(&self) -> Result<Value> {
         let most = self.live.get().command_health();
@@ -862,16 +872,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_drain_is_noted_as_a_repeat_only_if_the_old_process_is_asked_again() {
         let stage = tempfile::tempdir().unwrap();
-        let system = Played::new(&["pending\n", "pending\n", ""]);
+        let system = Played::new(&["pending\n", "pending\n", "pending\n", ""]);
         let mut local = system.local(Path::new("/binary"));
         local.stage = stage.path().into();
         local.settle(true).await.unwrap();
+        assert_eq!(local.old_works().await.unwrap(), Settled::Pending);
         assert!(!stage.path().join(AGAIN).exists());
         assert_eq!(local.ask_again().await.unwrap(), Settled::Pending);
         assert!(stage.path().join(AGAIN).exists());
         assert_eq!(local.ask_again().await.unwrap(), Settled::Done);
         let until = system.now() + Limits::default().helper_wait();
-        assert_eq!(system.calls(), vec![call("drain", until); 3]);
+        assert_eq!(system.calls(), vec![call("drain", until); 4]);
     }
     #[tokio::test(start_paused = true)]
     async fn an_inspection_ends_at_its_own_wait_or_the_deadline_of_the_caller() {

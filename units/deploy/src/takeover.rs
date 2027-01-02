@@ -3,30 +3,52 @@
 use super::*;
 
 /// How the detail of an OK check begins while its process waits for the other one to hand
-/// over what both need, as the writer of state does. A standby that only waits for the end
-/// of the old one's work, such as a bridge, does not say it: nobody waits for that. One can
-/// also say it that waits for a process of another host, as a scheduler does. So the helper
-/// has to see the old process of this host still at work, too.
+/// over what both need, as the writer of state does. It counts only where the answer has no
+/// field `standby`, and then no more than that: a scheduler also says it that waits for a
+/// process of another host. So the helper has to see the old process of this host still at
+/// work, too.
 const STANDBY: &str = "standby: ";
 
-/// The process of a healthy answer that stands by, with what it says of that.
+/// What a healthy answer says of the takeover.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Word {
+    /// `standby` is true: it has not taken over, whatever became of the old process.
+    Waits,
+    /// It has no such field, and a check says that it stands by.
+    WaitsByText,
+    /// `standby` is false.
+    Took,
+    /// Nothing. That proves no takeover to one who waits for it.
+    Nothing,
+}
+
+/// A healthy answer of the process to verify.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Standby {
+pub(crate) struct Answer {
     pub process: String,
+    pub word: Word,
+    /// The same for a person.
     pub says: String,
 }
-impl Standby {
-    pub(crate) fn of(health: &Value) -> Option<Self> {
-        let checks = health["checks"].as_array()?;
-        let mut ok = checks.iter().filter(|check| check["level"] == "ok");
-        let says = ok.find_map(|check| {
-            let detail = string(&check["detail"]);
-            detail.starts_with(STANDBY).then_some(detail)
-        })?;
-        Some(Self {
+impl Answer {
+    pub(crate) fn of(health: &Value) -> Self {
+        let checks = health["checks"].as_array().into_iter().flatten();
+        let text = checks
+            .filter(|check| check["level"] == "ok")
+            .map(|check| string(&check["detail"]))
+            .find(|detail| detail.starts_with(STANDBY));
+        let (word, plain) = match (health["standby"].as_bool(), text) {
+            (Some(true), _) => (Word::Waits, "stands by"),
+            (Some(false), _) => (Word::Took, "has taken over"),
+            (None, Some(_)) => (Word::WaitsByText, ""),
+            (None, None) => (Word::Nothing, "does not say whether it has taken over"),
+        };
+        let text = text.filter(|_| word != Word::Took);
+        Self {
             process: string(&health["id"]).into(),
-            says: hgl_ai_kit::redact::single_line(says, 110),
-        })
+            word,
+            says: hgl_ai_kit::redact::single_line(text.unwrap_or(plain), 110),
+        }
     }
 }
 
@@ -53,7 +75,7 @@ fn spent(since_us: i64, now_us: i64) -> Duration {
 }
 
 impl Takeover {
-    pub(crate) fn new(standby: &Standby, now_us: i64) -> Self {
+    pub(crate) fn new(standby: &Answer, now_us: i64) -> Self {
         Self {
             since_us: now_us,
             answered_us: now_us,
@@ -76,12 +98,12 @@ impl Takeover {
         }
     }
 
-    /// Take the next look: a healthy process that still stands by, or none. `failed` is what
+    /// Take the next look: a healthy process that is not known to serve, or none. `failed` is what
     /// the old process says of its last handoff. An error is why the wait is over without a
     /// takeover.
     pub(crate) fn look(
         &mut self,
-        standby: Option<&Standby>,
+        standby: Option<&Answer>,
         failed: Option<String>,
         now_us: i64,
         limits: &limits::Limits,
@@ -140,17 +162,21 @@ mod tests {
 
     const SECOND: i64 = 1_000_000;
 
-    fn standby(process: &str) -> Standby {
+    fn standby(process: &str) -> Answer {
         let health = json!({"id":process,"checks":[
             {"name":"settings","level":"ok"},
             {"name":"picture","level":"ok","detail":"standby: reading"},
         ]});
-        Standby::of(&health).unwrap()
+        Answer::of(&health)
     }
 
     #[test]
     fn only_a_process_that_waits_for_a_handoff_stands_by() {
-        assert_eq!(standby("new").says, "standby: reading");
+        let waits = standby("new");
+        assert_eq!(
+            (waits.word, waits.says.as_str()),
+            (Word::WaitsByText, "standby: reading")
+        );
         for check in [
             // A bridge, a builder or a forge adaptor: its old process only ends its work.
             json!({"name":"standby","level":"ok","detail":"no work until the other bridge ends"}),
@@ -159,7 +185,21 @@ mod tests {
             json!({"name":"picture","level":"ok"}),
         ] {
             let health = json!({"id":"new","checks":[check]});
-            assert_eq!(Standby::of(&health), None, "{health}");
+            assert_eq!(Answer::of(&health).word, Word::Nothing, "{health}");
+        }
+    }
+
+    /// hgl-ai#8676: no text is read where the field is there.
+    #[test]
+    fn the_field_decides_before_the_text_of_a_check() {
+        let reading = json!({"name":"picture","level":"ok","detail":"standby: reading"});
+        for (field, checks, word, says) in [
+            (true, json!([]), Word::Waits, "stands by"),
+            (true, json!([reading]), Word::Waits, "standby: reading"),
+            (false, json!([reading]), Word::Took, "has taken over"),
+        ] {
+            let answer = Answer::of(&json!({"id":"new","standby":field,"checks":checks}));
+            assert_eq!((answer.word, answer.says.as_str()), (word, says));
         }
     }
 
@@ -231,7 +271,7 @@ mod tests {
     fn the_longest_reason_fits_a_pin_and_keeps_why_the_handoff_failed() {
         let long = format!("standby: {}", "\u{e9}".repeat(300));
         let check = json!({"name":"picture","level":"ok","detail":long});
-        let long = Standby::of(&json!({"id":"new","checks":[check]})).unwrap();
+        let long = Answer::of(&json!({"id":"new","checks":[check]}));
         let limits = limits::Limits::default();
         let mut wait = Takeover::new(&long, 0);
         let most = limits.takeover_seconds as i64 * SECOND;

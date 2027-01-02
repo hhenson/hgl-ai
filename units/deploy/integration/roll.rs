@@ -821,6 +821,9 @@ impl Helper for Fake {
     }
     async fn ask_again(&self) -> Result<Settled> {
         self.drains.lock().unwrap()[1] += 1;
+        self.old_works().await
+    }
+    async fn old_works(&self) -> Result<Settled> {
         Ok(match self.old_works {
             true => Settled::Pending,
             false => Settled::Done,

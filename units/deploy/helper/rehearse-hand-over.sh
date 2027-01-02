@@ -315,6 +315,16 @@ systemd-notify --ready
 tail -f /dev/null &
 while :; do wait; done
 SCRIPT
+# Each kill that the login's manager is asked for is written down.
+uncounted=$(cat systemctl)
+mv systemctl whole
+printf '%s\n' "$uncounted" |
+    sed "2i [ \"\${2:-}\" != kill ] || echo \"\$*\" >> $base/kills" > systemctl
+chmod 755 systemctl
+umount /usr/bin/systemctl
+mount --bind systemctl /usr/bin/systemctl
+install -o 1 -g 1 -m 644 /dev/null kills
+kills() { [ "$(grep -c . kills)" = "$1" ] || { cat kills >&2; exit 1; }; }
 stage five 5
 "$helper" start-a
 "$helper" drain
@@ -322,14 +332,17 @@ queued b
 let_end b
 stage six 6
 "$helper" start-b
-"$helper" drain
+[ "$("$helper" drain)" = pending ]
 told a
 five=$(cat home/a.runs)
-"$helper" drain
+kills 0
+[ "$("$helper" drain)" = pending ]
+kills 0
 for again in 1 2; do
     touch stage/again
     chown 1 stage/again
-    "$helper" drain
+    [ "$("$helper" drain)" = pending ]
+    kills "$again"
     told a
     [ ! -e stage/again ]
     is a "$five" deactivating
@@ -338,9 +351,11 @@ done
 # One that has ended is not signalled, and that is no failure.
 ctl kill --signal=SIGKILL --kill-whom=all v3-a.service
 ctl stop v3-a.service
+kills 3
 touch stage/again
 chown 1 stage/again
-"$helper" drain
+[ -z "$("$helper" drain)" ]
+kills 3
 [ ! -e stage/again ]
 "$helper" verify
 trap - EXIT

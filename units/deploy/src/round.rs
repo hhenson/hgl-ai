@@ -7,7 +7,7 @@ use limits::Live;
 use local::{Helper, Image, Inspection, Report, Settled};
 use marker::{Marker, OWN};
 use proof::{Flight, Proof};
-use takeover::{Standby, Takeover};
+use takeover::{Answer, Takeover, Word};
 
 use std::time::Duration;
 
@@ -141,7 +141,7 @@ impl<'h> Store<'h> {
             ended,
             plan: p,
             authorised_until: None,
-            standby: None,
+            answer: None,
             failed_handoff: Default::default(),
             drained: false,
             proof: Proof {
@@ -418,8 +418,8 @@ struct Deployer<'a, 'h> {
     plan: &'a Plan,
     /// When the look at the set that the hand-over rests on stops authorising a start.
     authorised_until: Option<hgl_ai_kit::Time>,
-    /// The process of the last healthy answer stands by.
-    standby: Option<Standby>,
+    /// The last answer of the process to verify, if it was healthy.
+    answer: Option<Answer>,
     /// What another process of the unit answered of its last handoff in this pass.
     failed_handoff: std::sync::Mutex<Option<String>>,
     /// The old process was told to go in this pass.
@@ -1034,7 +1034,9 @@ impl Deployer<'_, '_> {
         }
         self.before_wait().await?;
         let healthy = self.healthy(&installed).await;
-        if let Some(standby) = self.standby.take() {
+        // Only the field counts here: a text can be that of one that waits for another host.
+        let answer = self.answer.take();
+        if let Some(standby) = answer.filter(|answer| answer.word == Word::Waits) {
             return Ok(Err(format!(
                 "{stamp} is installed, but has not taken over: {}",
                 standby.says
@@ -1334,13 +1336,28 @@ impl Deployer<'_, '_> {
 
     /// Ask for its health, and have the old process hand over if it stands by.
     async fn look(&mut self, image: &Image) -> Result<Look> {
-        let healthy = self.healthy(image).await;
-        let (standby, now) = (self.standby.take(), self.now());
+        let mut healthy = self.healthy(image).await;
+        let verifying = self.record.state == State::Verifying;
+        // Of one that takes over, only an answer from after the switch counts.
+        let took = |answer: &Answer| answer.word == Word::Took;
+        if verifying && self.record.takeover.is_none() && self.answer.as_ref().is_some_and(took) {
+            self.drain().await?;
+            healthy = self.healthy(image).await;
+        }
+        let (answer, now) = (self.answer.take(), self.now());
         let failed = self.failed_handoff.lock().unwrap().take();
         let late = self.takeover_left().is_some_and(|left| left.is_zero());
-        if healthy == Some(true) && standby.is_none() && !late {
+        let word = answer.as_ref().map_or(Word::Nothing, |answer| answer.word);
+        // One that stood by has to say that it took over.
+        let serves = match word {
+            Word::Took => true,
+            Word::Nothing => self.record.takeover.is_none(),
+            Word::Waits | Word::WaitsByText => false,
+        };
+        if healthy == Some(true) && serves && !late {
             return Ok(Look::Serves);
         }
+        let standby = answer.filter(|answer| !took(answer));
         if let Some(wait) = &mut self.record.takeover {
             let limits = self.store.host.limits.values;
             if let Err(why) = wait.look(standby.as_ref(), failed, now, &limits) {
@@ -1355,22 +1372,26 @@ impl Deployer<'_, '_> {
             };
             // A roll has its switch still to come, and that asks for the first time. The
             // switch of a roll-back is over, and the old process heard of no one since.
-            let first = self.record.state == State::Verifying;
-            if first && self.drain().await? != Settled::Pending {
+            if verifying && self.drain().await? != Settled::Pending && word != Word::Waits {
                 return Ok(Look::Serves);
             }
             self.record.takeover = Some(Takeover::new(standby, now));
-            if first {
+            if verifying {
                 return Ok(Look::Waits);
             }
         }
         // One that is asked already does nothing more. One whose handoff failed serves on
         // until it is asked again. Once it has ended, nothing on this host holds what the new
-        // one waits for.
+        // one waits for. That is proof enough, unless the new one itself says otherwise.
         if standby.is_some() {
             self.before_wait().await?;
-            match self.local.ask_again().await {
+            let works = match word {
+                Word::Nothing => self.local.old_works().await,
+                _ => self.local.ask_again().await,
+            };
+            match works {
                 Ok(Settled::Pending) => {}
+                Ok(_) if word == Word::Waits => {}
                 Ok(_) => return Ok(Look::Serves),
                 Err(e) => {
                     tracing::warn!(error = %e, "cannot ask the old process again to hand over");
@@ -1512,7 +1533,7 @@ impl Deployer<'_, '_> {
             let answer = answer.ok().and_then(Result::ok);
             answer.filter(|_| tokio::time::Instant::now() < until)
         };
-        let standby = result.as_ref().filter(|_| service).and_then(Standby::of);
+        let answer = result.as_ref().filter(|_| service).map(Answer::of);
         let healthy = result.is_some_and(|v| {
             self.proof.schemas.check("health.v1", &v).is_ok()
                 && (v["unit"].is_null() || v["unit"] == op.unit)
@@ -1531,7 +1552,7 @@ impl Deployer<'_, '_> {
             work: vec![],
         });
         self.record.status = Some(status);
-        self.standby = standby.filter(|_| healthy);
+        self.answer = answer.filter(|_| healthy);
         Some(healthy)
     }
 

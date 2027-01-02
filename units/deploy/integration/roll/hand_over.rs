@@ -8,12 +8,15 @@ struct Answer {
     ok: bool,
     /// The detail of a check that is OK. Of the old process, why its handoff failed.
     detail: Option<&'static str>,
+    /// The field of `health.v1`.
+    standby: Option<bool>,
 }
 const fn says(id: &'static str, ok: bool) -> Answer {
     Answer {
         id: Some(id),
         ok,
         detail: None,
+        standby: None,
     }
 }
 /// As state answers beside the one that it replaces.
@@ -22,6 +25,14 @@ const fn stands_by(id: &'static str) -> Answer {
         id: Some(id),
         ok: true,
         detail: Some("standby: reading"),
+        standby: None,
+    }
+}
+/// As one answers that has the field.
+const fn field(id: &'static str, standby: bool) -> Answer {
+    Answer {
+        standby: Some(standby),
+        ..says(id, true)
     }
 }
 
@@ -75,6 +86,9 @@ async fn apply(f: &Fleet, p: &Plan, local: &Fake, answers: &[Answer]) -> usize {
                 };
                 let check = json!({"name":name,"level":level,"detail":detail});
                 health["checks"].as_array_mut().unwrap().push(check);
+            }
+            if let Some(standby) = a.standby {
+                health["standby"] = json!(standby);
             }
             match a.id {
                 Some("new") => health["running_commit"] = json!(MAIN),
@@ -705,7 +719,7 @@ async fn later(f: &Fleet, seconds: i64) -> Plan {
 #[tokio::test(start_paused = true)]
 async fn a_standby_that_takes_over_late_ends_the_roll_only_then() {
     let (f, running) = memory().await;
-    let (mut p, local) = verifying(&f).await;
+    let (mut p, mut local) = verifying(&f).await;
     let order = p.flight.as_ref().unwrap().id().to_owned();
     for again in 0..4 {
         apply(&f, &p, &local, &[says("old", true), stands_by("new")]).await;
@@ -715,7 +729,13 @@ async fn a_standby_that_takes_over_late_ends_the_roll_only_then() {
         p = later(&f, 1000).await;
         assert_eq!(p.flight.as_ref().unwrap().id(), order);
     }
-    apply(&f, &p, &local, &[says("old", true), says("new", true)]).await;
+    // Of one without the field, only the end of the old one proves it. Nobody is signalled.
+    apply(&f, &p, &local, &[says("new", true)]).await;
+    assert_eq!(state(&f).await, "verifying");
+    assert!(waits(&f).await.contains("does not say"));
+    local.old_works = false;
+    let p = later(&f, 60).await;
+    apply(&f, &p, &local, &[says("new", true)]).await;
     assert_eq!(
         (state(&f).await.as_str(), installed(&f).await),
         ("idle", json!(MAIN))
@@ -770,7 +790,7 @@ async fn a_standby_that_withdraws_is_no_roll_and_is_taken_back_at_the_limit() {
     // Its switch is over, so that one is asked for at once.
     assert_eq!(drains(&local), [1, 2]);
     let p = later(&f, 1000).await;
-    let answers = [says("restored", true)];
+    let answers = [field("restored", false)];
     let (_, pin) = tokio::join!(
         apply(&f, &p, &local, &answers),
         f.answer("rules", PIN, json!({"changed":1}))
@@ -893,7 +913,7 @@ async fn a_takeover_counts_only_within_its_limit() {
         let (p, local) = verifying(&f).await;
         apply(&f, &p, &local, &[stands_by("new")]).await;
         let p = later(&f, after).await;
-        assert_eq!(apply(&f, &p, &local, &[says("new", true)]).await, asked);
+        assert_eq!(apply(&f, &p, &local, &[field("new", false)]).await, asked);
         assert_eq!(state(&f).await, expected);
         running.stop().await.unwrap();
     }
@@ -918,11 +938,50 @@ async fn a_version_put_back_can_take_over_after_the_limit() {
     let p = f.tick().await;
     apply(&f, &p, &local, &[stands_by("restored")]).await;
     let p = later(&f, 10_800).await;
-    let answers = [says("restored", true)];
+    let answers = [field("restored", false)];
     tokio::join!(
         apply(&f, &p, &local, &answers),
         f.answer("rules", PIN, json!({"changed":1}))
     );
     assert_eq!(state(&f).await, "idle");
     running.stop().await.unwrap();
+}
+
+/// hgl-ai#8676: after the drain the same new process has to say that it took over. What it
+/// leaves out, what the old one says and the end of the old one prove nothing against it.
+#[tokio::test(start_paused = true)]
+async fn only_the_new_process_itself_ends_the_wait_where_it_has_the_field() {
+    let (f, running) = memory().await;
+    let (p, mut local) = verifying(&f).await;
+    apply(&f, &p, &local, &[field("new", true)]).await;
+    assert_eq!(waits(&f).await, "waits to take over: stands by");
+    for answer in [field("old", false), says("new", true), field("new", true)] {
+        let p = later(&f, 60).await;
+        apply(&f, &p, &local, &[answer]).await;
+        assert_eq!(state(&f).await, "verifying");
+    }
+    local.old_works = false;
+    let p = later(&f, 60).await;
+    apply(&f, &p, &local, &[field("new", true)]).await;
+    assert_eq!(state(&f).await, "verifying");
+    let p = later(&f, 60).await;
+    apply(&f, &p, &local, &[field("new", false)]).await;
+    assert_eq!(state(&f).await, "idle");
+    assert_eq!(installed(&f).await, MAIN);
+    running.stop().await.unwrap();
+}
+
+/// hgl-ai#8676: a helper that does not tell of the old process, as that of a Mac, changes
+/// nothing of it. What was said before the drain is asked for again.
+#[tokio::test(start_paused = true)]
+async fn an_answer_from_before_the_drain_is_no_takeover() {
+    for (then, expected) in [(true, "verifying"), (false, "idle")] {
+        let (f, running) = memory().await;
+        let (p, mut local) = verifying(&f).await;
+        local.old_works = false;
+        let answers = [field("new", false), field("new", then)];
+        assert_eq!(apply(&f, &p, &local, &answers).await, 2);
+        assert_eq!(state(&f).await, expected);
+        running.stop().await.unwrap();
+    }
 }

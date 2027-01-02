@@ -1,0 +1,21 @@
+{
+  "host": "host-b",
+  "kind": "build",
+  "at": "20270101T120000Z",
+  "every_s": 10,
+  "machine": {
+    "platform": "macos",
+    "arch": "aarch64",
+    "cores": 10,
+    "memory_bytes": 34359738368
+  },
+  "takes": "yes",
+  "places": 2,
+  "used": 2,
+  "waiting": [],
+  "repos": [
+    "demo",
+    "demo.lib"
+  ],
+  "waiting_more": 3
+}

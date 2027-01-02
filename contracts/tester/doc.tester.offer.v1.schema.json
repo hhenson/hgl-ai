@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.tester.offer.<host>: what the host offers for tests, and the tests that wait there, as offer.v1 has it (hgl-ai#8361). The tester of that host writes it. An example is the document's value. No v2 source.",
+  "$ref": "../common/offer.v1.schema.json",
+  "properties": {
+    "kind": {
+      "const": "test"
+    }
+  }
+}

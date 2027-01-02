@@ -3,16 +3,20 @@
 A process can be healthy before it serves.
 The second state reads the history beside the first one, and serves once that one has given it the writer lease (`units/state/README.md`, "Beside a running state").
 
-It says so in its health: a check of level `ok` whose detail begins with `standby: `.
-The unit ends saying it once it holds what it waited for, and not before.
+It says so in its health, by the field `standby` of `health.v1`:
 
-Deploy waits while both hold: the process says it, and the helper sees the old process of this host still at work.
+- `true`: it has not taken over. Deploy waits, also where the old process is gone or the helper does not tell.
+- `false`: it has taken over. That counts in an answer from after the drain, of the process that the roll started. One from before it is asked for again.
+
+State does not set the field yet (hgl-ai#8690, hgl-ai#8691).
+An answer without it is read by its text: a check of level `ok` whose detail begins with `standby: `.
+Deploy then waits while both hold: the process says it, and the helper sees the old process of this host still at work.
 For that `drain` of the Linux helper prints `pending` for a unit with `hands_over yes` until its old slot has ended.
 
-- A healthy answer without the words, of the process that the roll started, is the proof of the takeover.
-- The end of the old process is equal proof. It ends only once its handoff was accepted, or with a crash, and then nothing on this host keeps the new one from taking over.
-- A scheduler says `standby: ` while another host holds its lease, for good if need be. Its old process here has ended, so its roll is over.
-- A bridge, a builder or a forge adaptor only waits for the end of the old one's work and does not say it. Its roll is over after the drain, whatever the helper prints.
+- Once a process was seen to stand by, an answer with neither the field nor the text proves no takeover. Deploy waits on, and signals nobody for it.
+- The end of the old process is equal proof there. It ends only once its handoff was accepted, or with a crash, and then nothing on this host keeps the new one from taking over.
+- A scheduler says `standby: ` while another host holds its lease, for good if need be. It leaves the field out, and its old process here has ended, so its roll is over.
+- A bridge, a builder or a forge adaptor only waits for the end of the old one's work and says neither. Its roll is over after the drain, whatever the helper prints.
 
 While the process stands by:
 
@@ -28,9 +32,9 @@ The roll-back is over once it has taken over.
 It can still do so after `takeover_seconds`, if no look found it standing by then.
 If it does not within the same limits, the unit is `broken` with the reason, and the old process serves on.
 Have that one hand over or end, and then end the order.
-An order of a broken unit does not end while the installed version stands by.
+An order of a broken unit does not end while the installed version says `standby` true. The text alone does not hold it, as it can be that of a scheduler.
 
 An older helper does not print `pending` and does not know `again`, and neither does the helper of a Mac.
-With those a roll is over after the drain, as before.
+With those a roll of a unit without the field is over after the drain, as before. One that says `standby` true is waited for, but the old process is not asked again.
 So a host gets the wait with the new `common.sh` and `pair.sh` in the unit's protected directory.
-A unit that says `standby: ` has to take a repeated SIGTERM as the same request.
+A unit that stands by, by the field or the text, has to take a repeated SIGTERM as the same request.
