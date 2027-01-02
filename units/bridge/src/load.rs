@@ -11,10 +11,7 @@ use store::{Monitor, Port};
 use system::{Device, Here, Machine, Reading};
 use tokio::sync::watch;
 
-#[cfg(test)]
 pub(super) mod store;
-#[cfg(not(test))]
-mod store;
 pub(super) mod system;
 mod volumes;
 pub(super) use system::free;
