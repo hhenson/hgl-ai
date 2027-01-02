@@ -136,9 +136,9 @@ pub(super) struct Routing {
     // The designer's read of the change, with what came of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) read: Option<Box<contract_read::Read>>,
-    // Whether a hold label kept back its escalation at the last look.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    read_label_hold: bool,
+    // What a person was told of it, and the hold that keeps back more.
+    #[serde(default, skip_serializing_if = "contract_read::Alerts::is_empty")]
+    read_alerts: contract_read::Alerts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     architect_rounds: Option<Box<sendback::ArchitectRounds>>,
     // The review request whose turn ran out of allowance or failed, until one
@@ -231,7 +231,7 @@ impl Row {
             unbound: None,
             land: None,
             read: None,
-            read_label_hold: _,
+            read_alerts: _,
             architect_rounds: _,
             quota: None,
             pass: None,
@@ -705,8 +705,7 @@ impl Order {
         }
         // The diagnostic may evolve as evidence arrives. Replay the
         // original decision and note until this missing step changes.
-        let read = old.rule.as_deref() == Some(contract_read::RULE)
-            && want.rule.as_deref() == Some(contract_read::RULE);
+        let read = old.refuses_read() && want.refuses_read();
         (want.waits == Some(For::Family) || read || revision.is_none_or(|r| self.revision == r))
             && old.waits == want.waits
             && old.action == want.action
@@ -1369,7 +1368,6 @@ impl Handling<'_> {
         if held && !passes && rules.flow.is_null() && rules.waivers.is_null() {
             return Ok(ControlFlow::Break(None));
         }
-        let label_hold = rules.label_hold(&task.repo, j.row.review.labels());
         if rules.uses_labels() {
             let at = j.row.label_place(hub).await?;
             if !self.reading.task_docs(hub).await?.caught_up(task, at) {
@@ -1388,6 +1386,13 @@ impl Handling<'_> {
             .current(task, &rules, &self.landing)
             .and_then(|s| s.choice.ok())
             .filter(|_| !j.row.work.ended);
+        let needs_read = candidate.as_ref().is_some_and(|c| c.area.needs_read());
+        if needs_read || j.row.routing.read.is_some() {
+            let label_hold = rules.label_hold(&task.repo, j.row.review.labels());
+            if j.row.routing.see_hold(label_hold, trigger) {
+                rev = j.save(hub, Some(rev)).await?;
+            }
+        }
         let stuck = (candidate.is_none() && !j.row.work.ended && j.row.forge_conflicts)
             .then(|| j.row.review.stuck(task, &rules))
             .flatten();
@@ -1964,7 +1969,7 @@ impl Handling<'_> {
                 alert = Some(intent);
             }
         }
-        for (slot, want) in [
+        for (slot, mut want) in [
             (Slot::Signoff, signoff),
             (Slot::Sendback, sendback),
             (Slot::Alert, alert),
@@ -1990,19 +1995,18 @@ impl Handling<'_> {
                 let open = j.row.routing.review.as_ref().filter(|o| !o.sent);
                 by = by.or_else(|| open.and_then(|o| o.by.clone()));
             }
-            let read_escalation = reviewing
-                && want.as_ref().is_some_and(|i| {
-                    i.action == "escalate" && i.rule.as_deref() == Some(contract_read::RULE)
-                });
-            if read_escalation && label_hold {
-                let new_turn = j
-                    .row
-                    .routing
-                    .read
-                    .as_ref()
-                    .is_some_and(|read| read.turn().is_some_and(|(_, seq)| seq == trigger));
-                if !new_turn {
-                    continue;
+            if reviewing {
+                if j.row.routing.keep_read_alert() {
+                    rev = j.save(hub, Some(rev)).await?;
+                }
+                let routing = &j.row.routing;
+                let refusal = want.as_ref().filter(|i| i.refuses_read());
+                if refusal.is_some_and(|i| routing.mutes(i)) {
+                    if routing.keeps_read_order() {
+                        continue;
+                    }
+                    // Any other order gives way all the same.
+                    want = None;
                 }
             }
             let old = j.row.routing.slot(slot).as_deref().cloned();
@@ -2027,6 +2031,7 @@ impl Handling<'_> {
                     } else {
                         visit.as_ref().is_some_and(|v| v.holds(o.visit()))
                     }) && (unrun_alert || !(unread || reviewing && early))
+                        && !(i.refuses_read() && j.row.routing.read_alerts.renew)
                         && o.matches(i, (!unrun_alert).then_some(rules_doc.revision))
                 }
                 (None, None) => true,
@@ -2189,6 +2194,9 @@ impl Handling<'_> {
                 {
                     j.row.routing.last_review = Some(Box::new(previous));
                 }
+                if next.as_ref().is_some_and(|o| o.intent.refuses_read()) {
+                    j.row.routing.read_alerts.renew = false;
+                }
                 j.row.routing.set_slot(slot, next.clone());
                 let Some(order) = next else {
                     rev = j.save(hub, Some(rev)).await?;
@@ -2216,6 +2224,9 @@ impl Handling<'_> {
                 Slot::Review if order.intent.rule.as_deref() == Some(AREA_UNSERVED) => {
                     inputs::Step::AreaUnserved
                 }
+                Slot::Review if order.intent.refuses_read() => {
+                    inputs::Step::contract_read(&snapshot)
+                }
                 _ => inputs::Step::pick(&snapshot),
             };
             let by = (rules_doc.revision, &step);
@@ -2223,6 +2234,7 @@ impl Handling<'_> {
             match done {
                 Delivery::Sent => {
                     j.row.routing.slot(slot).unwrap().sent = true;
+                    j.row.routing.keep_read_alert();
                     j.row.sent_back(&order);
                     if reviewing && order.intent.action == "review" {
                         j.row.routing.retire_review_retry();

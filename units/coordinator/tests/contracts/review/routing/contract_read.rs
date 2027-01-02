@@ -490,10 +490,10 @@ async fn a_sent_read_alert_keeps_its_cause_across_upgrade_controller_and_slot_ch
             .as_object_mut()
             .unwrap()
             .remove("cause");
-        row["routing"]["read"]
+        row["routing"]
             .as_object_mut()
             .unwrap()
-            .remove("reported");
+            .remove("read_alerts");
     })
     .await;
     revise(&p, "rules", "doc.rules.rules", |_| {}).await;
@@ -518,6 +518,40 @@ async fn a_sent_read_alert_keeps_its_cause_across_upgrade_controller_and_slot_ch
     give(&ctx, &changed(45)).await;
     assert_eq!(reasons(&p, "contract-read").len(), 1);
     assert_eq!(all(&p, "note.escalate").len(), 1);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_read_alert_that_had_no_controller_is_told_once_there_is_one() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    let mut seat = Value::Null;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let seats = r["seat"].as_array_mut().unwrap();
+        let at = seats.iter().position(|s| s["role"] == "controller");
+        seat = seats.remove(at.unwrap());
+    })
+    .await;
+    let mut end = ended(&note, 41);
+    end.body["phase"] = json!("failed");
+    end.body["outcome"] = json!("failed");
+    end.body["ending"] = json!({"kind":"crashed"});
+    give(&ctx, &end).await;
+    assert_eq!(reasons(&p, "contract-read").len(), 1);
+    assert!(all(&p, "note.escalate").is_empty());
+
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["seat"].as_array_mut().unwrap().push(seat);
+    })
+    .await;
+    for seq in [42, 43] {
+        give(&ctx, &changed(seq)).await;
+        assert_eq!(all(&p, "note.escalate").len(), 1);
+        revise(&p, "rules", "doc.rules.rules", |_| {}).await;
+    }
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
 }

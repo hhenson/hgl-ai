@@ -38,6 +38,8 @@ impl std::error::Error for Changed {}
 
 pub(in crate::dispatch) enum Step {
     Pick(BTreeSet<String>),
+    /// A pick that a hold label can keep back.
+    ContractRead(BTreeSet<String>),
     AreaUnserved,
     Landing,
     Designer,
@@ -47,18 +49,22 @@ impl Step {
     pub(super) fn pick(snapshot: &Snapshot) -> Self {
         // restore_with_policy records a stand for every other task in hand.
         // Even a task with no eligible offer can acquire one in a rules edit.
-        Self::Pick(
-            snapshot
-                .stands
-                .keys()
-                .map(|task| task.repo.clone())
-                .collect(),
-        )
+        Self::Pick(Self::stands(snapshot))
+    }
+
+    pub(super) fn contract_read(snapshot: &Snapshot) -> Self {
+        Self::ContractRead(Self::stands(snapshot))
+    }
+
+    fn stands(snapshot: &Snapshot) -> BTreeSet<String> {
+        let tasks = snapshot.stands.keys();
+        tasks.map(|task| task.repo.clone()).collect()
     }
 
     fn matches(&self, pattern: &str, repo: &str) -> bool {
         glob(pattern, repo)
-            || matches!(self, Self::Pick(others) if others.iter().any(|r| glob(pattern, r)))
+            || matches!(self, Self::Pick(others) | Self::ContractRead(others)
+                if others.iter().any(|r| glob(pattern, r)))
     }
 }
 
@@ -157,7 +163,11 @@ fn changed(a: &Value, b: &Value, task: &Task, step: &Step) -> Option<&'static st
     if let Some(part) = architect_placement(a, b) {
         return Some(part);
     }
-    if matches!(step, Step::Pick(_)) {
+    let holds = |rules: &Value| rules["lander"]["hold_labels"][repo].clone();
+    if matches!(step, Step::ContractRead(_)) && holds(a) != holds(b) {
+        return Some("lander.hold_labels");
+    }
+    if matches!(step, Step::Pick(_) | Step::ContractRead(_)) {
         for key in ["mix", "accounts", "dispatch_hold", "usage_dispatch"] {
             if a[key] != b[key] {
                 return Some(key);
