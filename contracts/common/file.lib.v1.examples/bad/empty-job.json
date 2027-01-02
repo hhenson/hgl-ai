@@ -1,0 +1,11 @@
+{
+  "name": "recipe",
+  "job": "",
+  "platforms": [
+    "linux-x86_64"
+  ],
+  "users": [
+    "builder",
+    "tester"
+  ]
+}

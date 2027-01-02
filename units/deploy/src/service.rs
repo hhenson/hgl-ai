@@ -1798,9 +1798,6 @@ fn skip_override_draft(way: &str, args: &[&str]) -> Result<Draft> {
         let [value, tail @ ..] = tail else {
             return Err(override_usage(format!("{flag} needs a value")));
         };
-        if value.starts_with("--") {
-            return Err(override_usage(format!("{flag} needs a value")));
-        }
         if slot.replace(*value).is_some() {
             return Err(override_usage(format!("{flag} is given twice")));
         }
@@ -2037,9 +2034,9 @@ mod tests {
             "deploy override skip msg-1 --reason a --id r1 --id r2",
             "deploy override skip msg-1 --build 20261218-021505-7f3a05 --reason a",
             "deploy override skip msg-1 --reason a --id bad.id",
+            "deploy override skip msg-1 --reason a --id --bad.id",
             "deploy override skip msg-1 --reason a --thread not-a-thread",
-            "deploy override skip msg-1 --reason --id",
-            "deploy override unskip msg-1 --reason --thread",
+            "deploy override skip msg-1 --reason a --thread --json",
             "deploy override skip msg-1 --reason --id r1",
             "deploy override skip msg-1 --thread --reason stuck",
             "deploy override skip msg-1 --id --reason stuck",
@@ -2135,5 +2132,178 @@ mod tests {
         assert_eq!(seen.env.id, "req-bare-1");
         let err = res.unwrap_err().to_string();
         assert!(err.contains("not set aside"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn skip_and_unskip_keep_double_dash_request_id_and_reason() {
+        let (mem, _clock) = MemoryHub::scripted();
+        mem.only("req.deploy.override", &["operator"]);
+        let operator = mem.connect("operator");
+        let deploy_hub = mem.connect("deploy");
+        let mut reqs = deploy_hub.requests("deploy").await.unwrap();
+        let schemas = Schemas::built().unwrap();
+
+        let id_cases: [(&[&str], &str, &str, &str, bool); 6] = [
+            (
+                &[
+                    "deploy", "override", "skip", "m-1", "--reason", "restore", "--id", "--json",
+                ],
+                SKIP,
+                "restore",
+                "--json",
+                false,
+            ),
+            (
+                &[
+                    "deploy", "override", "skip", "m-1", "--reason", "restore", "--id", "--json",
+                    "--json",
+                ],
+                SKIP,
+                "restore",
+                "--json",
+                true,
+            ),
+            (
+                &[
+                    "deploy",
+                    "override",
+                    "unskip",
+                    "m-1",
+                    "--reason",
+                    "restore",
+                    "--id",
+                    "--request",
+                    "--json",
+                ],
+                UNSKIP,
+                "restore",
+                "--request",
+                true,
+            ),
+            (
+                &[
+                    "override",
+                    "skip",
+                    "m-1",
+                    "--reason",
+                    "restore",
+                    "--id",
+                    "--host-file",
+                ],
+                SKIP,
+                "restore",
+                "--host-file",
+                false,
+            ),
+            (
+                &[
+                    "deploy", "override", "skip", "m-1", "--reason", "restore", "--id", "--thread",
+                    "--json",
+                ],
+                SKIP,
+                "restore",
+                "--thread",
+                true,
+            ),
+            (
+                &[
+                    "deploy",
+                    "override",
+                    "unskip",
+                    "m-1",
+                    "--reason",
+                    "--custom-reason",
+                    "--id",
+                    "--custom-id",
+                ],
+                UNSKIP,
+                "--custom-reason",
+                "--custom-id",
+                false,
+            ),
+        ];
+
+        for (raw, want_way, want_reason, want_id, want_json) in id_cases {
+            let cli_args = words(raw);
+            let ctx = hgl_ai_kit::command::parse(&cli_args, &mut std::io::empty()).unwrap();
+            assert_eq!(ctx.json, want_json, "{raw:?}");
+            let (res, seen) = tokio::join!(command(&operator, &ctx.args), async {
+                let req = reqs.next().await.unwrap().unwrap();
+                let m = req.message.as_ref().unwrap().clone();
+                let reply = Reply::done().body(&m.env.id);
+                deploy_hub.answer(&m, reply).await.unwrap();
+                req.ack().await.unwrap();
+                m
+            });
+            assert_eq!(res.unwrap(), Value::Null, "{raw:?}");
+            assert_eq!(seen.env.kind, "req.deploy.override", "{raw:?}");
+            assert_eq!(seen.env.id, want_id, "{raw:?}");
+            schemas.check("override.deploy.v1", &seen.body).unwrap();
+            assert_eq!(
+                seen.body,
+                json!({ "way": want_way, "item": { "id": "m-1" }, "reason": want_reason }),
+                "{raw:?}"
+            );
+        }
+
+        let reason_cases: [(&[&str], &str, &str, bool); 4] = [
+            (
+                &[
+                    "deploy", "override", "skip", "m-1", "--reason", "--json", "--json",
+                ],
+                SKIP,
+                "--json",
+                true,
+            ),
+            (
+                &[
+                    "deploy", "override", "unskip", "m-1", "--reason", "--thread", "--json",
+                ],
+                UNSKIP,
+                "--thread",
+                true,
+            ),
+            (
+                &["deploy", "override", "skip", "m-1", "--reason", "--id"],
+                SKIP,
+                "--id",
+                false,
+            ),
+            (
+                &[
+                    "override",
+                    "unskip",
+                    "m-1",
+                    "--reason",
+                    "--request",
+                    "--json",
+                ],
+                UNSKIP,
+                "--request",
+                true,
+            ),
+        ];
+
+        for (raw, want_way, want_reason, want_json) in reason_cases {
+            let cli_args = words(raw);
+            let ctx = hgl_ai_kit::command::parse(&cli_args, &mut std::io::empty()).unwrap();
+            assert_eq!(ctx.json, want_json, "{raw:?}");
+            let (res, seen) = tokio::join!(command(&operator, &ctx.args), async {
+                let req = reqs.next().await.unwrap().unwrap();
+                let m = req.message.as_ref().unwrap().clone();
+                let reply = Reply::done().body(&m.env.id);
+                deploy_hub.answer(&m, reply).await.unwrap();
+                req.ack().await.unwrap();
+                m
+            });
+            assert_eq!(res.unwrap(), Value::Null, "{raw:?}");
+            assert_eq!(seen.env.kind, "req.deploy.override", "{raw:?}");
+            schemas.check("override.deploy.v1", &seen.body).unwrap();
+            assert_eq!(
+                seen.body,
+                json!({ "way": want_way, "item": { "id": "m-1" }, "reason": want_reason }),
+                "{raw:?}"
+            );
+        }
     }
 }
