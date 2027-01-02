@@ -1,0 +1,40 @@
+{
+  "env": {
+    "id": "stall-wait-overdue-late",
+    "kind": "evt.watcher.stall",
+    "v": 10,
+    "time": "20270102T120000Z",
+    "sender": "watcher",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "body": {
+    "kind": "wait_overdue",
+    "key": "wait:coordinator:task.demo.12",
+    "unit": "coordinator",
+    "item": {
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      }
+    },
+    "cause": "stale",
+    "on": "landing",
+    "says": "demo#12 waits for the lander to admit its pull request.",
+    "owed_by": {
+      "unit": {
+        "name": "lander",
+        "host": "host-a"
+      }
+    },
+    "since": "20270102T100000Z",
+    "until": "20270102T110000Z",
+    "way": "hgl-ai land override merge demo#40 --reason TEXT",
+    "limit": {
+      "name": "wait.grace",
+      "seconds": 300
+    }
+  }
+}
