@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use super::out::WINDOW;
+use super::out::ASK_WINDOW;
 use super::record::prefix;
 use crate::clock::Time;
 use crate::hub::nats::check_doc;
@@ -22,9 +22,10 @@ pub enum Effect {
         note: Draft,
     },
     /// A request. Its reply, or that none came by `until`, is a [`Cause::Answer`](super::Cause).
-    /// It is asked by [`Lane::wait`](super::Lane::wait). `until` is at most 23 hours away:
-    /// past a day the hub would take it, asked again after a stop, as another request. It
-    /// may have an id, for a state that names it: that of an earlier ask asks that again.
+    /// It is asked by [`Lane::wait`](super::Lane::wait). `until` is at most 5 minutes away:
+    /// an installed hub may keep a reply and know a repeated request for as little as 10
+    /// minutes (`reply_age_seconds`), past which an ask repeated after a stop would run again.
+    /// It may have an id, for a state that names it: that of an earlier ask asks that again.
     Ask {
         request: Draft,
         until: Time,
@@ -87,8 +88,8 @@ pub(super) fn checked(
             }
             Effect::Note { to, note } => own(hub, note, For::Seat(to))?,
             Effect::Ask { request, until } => {
-                if *until > hub.clock().now() + WINDOW {
-                    return invalid(format!("{} waits for more than 23 hours", request.kind));
+                if *until > hub.clock().now() + ASK_WINDOW {
+                    return invalid(format!("{} waits for more than 5 minutes", request.kind));
                 }
                 let id = named(hub, request, For::Unit(*until))?;
                 if !asked.insert(id.clone()) {
