@@ -209,12 +209,17 @@ mod tests {
             reply.expect("answered").body["value"].clone()
         }
 
-        /// The checks of health, each by its name and level.
-        async fn health(&self, running: &mut Running, id: &str) -> Vec<(String, String)> {
+        /// The full `health.v1` value of a health reply.
+        async fn health_value(&self, running: &mut Running, id: &str) -> Value {
             let place = self.ask("req.worker.health", id);
             running.wait(|s| s.settled.contains(&place)).await;
+            self.reply(id)
+        }
+
+        /// The checks of health, each by its name and level.
+        async fn health(&self, running: &mut Running, id: &str) -> Vec<(String, String)> {
             let text = |c: &Value, key: &str| c[key].as_str().unwrap().to_owned();
-            let health = self.reply(id);
+            let health = self.health_value(running, id).await;
             let checks = health["checks"].as_array().unwrap().iter();
             checks
                 .map(|c| (text(c, "name"), text(c, "level")))
@@ -437,5 +442,140 @@ mod tests {
         bench.write("[kit]\n");
         assert_eq!(standby.after(), (Duration::from_secs(DEFAULT), None));
         assert_eq!(standby.checks().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn default_unit_omits_health_standby_including_under_service_standby() {
+        let contracts = [crate::testing::data::contracts()];
+        let bench = Bench::new();
+
+        // Ordinary service with a default Unit omits `standby`.
+        let mut plain = Service::new("worker", "v1", Arc::new(bench.hub.connect("worker")))
+            .boot(bench.clock.now(), None)
+            .host_file(&bench.dir.path().join("host.toml"));
+        plain.notify = None;
+        let mut running = plain.start(Worker).await.unwrap();
+        let value = bench.health_value(&mut running, "plain").await;
+        assert!(value.get("standby").is_none(), "{value}");
+        assert_eq!(
+            crate::testing::contract::check(&contracts, "health.v1", &value),
+            Vec::<String>::new()
+        );
+        running.stop().await.unwrap();
+
+        // Service::standby with a default Unit also omits `standby` before and after opening.
+        let open = watch::Sender::new(false);
+        let mut running = bench.start(&open).await;
+        let before = bench.health_value(&mut running, "before").await;
+        assert!(before.get("standby").is_none(), "{before}");
+        assert!(
+            before["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "standby"),
+            "{before}"
+        );
+        assert_eq!(
+            crate::testing::contract::check(&contracts, "health.v1", &before),
+            Vec::<String>::new()
+        );
+        open.send_replace(true);
+        let after = bench.health_value(&mut running, "after").await;
+        assert!(after.get("standby").is_none(), "{after}");
+        assert_eq!(
+            crate::testing::contract::check(&contracts, "health.v1", &after),
+            Vec::<String>::new()
+        );
+        running.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unit_standby_reports_true_then_false_with_the_same_id() {
+        struct Handoff {
+            standby: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl Unit for Handoff {
+            fn standby(&self) -> Option<bool> {
+                Some(self.standby.load(Ordering::Acquire))
+            }
+        }
+
+        let contracts = [crate::testing::data::contracts()];
+        let bench = Bench::new();
+        let standby = Arc::new(AtomicBool::new(true));
+        let mut service = Service::new("worker", "v1", Arc::new(bench.hub.connect("worker")))
+            .boot(bench.clock.now(), None)
+            .host_file(&bench.dir.path().join("host.toml"));
+        service.notify = None;
+        let mut running = service
+            .start(Handoff {
+                standby: standby.clone(),
+            })
+            .await
+            .unwrap();
+
+        let before = bench.health_value(&mut running, "before").await;
+        assert_eq!(before["standby"], json!(true));
+        assert_eq!(
+            crate::testing::contract::check(&contracts, "health.v1", &before),
+            Vec::<String>::new()
+        );
+
+        standby.store(false, Ordering::Release);
+        let after = bench.health_value(&mut running, "after").await;
+        assert_eq!(after["standby"], json!(false));
+        assert_eq!(after["id"], before["id"]);
+        assert!(before["id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(
+            crate::testing::contract::check(&contracts, "health.v1", &after),
+            Vec::<String>::new()
+        );
+        running.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn health_reads_unit_standby_before_checks_begin() {
+        #[derive(Clone)]
+        struct TransitionDuringChecks {
+            standby: Arc<AtomicBool>,
+            began: Arc<tokio::sync::Notify>,
+            go: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl Unit for TransitionDuringChecks {
+            fn standby(&self) -> Option<bool> {
+                Some(self.standby.load(Ordering::Acquire))
+            }
+
+            async fn checks(&self, _: &Ctx) -> Vec<Check> {
+                self.began.notify_one();
+                self.go.notified().await;
+                Vec::new()
+            }
+        }
+
+        let bench = Bench::new();
+        let unit = TransitionDuringChecks {
+            standby: Arc::new(AtomicBool::new(true)),
+            began: Arc::new(tokio::sync::Notify::new()),
+            go: Arc::new(tokio::sync::Notify::new()),
+        };
+        let mut service = Service::new("worker", "v1", Arc::new(bench.hub.connect("worker")))
+            .boot(bench.clock.now(), None)
+            .host_file(&bench.dir.path().join("host.toml"));
+        service.notify = None;
+        let mut running = service.start(unit.clone()).await.unwrap();
+
+        let place = bench.ask("req.worker.health", "during");
+        unit.began.notified().await;
+        unit.standby.store(false, Ordering::Release);
+        unit.go.notify_one();
+        running.wait(|s| s.settled.contains(&place)).await;
+        assert_eq!(bench.reply("during")["standby"], json!(true));
+        running.stop().await.unwrap();
     }
 }

@@ -150,6 +150,13 @@ pub trait Unit: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Whether this process still has to take over from an older one of its unit on the same
+    /// host (`health.v1` `standby`). `None` leaves the field out, which is right for every
+    /// unit without same-host takeover, including one under [`Service::standby`].
+    fn standby(&self) -> Option<bool> {
+        None
+    }
+
     /// One message that the service consumes. It may come twice: key the work by its id.
     /// Given by an `unskip`, an effect that the hub applies late may land after another
     /// attempt took it over; the same keying covers it.
@@ -1801,8 +1808,9 @@ impl<U: Unit> Runner<U> {
         // Its `until` is a whole second, as the envelope carries it and its sender waits
         // to it: late once the clock is there, where the sender's wait ends.
         let late = expired || m.env.until.is_some_and(|t| t <= self.ctx.hub.clock().now());
-        // A standby asks its unit for nothing but its checks. Decided once, for what health
-        // says and for how it is answered: it may be opened while the unit is asked.
+        // A standby asks its unit for nothing but its health (`checks` and `standby`).
+        // Decided once, for what health says and for how it is answered: it may be opened
+        // while the unit is asked.
         let waits = self.standby.clone().filter(|s| !s.is_open());
         // The kit's own by their exact subject and major version.
         // An override is read at each version the unit provides; health at the kit's own.
@@ -1838,8 +1846,9 @@ impl<U: Unit> Runner<U> {
             "health" if late => Reply::refused(LATE),
             "health" => {
                 let all = m.body["handled"] == true;
+                let standby = self.unit.standby();
                 let checks = self.checks(waits.as_ref(), all).await;
-                Reply::value(self.up.health(&self.ctx.unit, &checks))
+                Reply::value(self.up.health(&self.ctx.unit, &checks, standby))
             }
             // Asked again it changes nothing, so nothing is kept of it.
             _ if read_only && late => self

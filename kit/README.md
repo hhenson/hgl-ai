@@ -713,6 +713,8 @@ health with the check `standby` and the unit's own, gives every other request ba
 hub, and opens no consumer of events. Then it takes work as any service, and stays open
 whatever `open` says later. Open it once `standby::post` says that this process has the post.
 Where `open` is true already as it starts, it is no standby but an ordinary service.
+`Service::standby` leaves the `health.v1` `standby` field out: only a unit that implements
+`Unit::standby` sets it, for same-host takeover.
 
 ```toml
 [kit]
@@ -724,7 +726,7 @@ return_after_s = 2   # when the hub gives a returned request again: the default;
 - The running service of a standby opens the events' consumer, once `open` is true. Where that
   fails, the service ends with the error: `Running::join` and the stops return it. Where
   `open` was true as it started, `start` opens the consumer and returns the error.
-- The unit is asked for its checks meanwhile, and for nothing else. A request that the kit
+- The unit is asked for its checks and `standby` meanwhile, and for nothing else. A request that the kit
   cannot read is acknowledged, as by any service.
 
 ## Stopped by SIGTERM

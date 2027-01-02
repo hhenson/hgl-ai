@@ -629,11 +629,15 @@ impl Alive {
 
 impl Up {
     /// `health.v1` of this process. It carries the `id` and `running_commit` given here,
-    /// so that a reader can tell which of two running processes answered.
-    pub fn health(&self, unit: &str, checks: &[Check]) -> Value {
+    /// so that a reader can tell which of two running processes answered, and `standby`
+    /// where the unit sets it.
+    pub fn health(&self, unit: &str, checks: &[Check], standby: Option<bool>) -> Value {
         let commit = self.running_commit.as_deref();
         let mut value = health_at(unit, &self.running_version, checks, commit);
         value["id"] = json!(self.id);
+        if let Some(standby) = standby {
+            value["standby"] = json!(standby);
+        }
         value
     }
 }
@@ -936,14 +940,33 @@ mod tests {
             pid: 1,
         };
         let checks = [Check::ok("messages", "none stuck")];
-        let value = up.health("sample", &checks);
+        let contracts = [crate::testing::data::contracts()];
+        let value = up.health("sample", &checks, None);
         assert_eq!(value["id"], "sample-1");
         assert_eq!(value["running_commit"], commit);
         assert_eq!(value["version"], "3.0.0");
         assert_eq!(value["checks"].as_array().unwrap().len(), 1);
+        assert!(value.get("standby").is_none());
+        assert_eq!(
+            crate::testing::contract::check(&contracts, "health.v1", &value),
+            Vec::<String>::new()
+        );
+        for standby in [true, false] {
+            let value = up.health("sample", &checks, Some(standby));
+            assert_eq!(value["id"], "sample-1");
+            assert_eq!(value["standby"], json!(standby));
+            assert_eq!(
+                crate::testing::contract::check(&contracts, "health.v1", &value),
+                Vec::<String>::new()
+            );
+        }
         // An unstamped build has none, as in its `up`.
         up.running_commit = None;
-        assert!(up.health("sample", &[]).get("running_commit").is_none());
+        assert!(
+            up.health("sample", &[], None)
+                .get("running_commit")
+                .is_none()
+        );
     }
 
     #[test]
