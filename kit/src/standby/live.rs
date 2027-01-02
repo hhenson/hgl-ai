@@ -23,6 +23,7 @@ const PROCESS: &str = "process.";
 /// More than any name of a process's file.
 const NAME_BYTES: u64 = 256;
 
+// new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
 fn dir(root: &Path) -> PathBuf {
     root.join("live")
 }
@@ -160,6 +161,7 @@ fn names(dir: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
+// new-copy: exception: hgl-ai#8860 leaves the builder's copy for its own adoption change.
 /// Whether a builder of another process has `root` too.
 pub fn shared(root: &Path) -> io::Result<bool> {
     let dir = dir(root);
