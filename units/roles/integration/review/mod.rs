@@ -933,3 +933,32 @@ fn a_new_version_of_a_file_is_shown_as_its_changes() {
     }
     assert!(!prompt.contains("line 10 of the schema"), "{prompt}");
 }
+
+/// The text of a deleted file is left out of a long diff only, and the reviewer is told.
+#[test]
+fn a_long_change_only_names_the_files_that_it_deletes() {
+    for (lines, named) in [(100, false), (4000, true)] {
+        let f = Fixture::reviewer();
+        let git = |args: &[&str]| f.git.run(&f.src, args).unwrap();
+        let main = fs::read_to_string(f.root.join("task-main")).unwrap();
+        git(&["checkout", "-q", "-b", "landing", &main]);
+        let text: String = (0..lines)
+            .map(|i| format!("line {i} of the old way\n"))
+            .collect();
+        fs::write(f.src.join("old"), text).unwrap();
+        git(&["add", "old"]);
+        git(&["commit", "-qm", "old"]);
+        git(&["push", "-q", "origin", "landing:main"]);
+        fs::write(f.root.join("task-main"), git(&["rev-parse", "HEAD"]).trim()).unwrap();
+        git(&["checkout", "-q", "q12-fix"]);
+        git(&["merge", "-q", "--no-edit", "landing"]);
+        git(&["rm", "-q", "old"]);
+        f.change("this change");
+        f.checked_review(&f.review("review", "clean"), "clean");
+        let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+        assert!(prompt.contains("deleted file mode"), "{prompt}");
+        assert_eq!(prompt.contains("is only named here"), named);
+        assert_eq!(prompt.contains("line 10 of the old way"), !named);
+        assert!(prompt.contains("this change"));
+    }
+}
