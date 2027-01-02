@@ -1,9 +1,10 @@
 //! `ci/v3-gate.sh` in fixture repositories, with the real program of this unit
 //! (hgl-ai#2438; the two file checks of hgl-ai#2382, moved from v2's
 //! `crates/ci/tests/structure/v3_gate.rs`). A stub `cargo` runs `hgl-ai-checks` for the
-//! script's `cargo run --manifest-path units/checks/Cargo.toml -- ARGS` and only logs the
-//! rest, so no fixture unit is compiled. Each case is a change on a branch of a fixture
-//! `main`; a rule must reject it by its name and the file, and a clean control passes.
+//! script's `cargo run --manifest-path units/checks/Cargo.toml -- ARGS` and emulates the
+//! recipe runner's build directory and only logs the rest, so no fixture unit is compiled.
+//! Each case is a change on a branch of a fixture `main`; a rule must reject it by its name
+//! and the file, and a clean control passes.
 //! Integration tier: it starts git, sh and the program.
 
 #![cfg(unix)]
@@ -23,7 +24,8 @@ use support::Fixture;
 const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
 /// What the script and git need.
 const TOOLS: &[&str] = &[
-    "sh", "git", "grep", "sed", "sort", "tr", "wc", "mktemp", "rm", "cat", "jq",
+    "sh", "git", "grep", "sed", "sort", "tr", "wc", "mktemp", "rm", "cat", "cmp", "cp", "mkdir",
+    "readlink", "ln", "mv", "tee", "awk", "head", "chmod", "jq",
 ];
 const SCHEMA: &str = "contracts/tree/evt.tree.changed.v1.schema.json";
 const OK_EXAMPLE: &str = "contracts/tree/evt.tree.changed.v1.examples/ok/one.json";
@@ -138,10 +140,10 @@ impl Gate {
         let stubs = gate.bin.path().join("stubs");
         fs::create_dir_all(&stubs).unwrap();
         // `cargo run ... --manifest-path units/checks/Cargo.toml -- ARGS` is the program;
-        // every other call is only logged.
+        // the recipe runner makes its build directory, and every other call is only logged.
         gate.stub(
             "cargo",
-            "case \"$*\" in\n*--manifest-path\\ units/checks/Cargo.toml\\ --\\ *)\nfor a; do shift; [ \"$a\" = -- ] && break; done\nexec \"$CHECKS\" \"$@\";;\nesac",
+            "case \"$*\" in\n*--manifest-path\\ units/checks/Cargo.toml\\ --\\ *)\nfor a; do shift; [ \"$a\" = -- ] && break; done\nexec \"$CHECKS\" \"$@\";;\n*--bin\\ v3-recipe\\ *)\nmkdir -p \"$HGL_AI_BUILD_DIR\";;\nesac",
         );
         for name in ["nats-server", "forgejo", "node", "npm"] {
             gate.stub(name, "");
