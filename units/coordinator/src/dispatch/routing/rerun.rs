@@ -304,14 +304,20 @@ impl Handling<'_> {
         if self.landing.followed(&task.repo) || j.row.held {
             // Kept in the row until the repository is served, or the owner has
             // answered.
-            return again::set(&RUN, hub, &task, trigger, None).await;
+            if again::set(&RUN, hub, &task, trigger, None).await? {
+                self.sync_wait(hub, &task).await?;
+            }
+            return Ok(());
         }
         for i in 0..j.row.reruns.len() {
             if let Some(later) = Box::pin(self.rerun(hub, j, rev, i, trigger)).await? {
                 pending.push(later);
             }
             if j.row.held {
-                return again::set(&RUN, hub, &task, trigger, None).await;
+                if again::set(&RUN, hub, &task, trigger, None).await? {
+                    self.sync_wait(hub, &task).await?;
+                }
+                return Ok(());
             }
         }
         // The request of a turn that ended busy waits here too (failed.rs).
@@ -322,7 +328,10 @@ impl Handling<'_> {
             crate::wake::not_run(hub, &task, pause.at, pause.why).await?;
             pending.push(Later::NotRun(pause.due));
         }
-        again::set_all(&RUN, hub, &task, trigger, &pending).await
+        if again::set_all(&RUN, hub, &task, trigger, &pending).await? {
+            self.sync_wait(hub, &task).await?;
+        }
+        Ok(())
     }
 
     /// Stop a superseded retry, or leave it pending until the seat catches up.

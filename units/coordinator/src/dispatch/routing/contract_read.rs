@@ -397,6 +397,10 @@ fn reader(row: &Row, c: &Candidate, rules: &Rules) -> Result<Seat, String> {
 }
 
 impl Read {
+    pub(in crate::dispatch) fn unanswered_order(&self) -> Option<&Order> {
+        (self.order.sent && self.done.is_none() && self.objection.is_none()).then_some(&self.order)
+    }
+
     fn new(order: Order) -> Self {
         Self {
             order,

@@ -1,12 +1,12 @@
-//! The nine seat commands and health. The kit writes every line and final result.
+//! The Codex half of the nine seat commands and health. The kit's adaptor frame owns
+//! dispatch, request validation and JSON output.
 
 use std::ffi::OsStr;
-use std::io::{self, BufRead, Write};
+use std::io::BufRead;
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::path::{Path, PathBuf};
 
-use anyhow::anyhow;
-use hgl_ai_kit::command::{self, Command, Ctx, Done, WithValue};
+use hgl_ai_kit::command::Ctx;
 use hgl_ai_kit::way::Check;
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, fstat, openat, statat};
 use rustix::io::Errno;
@@ -17,6 +17,7 @@ use crate::codex::session::{self, Ending, Level};
 use crate::codex::{Config, RUNTIME, UNIT, VARIABLE, login, run};
 
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
+use hgl_ai_kit::adaptor::frame::{LoginInput, NotInstalled, Refusal, Vendor, refuse, tags_ok};
 use hgl_ai_kit::adaptor::login::{
     LoginError, Logins, binding_dir, canonical_or_missing, plain_absolute,
 };
@@ -25,10 +26,6 @@ use hgl_ai_kit::adaptor::proc;
 /// The levels of a handover that this adaptor's own tests prove on the real CLI, each
 /// for a pair of models: none until #2450 probes them.
 pub const PROVEN: &[(&str, &str, &str)] = &[];
-
-pub const VERBS: &[&str] = &[
-    "describe", "login", "run", "usage", "export", "accepts", "import", "where", "forget",
-];
 
 #[derive(Default)]
 pub struct SeatCodex {
@@ -49,12 +46,9 @@ impl SeatCodex {
         }
     }
 
-    fn config(&self, ctx: &Ctx) -> anyhow::Result<Config> {
-        self.config_by(ctx, Config::load)
-    }
-
     fn config_by(
         &self,
+        host_file: Option<&Path>,
         ctx: &Ctx,
         load: impl FnOnce(&Path, &Ctx) -> anyhow::Result<Config>,
     ) -> anyhow::Result<Config> {
@@ -62,308 +56,121 @@ impl SeatCodex {
         if let Some(settings) = &self.stand_in {
             return Config::resolve(settings, ctx);
         }
-        let host = match &ctx.host_file {
-            Some(p) => p.clone(),
+        let host = match host_file {
+            Some(p) => p.to_path_buf(),
             None => hgl_ai_kit::settings::host_file_from(|k| ctx.env.get(OsStr::new(k)).cloned())?,
         };
         load(&host, ctx)
     }
 }
 
-impl Command for SeatCodex {
-    fn unit(&self) -> &str {
-        UNIT
+impl Vendor for SeatCodex {
+    const RUNTIME: &'static str = RUNTIME;
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+    const PROVEN: &[(&str, &str, &str)] = PROVEN;
+    type Config = Config;
+    type Args = run::Args;
+    type Ready = run::Ready;
+
+    fn load(&self, host_file: Option<&Path>, ctx: &Ctx) -> anyhow::Result<Self::Config> {
+        self.config_by(host_file, ctx, Config::load)
     }
 
-    fn version(&self) -> &str {
-        env!("CARGO_PKG_VERSION")
+    fn look(&self, host_file: Option<&Path>, ctx: &Ctx) -> anyhow::Result<Self::Config> {
+        self.config_by(host_file, ctx, Config::look)
     }
 
-    fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        checks(self.config_by(ctx, Config::look))
-    }
-
-    fn words(&self, id: &str) -> Vec<String> {
-        id.strip_prefix("cmd.seat.")
-            .and_then(|s| s.strip_suffix(".v1"))
-            .filter(|verb| VERBS.contains(verb))
-            .map(String::from)
-            .into_iter()
-            .collect()
-    }
-
-    fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
-        self.run_with_io(ctx, &mut io::empty(), &mut io::sink())
-    }
-
-    fn run_with_io(
-        &self,
-        ctx: &Ctx,
-        stdin: &mut dyn BufRead,
-        out: &mut dyn Write,
-    ) -> anyhow::Result<Done> {
-        let verb = ctx.args.first().map(String::as_str);
-        if verb == Some("run") {
-            return self.turn(ctx, stdin, out);
+    fn version(&self, cfg: &Self::Config) -> Result<String, NotInstalled> {
+        match runtime(crate::codex::version(cfg)) {
+            Ok(result) => result,
+            Err(e) => Err(NotInstalled {
+                not_installed: false,
+                why: format!("the runtime: {e}"),
+            }),
         }
-        usage(ctx).map_err(|why| invalid(verb, why))?;
-        let req = ctx.request.as_ref().unwrap_or(&Value::Null);
-        let cfg = self.config(ctx)?;
-        let value = match verb {
-            Some("login") => self.sign_in(&cfg, req, out)?,
-            Some("describe") => describe(&cfg)?,
-            Some("usage") => match usage_account(&ctx.args[1..]) {
-                Some(account) => usage_of(&cfg, account)?,
-                None => return Err(refuse(None, USAGE_USAGE)),
-            },
-            Some("export") => export(&cfg, req)?,
-            Some("accepts") => accepts(req)?,
-            Some("import") => import(&cfg, req)?,
-            Some("where") => where_(&cfg, req)?,
-            Some("forget") => forget(&cfg, req)?,
-            _ => return Err(invalid(verb, "no command".into())),
-        };
-        Ok(done(value))
     }
-}
 
-fn done(value: Value) -> Done {
-    let text = value.to_string();
-    Done::new(value, text)
-}
-
-/// Run and usage have no exit 2. A run always returns its final result.
-pub(crate) fn invalid(verb: Option<&str>, why: String) -> anyhow::Error {
-    match verb {
-        Some("run") => cannot_start(format!("{why}\n{}", run::USAGE)),
-        Some("usage") => refuse(None, why),
-        _ => command::Usage(format!("{why}\nusage: {UNIT} {}|health", VERBS.join("|"))).into(),
+    fn parse_run(&self, args: &[String]) -> Result<Self::Args, String> {
+        run::Args::parse(args).map_err(|e| e.0)
     }
-}
 
-fn cannot_start(why: String) -> anyhow::Error {
-    let mut value = run::cannot_start(&why);
-    // run.v1 bounds error, while ended.why and stderr keep the full diagnostic.
-    value["error"] = why.chars().take(500).collect::<String>().into();
-    WithValue::new(anyhow!(why), value).into()
-}
+    fn check_run(&self, cfg: &Self::Config, args: Self::Args) -> Result<Self::Ready, String> {
+        run::check(cfg, &args)
+    }
 
-impl SeatCodex {
+    fn prompt(
+        &self,
+        cfg: &Self::Config,
+        _ready: &Self::Ready,
+        input: &mut dyn BufRead,
+    ) -> Result<Vec<u8>, String> {
+        run::read_prompt(input, cfg.max_prompt, cfg.max_prompt_chars)
+    }
+
     fn turn(
         &self,
-        ctx: &Ctx,
-        stdin: &mut dyn BufRead,
-        out: &mut dyn Write,
-    ) -> anyhow::Result<Done> {
-        if ctx.request.is_some() {
-            return Err(invalid(Some("run"), "run takes no request".into()));
-        }
-        let args = run::Args::parse(&ctx.args[1..]).map_err(|e| invalid(Some("run"), e.0))?;
-        let cfg = self
-            .config(ctx)
-            .map_err(|e| cannot_start(format!("{e:#}")))?;
-        let ready = run::check(&cfg, &args).map_err(cannot_start)?;
-        let prompt =
-            run::read_prompt(stdin, cfg.max_prompt, cfg.max_prompt_chars).map_err(cannot_start)?;
-
-        // Finish the run and reap its process tree even after a reader goes away.
-        let mut written = Ok(());
-        let (success, value) = runtime(run::run(&cfg, &ready, &prompt, |v| {
-            if written.is_ok() {
-                written = command::write_line(out, v);
+        cfg: &Self::Config,
+        ready: &Self::Ready,
+        prompt: &[u8],
+        line: &mut dyn FnMut(&Value),
+    ) -> (bool, Value) {
+        match runtime(run::run(cfg, ready, prompt, line)) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                let why = format!("the runtime: {e}");
+                let mut value = run::cannot_start(&why);
+                value["error"] = why.chars().take(500).collect::<String>().into();
+                (false, value)
             }
-        }))
-        .map_err(|e| cannot_start(format!("the runtime: {e}")))?;
-        written?;
-        if success {
-            Ok(done(value))
-        } else {
-            let why = value["error"].as_str().unwrap_or("run failed");
-            Err(WithValue::new(anyhow!("{why}"), value).into())
         }
     }
 
-    fn sign_in(&self, cfg: &Config, req: &Value, out: &mut dyn Write) -> anyhow::Result<Value> {
-        let account = str_of(req, "account");
-        let by = str_of(req, "by");
-        let mut written = Ok(());
-        let shown = |v: &Value| written = command::write_line(out, v);
-        let signed = runtime(async {
+    fn sign_in(
+        &self,
+        cfg: &Self::Config,
+        account: &str,
+        by: &str,
+        _input: &LoginInput,
+        line: &mut dyn FnMut(&Value),
+    ) -> Result<Value, Refusal> {
+        runtime(async {
             let give_up = login::deadline(cfg);
-            login::login(cfg, account, by, give_up, shown).await
-        })?;
-        written?;
-        signed.map_err(|f| refuse(f.code, f.error))
+            login::login(cfg, account, by, give_up, line).await
+        })
+        .map_err(|e| Refusal {
+            code: None,
+            error: format!("the runtime: {e}"),
+        })?
     }
-}
 
-/// A refusal with its value: `{error, code?}`.
-fn refuse(code: Option<&str>, error: impl Into<String>) -> anyhow::Error {
-    let error = error.into();
-    let mut v = json!({ "error": error });
-    if let Some(c) = code {
-        v["code"] = c.into();
+    fn usage(&self, cfg: &Self::Config, account: &str) -> anyhow::Result<Value> {
+        usage_of(cfg, account)
     }
-    WithValue::new(anyhow!(error), v).into()
-}
 
-const USAGE_USAGE: &str = "usage: seat-codex usage --account NAME --json";
+    fn export(&self, cfg: &Self::Config, req: &Value) -> anyhow::Result<Value> {
+        export(cfg, req)
+    }
 
-/// The account of `usage --account NAME` (or `--account=NAME`), and nothing else.
-pub fn usage_account(rest: &[String]) -> Option<&str> {
-    let account = match rest {
-        [flag, account] if flag == "--account" => account.as_str(),
-        [one] => one.strip_prefix("--account=")?,
-        _ => return None,
-    };
-    account_ok(account).then_some(account)
-}
+    fn import(&self, cfg: &Self::Config, req: &Value) -> anyhow::Result<Value> {
+        import(cfg, req)
+    }
 
-/// Whether the arguments and the request are this command's; `Err` is a usage error.
-pub fn usage(ctx: &Ctx) -> Result<(), String> {
-    let verb = ctx.args.first().map(String::as_str).unwrap_or("");
-    let rest = &ctx.args[ctx.args.len().min(1)..];
-    let needs_request = matches!(
-        verb,
-        "login" | "export" | "accepts" | "import" | "where" | "forget"
-    );
-    match verb {
-        "describe" | "health" => {
-            if !rest.is_empty() || ctx.request.is_some() {
-                return Err(format!("{verb} takes --json alone"));
-            }
-            return Ok(());
-        }
-        "usage" => {
-            if ctx.request.is_some() {
-                return Err("usage takes --account NAME, not a request".into());
-            }
-            return match usage_account(rest) {
-                Some(_) => Ok(()),
-                None => Err(USAGE_USAGE.into()),
-            };
-        }
-        _ if needs_request => {}
-        _ => return Err(format!("not a command: {verb}")),
+    fn place(&self, cfg: &Self::Config, account: &str, binding: &Binding) -> anyhow::Result<Value> {
+        where_(cfg, account, binding)
     }
-    if !rest.is_empty() {
-        return Err(format!(
-            "{verb} takes --request FILE --json: {}",
-            rest.join(" ")
-        ));
-    }
-    let req = ctx
-        .request
-        .as_ref()
-        .ok_or_else(|| format!("{verb} needs --request FILE"))?;
-    if !req.is_object() {
-        return Err("the request is not an object".into());
-    }
-    let text = |k: &str| req.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
-    let account = || {
-        text("account")
-            .filter(|a| account_ok(a))
-            .map(|_| ())
-            .ok_or("the request names no account".to_string())
-    };
-    let binding = || {
-        let b = req.get("binding").ok_or("the request names no binding")?;
-        if b.get("seat").is_some_and(Value::is_object) && b.get("number").is_some_and(Value::is_u64)
-        {
-            Ok(())
-        } else {
-            Err("the request's binding is not a seat and a number".to_string())
-        }
-    };
-    let tags = || {
-        let t = req.get("tags").ok_or("the request has no tags")?;
-        let all = ["runtime", "runtime_version", "model", "account"]
-            .iter()
-            .all(|k| {
-                t.get(k)
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-            });
-        if all {
-            Ok(())
-        } else {
-            Err("the tags need runtime, runtime_version, model and account".to_string())
-        }
-    };
-    let need = |k: &str| {
-        text(k)
-            .map(|_| ())
-            .ok_or_else(|| format!("the request has no {k}"))
-    };
-    match verb {
-        "login" => login::request(req).map(|_| ()),
-        "export" => {
-            account()?;
-            binding()?;
-            need("session")?;
-            need("out")
-        }
-        "accepts" => {
-            account()?;
-            tags()?;
-            need("model")
-        }
-        "import" => {
-            account()?;
-            binding()?;
-            tags()?;
-            need("in")?;
-            // `model` may be left out (the tags' model); one that is there is a string.
-            if req.get("model").is_some_and(|m| !m.is_string()) {
-                return Err("the request's model is not a model's name".into());
-            }
-            match text("level") {
-                Some("full" | "replay") => Ok(()),
-                _ => Err("the request's level is not full or replay".into()),
-            }
-        }
-        _ => {
-            account()?;
-            binding()
-        }
-    }
-}
 
-/// The capability data, whole (item 14 of the #2416 ruling): a login directory that is
-/// available names its variable, and each proven level its pair of models.
-pub fn describe_value(
-    version: Option<&str>,
-    login_dir: bool,
-    proven: &[(&str, &str, &str)],
-) -> Value {
-    let login_dir = if login_dir {
-        json!({"available": true, "how": "env", "name": VARIABLE})
-    } else {
-        json!({"available": false})
-    };
-    let proven: Vec<Value> = proven
-        .iter()
-        .map(|(level, from, to)| json!({"level": level, "from": from, "to": to}))
-        .collect();
-    let mut v = json!({
-        "runtime": RUNTIME,
-        "login_dir": login_dir,
-        "proven": proven,
-        "fork": false,
-    });
-    if let Some(version) = version {
-        v["version"] = version.into();
+    fn forget(
+        &self,
+        cfg: &Self::Config,
+        account: &str,
+        binding: &Binding,
+    ) -> anyhow::Result<Value> {
+        forget(cfg, account, binding)
     }
-    v
-}
 
-fn describe(cfg: &Config) -> anyhow::Result<Value> {
-    let version = runtime(async { crate::codex::version(cfg).await })?;
-    let version = version.map_err(|e| {
-        // `not-installed` only where it is so; any other failure has no code.
-        refuse(e.not_installed.then_some("not-installed"), e.why)
-    })?;
-    Ok(describe_value(Some(&version), cfg.login_dir, PROVEN))
+    fn checks(&self, cfg: anyhow::Result<Self::Config>) -> Vec<Check> {
+        checks(cfg)
+    }
 }
 
 fn runtime<T>(f: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
@@ -374,7 +181,7 @@ fn runtime<T>(f: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
 }
 
 /// The login of `account`, checked; a missing one has `missing`'s code.
-fn login_of(cfg: &Config, account: &str, missing: Option<&str>) -> anyhow::Result<PathBuf> {
+fn login_of(cfg: &Config, account: &str, missing: Option<&'static str>) -> anyhow::Result<PathBuf> {
     cfg.logins.checked(account).map_err(|e| match e {
         LoginError::Missing(_) => refuse(missing, format!("no login for the account {account}")),
         e => refuse(None, format!("the login of {account}: {e}")),
@@ -458,44 +265,6 @@ fn export(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     }))
 }
 
-/// The tags of a bundle as the contracts allow them; `Err` says what is wrong.
-fn tags_ok(t: &Value) -> Result<(), String> {
-    let runtime = t["runtime"].as_str().unwrap_or_default();
-    if !matches!(runtime, "claude" | "codex" | "agy" | "kimi") {
-        return Err(format!("the tags' runtime {runtime} is not one"));
-    }
-    if !model_ok(t["model"].as_str().unwrap_or_default()) {
-        return Err("the tags' model is not a model's name".into());
-    }
-    if !account_ok(t["account"].as_str().unwrap_or_default()) {
-        return Err("the tags' account is not an account's name".into());
-    }
-    Ok(())
-}
-
-/// `task-only` alone, until #2450's probes prove `full` or `replay` on the real CLI;
-/// the bridge never tries a level that is not named.
-fn accepts(req: &Value) -> anyhow::Result<Value> {
-    tags_ok(&req["tags"]).map_err(|e| refuse(Some("bad-tags"), e))?;
-    let model = str_of(req, "model");
-    if !model_ok(model) {
-        return Err(refuse(Some("bad-tags"), "the model is not a model's name"));
-    }
-    let mut levels: Vec<&str> = PROVEN
-        .iter()
-        .filter(|(level, from, to)| {
-            req["tags"]["runtime"] == RUNTIME
-                && req["tags"]["model"] == *from
-                && model == *to
-                && matches!(*level, "full" | "replay")
-        })
-        .map(|(level, _, _)| *level)
-        .collect();
-    levels.dedup();
-    levels.push("task-only");
-    Ok(json!({ "levels": levels }))
-}
-
 fn import(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let tags = &req["tags"];
     tags_ok(tags).map_err(|e| refuse(Some("not-accepted"), e))?;
@@ -536,33 +305,37 @@ fn import(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
 }
 
 /// The binding's directory, made ready: cap is given it before the run.
-fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
-    let b = binding_of(req)?;
-    let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
-    let dir = session::prepare(&login, &b)
+/// Codex keeps a private copy of `auth.json` inside `dir`, so a confined run needs no
+/// extra files outside `dir`.
+fn where_(cfg: &Config, account: &str, b: &Binding) -> anyhow::Result<Value> {
+    let login = login_of(cfg, account, Some("no-login"))?;
+    let dir = session::prepare(&login, b)
         .map_err(|e| refuse(None, format!("the binding's directory: {e}")))?;
-    debug_assert_eq!(dir, binding_dir(&login, &b));
+    debug_assert_eq!(dir, binding_dir(&login, b));
     if let Err(e) = auth::retry_pending(&login) {
         tracing::warn!("retrying pending binding credentials: {e}");
     }
     expire(cfg, &login, chrono::Utc::now());
-    Ok(json!({ "dir": dir.to_string_lossy() }))
+    Ok(json!({
+        "dir": dir.to_string_lossy(),
+        "login_files": [],
+    }))
 }
 
-fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
-    forget_at(cfg, req, chrono::Utc::now)
+fn forget(cfg: &Config, account: &str, b: &Binding) -> anyhow::Result<Value> {
+    forget_at(cfg, account, b, chrono::Utc::now)
 }
 
 fn forget_at(
     cfg: &Config,
-    req: &Value,
+    account: &str,
+    b: &Binding,
     clock: impl Fn() -> chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<Value> {
-    let b = binding_of(req)?;
-    let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
+    let login = login_of(cfg, account, Some("no-login"))?;
     let keep = &cfg.keep_transcripts;
     let kept = keep.unsure.is_some() || keep.time != Some(std::time::Duration::ZERO);
-    let forgotten = session::forget(&login, &b, kept, clock())
+    let forgotten = session::forget(&login, b, kept, clock())
         .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
     if let Err(e) = auth::retry_pending(&login) {
         tracing::warn!("retrying pending binding credentials: {e}");
@@ -990,14 +763,34 @@ fn ending_checks(dir: BorrowedFd<'_>, account: &str, uid: u32, out: &mut Vec<Che
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::adaptor::frame::{self, Frame};
+    use hgl_ai_kit::command::{Command as _, WithValue};
 
-    fn ctx(args: &[&str], request: Option<Value>) -> Ctx {
+    fn ctx(args: &[&str], request: Option<Value>, host_file: Option<PathBuf>) -> Ctx {
         Ctx {
             json: true,
             args: args.iter().map(|s| s.to_string()).collect(),
             request,
+            host_file,
             ..Ctx::default()
         }
+    }
+
+    fn call(args: &[&str], input: &[u8]) -> (i32, Vec<Value>, String) {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = frame::main::<SeatCodex>(
+            &args,
+            Box::new(std::io::Cursor::new(input.to_vec())),
+            &mut out,
+            &mut err,
+        );
+        let lines = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        (code, lines, String::from_utf8(err).unwrap())
     }
 
     fn binding(seat: Value) -> Value {
@@ -1006,6 +799,10 @@ mod tests {
 
     fn worker() -> Value {
         binding(json!({"kind": "worker", "role": "impl", "repo": "demo", "issue": 12}))
+    }
+
+    fn worker_binding() -> Binding {
+        Binding::from_value(&worker()).unwrap()
     }
 
     fn cfg(root: &Path) -> Config {
@@ -1026,82 +823,54 @@ mod tests {
     }
 
     #[test]
-    fn usage_errors_are_found_before_the_command_runs() {
-        assert!(usage(&ctx(&["describe"], None)).is_ok());
-        assert!(usage(&ctx(&["describe", "--bogus"], None)).is_err());
-        assert!(usage(&ctx(&["forget", "--bogus"], None)).is_err());
-        assert!(usage(&ctx(&["usage", "--account", "codex-a"], None)).is_ok());
-        assert!(usage(&ctx(&["usage", "--account=codex-a"], None)).is_ok());
-        assert!(usage(&ctx(&["usage", "--account=../a"], None)).is_err());
-        assert!(usage(&ctx(&["usage", "--account", "../a"], None)).is_err());
-        assert!(usage(&ctx(&["usage"], None)).is_err());
-        assert!(usage(&ctx(&["nope"], None)).is_err());
-        let req = json!({"account": "codex-a", "binding": worker()});
-        assert!(usage(&ctx(&["where"], Some(req.clone()))).is_ok());
-        assert!(usage(&ctx(&["where"], None)).is_err());
-        assert!(usage(&ctx(&["where"], Some(json!({"account": "codex-a"})))).is_err());
+    fn frame_wires_seat_codex_for_run_login_accepts_and_where() {
+        let d = tempfile::tempdir().unwrap();
+        let host = d.path().join("host.toml");
+        std::fs::write(
+            &host,
+            format!(
+                "[seat-codex]\nlogins = \"{}\"\nprogram = \"{}\"\n",
+                d.path().join("logins").display(),
+                d.path().join("no-codex").display()
+            ),
+        )
+        .unwrap();
+        let host_s = host.to_str().unwrap();
+
+        let (code, lines, _) = call(&["--host-file", host_s, "run", "--model", "m"], b"prompt");
+        assert_eq!((code, lines.len()), (1, 1));
+        assert_eq!(lines[0]["ended"]["kind"], "cannot-start");
         assert!(
-            usage(&ctx(&["export"], Some(req))).is_err(),
-            "no session or out"
+            lines[0]["ended"]["why"]
+                .as_str()
+                .unwrap()
+                .contains("--account")
         );
+
+        let req = d.path().join("login.json");
+        std::fs::write(&req, r#"{"account":"codex-a","by":"pasted"}"#).unwrap();
+        let (code, lines, _) = call(
+            &[
+                "login",
+                "--request",
+                req.to_str().unwrap(),
+                "--host-file",
+                host_s,
+            ],
+            b"",
+        );
+        assert_eq!(
+            (code, lines[0]["code"].clone()),
+            (1, json!("not-available"))
+        );
+
         let tags = json!({"runtime": "codex", "runtime_version": "0.172.0",
                           "model": "gpt-5", "account": "codex-a"});
-        let imp = json!({"account": "codex-b", "binding": worker(), "level": "task-only",
-                         "in": "b", "tags": tags});
-        assert!(
-            usage(&ctx(&["import"], Some(imp))).is_err(),
-            "task-only needs no import"
-        );
-        let imp = json!({"account": "codex-b", "binding": worker(), "level": "replay",
-                         "in": "b", "tags": tags, "model": 123});
-        assert!(
-            usage(&ctx(&["import"], Some(imp))).is_err(),
-            "a model that is no string"
-        );
-        // Review r26 4: the kit's Command alone, with too few arguments, refuses.
-        let e = SeatCodex::default()
-            .run(&ctx(&["usage"], None))
-            .unwrap_err();
-        assert!(e.to_string().contains("usage"), "{e}");
-    }
-
-    /// Item 14 of the #2416 ruling: an available isolation names its variable, and a
-    /// proven level its pair of models.
-    #[test]
-    fn describe_gives_the_capability_data_whole() {
-        let v = describe_value(Some("0.172.0"), true, &[("replay", "gpt-5", "gpt-5-mini")]);
-        assert_eq!(
-            v,
-            json!({
-                "runtime": "codex",
-                "version": "0.172.0",
-                "login_dir": {"available": true, "how": "env", "name": "CODEX_HOME"},
-                "proven": [{"level": "replay", "from": "gpt-5", "to": "gpt-5-mini"}],
-                "fork": false,
-            })
-        );
-        let none = describe_value(None, false, PROVEN);
-        assert_eq!(none["login_dir"], json!({"available": false}));
-        assert_eq!(none["proven"], json!([]));
-        for p in PROVEN {
-            assert!(!p.1.is_empty() && !p.2.is_empty());
-        }
-        assert_eq!(
-            describe_value(None, crate::codex::LOGIN_DIR, PROVEN)["login_dir"]["available"],
-            true
-        );
-    }
-
-    #[test]
-    fn accepts_names_task_only_alone_until_a_level_is_proven() {
-        let tags = json!({"runtime": "codex", "runtime_version": "0.172.0",
-                          "model": "gpt-5", "account": "codex-a"});
-        let req = json!({"tags": tags, "account": "codex-b", "model": "gpt-5"});
-        assert_eq!(accepts(&req).unwrap(), json!({"levels": ["task-only"]}));
-        let bad = json!({"tags": {"runtime": "other", "runtime_version": "1",
-                                  "model": "m", "account": "a"},
-                         "account": "codex-b", "model": "m"});
-        assert_eq!(code(&accepts(&bad).unwrap_err()), "bad-tags");
+        let accepts_req = json!({"tags": tags, "account": "codex-b", "model": "gpt-5"});
+        let done = Frame::<SeatCodex>::default()
+            .run(&ctx(&["accepts"], Some(accepts_req), Some(host.clone())))
+            .unwrap();
+        assert_eq!(done.value, json!({"levels": ["task-only"]}));
     }
 
     /// #4801: where and forget refuse a control seat that has a repo and an issue (that is
@@ -1111,29 +880,44 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let cfg = cfg(d.path());
         cfg.logins.create("codex-a").unwrap();
+        let host = d.path().join("host.toml");
+        std::fs::write(
+            &host,
+            format!(
+                "[seat-codex]\nlogins = \"{}\"\nprogram = \"/nonexistent/codex\"\n",
+                d.path().join("logins").display()
+            ),
+        )
+        .unwrap();
         let control = json!({"account": "codex-a",
                              "binding": binding(json!({"kind": "control", "name": "triage",
                                                        "repo": "demo", "issue": 12}))});
-        for f in [where_, forget] {
-            let e = f(&cfg, &control).unwrap_err();
+        for verb in ["where", "forget"] {
+            let e = Frame::<SeatCodex>::default()
+                .run(&ctx(&[verb], Some(control.clone()), Some(host.clone())))
+                .unwrap_err();
             let v = &e.downcast_ref::<WithValue>().unwrap().value;
             assert!(
                 v["error"].as_str().unwrap().contains("a control seat"),
                 "{v}"
             );
         }
-        let ok = json!({"account": "codex-a", "binding": worker()});
-        let dir = where_(&cfg, &ok).unwrap()["dir"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let b = worker_binding();
+        let placed = where_(&cfg, "codex-a", &b).unwrap();
+        let dir = placed["dir"].as_str().unwrap().to_string();
         assert!(Path::new(&dir).is_dir());
         assert!(dir.ends_with("sessions/worker.impl.demo.12.2"), "{dir}");
-        assert_eq!(forget(&cfg, &ok).unwrap(), json!({"forgotten": true}));
-        assert_eq!(forget(&cfg, &ok).unwrap(), json!({"forgotten": false}));
-        let missing = json!({"account": "codex-b", "binding": worker()});
-        assert_eq!(code(&where_(&cfg, &missing).unwrap_err()), "no-login");
-        assert_eq!(code(&forget(&cfg, &missing).unwrap_err()), "no-login");
+        assert_eq!(placed["login_files"], json!([]));
+        assert_eq!(
+            forget(&cfg, "codex-a", &b).unwrap(),
+            json!({"forgotten": true})
+        );
+        assert_eq!(
+            forget(&cfg, "codex-a", &b).unwrap(),
+            json!({"forgotten": false})
+        );
+        assert_eq!(code(&where_(&cfg, "codex-b", &b).unwrap_err()), "no-login");
+        assert_eq!(code(&forget(&cfg, "codex-b", &b).unwrap_err()), "no-login");
     }
 
     #[test]
@@ -1164,12 +948,11 @@ mod tests {
         let last = root.join(".keep_transcripts");
         std::fs::create_dir(&last).unwrap();
         let unkept = load();
-        let b = Binding::from_value(&worker()).unwrap();
+        let b = worker_binding();
         let rollout = include_bytes!("../fixtures/codex-rollout.jsonl");
         session::import(&login, &b, rollout, Level::Full, "m", "1", "m").unwrap();
-        let req = json!({"account": "codex-a", "binding": worker()});
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z").unwrap();
-        let done = forget_at(&unkept, &req, || now.into()).unwrap();
+        let done = forget_at(&unkept, "codex-a", &b, || now.into()).unwrap();
         assert_eq!(done, json!({"forgotten": true}));
         let ended = login.join("sessions/.ended");
         let kept = ended.read_dir().unwrap().next().unwrap().unwrap().path();
@@ -1198,8 +981,8 @@ mod tests {
         // The default of 14 days is up at the second reading.
         let left = std::cell::Cell::new(1);
         let clock = || (end - chrono::Duration::seconds(left.replace(0))).into();
-        let req = json!({"account": "codex-a", "binding": worker()});
-        forget_at(&cfg, &req, clock).unwrap();
+        let b = worker_binding();
+        forget_at(&cfg, "codex-a", &b, clock).unwrap();
         assert!(!old.exists());
     }
 
@@ -1273,7 +1056,10 @@ mod tests {
             let got = transcripts();
             assert_eq!(got.level, CheckLevel::Warn, "{name}");
             assert!(got.detail.contains("no transcript is deleted"), "{got:?}");
-            assert!(got.detail.contains(name), "{got:?}");
+            assert!(
+                got.detail.contains("keep_transcripts cannot be kept"),
+                "{got:?}"
+            );
             let loaded = Config::load(&host, &Ctx::default()).unwrap();
             assert!(loaded.keep_transcripts.unsure.is_some(), "{name}");
             std::fs::remove_dir(&taken).unwrap();
@@ -1579,7 +1365,7 @@ mod tests {
 
         // Defaults: reported in `settings` with no writes.
         write("");
-        let got = SeatCodex::default().checks(&ctx);
+        let got = Frame::<SeatCodex>::default().checks(&ctx);
         assert!(!any_fail(&got), "{got:?}");
         let settings = find_check(&got, "settings");
         assert_eq!(settings.level, CheckLevel::Ok);
@@ -1590,12 +1376,12 @@ mod tests {
 
         // Bad/zero values before any persisted value warn with defaults and write nothing.
         write("usage_timeout = \"0s\"\nlogin_timeout = \"soon\"");
-        let got = SeatCodex::default().checks(&ctx);
+        let got = Frame::<SeatCodex>::default().checks(&ctx);
         assert!(!any_fail(&got), "{got:?}");
         let settings = find_check(&got, "settings");
         assert_eq!(settings.level, CheckLevel::Warn);
         for part in [
-            "usage_timeout: must be greater than 0s",
+            "usage_timeout: not a positive duration",
             "login_timeout: not a duration",
             "In force: usage_timeout 120s, login_timeout 900s, cleanup_timeout 5s, drain_timeout 2s",
         ] {
@@ -1613,7 +1399,7 @@ login_timeout = "10m"
 cleanup_timeout = "9s"
 drain_timeout = "4s""#;
         write(valid);
-        let got = SeatCodex::default().checks(&ctx);
+        let got = Frame::<SeatCodex>::default().checks(&ctx);
         let settings = find_check(&got, "settings");
         assert_eq!(settings.level, CheckLevel::Ok);
         let expected =
@@ -1633,14 +1419,14 @@ login_timeout = "0s"
 cleanup_timeout = "0s"
 drain_timeout = "soon""#;
         write(bad);
-        let got = SeatCodex::default().checks(&ctx);
+        let got = Frame::<SeatCodex>::default().checks(&ctx);
         assert!(!any_fail(&got), "{got:?}");
         let settings = find_check(&got, "settings");
         assert_eq!(settings.level, CheckLevel::Warn);
         for part in [
             "usage_timeout: not a duration",
-            "login_timeout: must be greater than 0s",
-            "cleanup_timeout: must be greater than 0s",
+            "login_timeout: not a positive duration",
+            "cleanup_timeout: not a positive duration",
             "drain_timeout: not a duration",
             "In force: usage_timeout 45s, login_timeout 600s, cleanup_timeout 9s, drain_timeout 4s",
         ] {

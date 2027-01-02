@@ -276,6 +276,7 @@ impl Host {
             json!({"account": account, "binding": binding(number)}),
         );
         assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(out.result()["login_files"], json!([]), "{}", out.stdout);
         PathBuf::from(out.result()["dir"].as_str().unwrap())
     }
 }
@@ -1155,8 +1156,8 @@ drain_timeout = "soon""#;
     assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
     for part in [
         "usage_timeout: not a duration",
-        "login_timeout: must be greater than 0s",
-        "cleanup_timeout: must be greater than 0s",
+        "login_timeout: not a positive duration",
+        "cleanup_timeout: not a positive duration",
         "drain_timeout: not a duration",
         timeouts,
     ] {

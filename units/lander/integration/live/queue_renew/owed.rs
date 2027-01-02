@@ -2,8 +2,8 @@
 //! its revision. What is owed takes another name.
 use super::*;
 use hgl_ai_kit::{
-    Deliveries, Doc, EventStep, HubError, Place, Seat,
-    hub::{self, Revision, Revisions, SendReceipt, StreamState},
+    Doc, EventStep, HubError, Place,
+    hub::{self, Revision, Revisions, StreamState},
 };
 
 pub(super) const SPARE: &str = "doc.lander.owed.demo.land-34.1";
@@ -21,7 +21,8 @@ enum Interruption {
 
 struct Interrupted(Arc<dyn Hub>, Interruption);
 
-crate::forward::forward_hub! {
+use crate::forward::forward_hub;
+forward_hub! {
     Interrupted,
     async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
         self.0.fetch(id).await
@@ -453,7 +454,7 @@ async fn an_outcome_that_does_not_read_hides_no_landing() -> Result<()> {
 #[tokio::test]
 async fn interrupted_forwards_answer_once_and_doc_keys_from() -> Result<()> {
     struct Paged(Arc<dyn Hub>);
-    crate::forward::forward_hub! {
+    forward_hub! {
         Paged,
         async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
             self.0.fetch(id).await
