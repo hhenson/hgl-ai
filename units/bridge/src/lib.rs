@@ -28,6 +28,7 @@ mod lock;
 mod logins;
 mod nofile;
 mod note_send;
+mod offer;
 mod outage;
 mod owner_ways;
 mod passed;
@@ -679,6 +680,8 @@ struct RunState {
     configured_volumes: u32,
     limits: tuning::Limits,
     sweep: tuning::Sweep,
+    hosts: kit::fleet::Hosts,
+    offer: offer::State,
     holds: Vec<Hold>,
     /// Where the coordinator says that the standing roles serve.
     places: place::Places,
@@ -1064,6 +1067,7 @@ impl Bridge {
         {
             seat.failed(bus, error).await?;
         }
+        self.update_offer();
         Ok(())
     }
 

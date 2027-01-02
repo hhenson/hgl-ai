@@ -542,5 +542,6 @@ impl Bridge {
         let bound = self.bound.iter().filter(|(_, bound)| bound.runs());
         runs.names.extend(bound.map(|(name, _)| name.clone()));
         *self.waiting.2.lock().unwrap() = runs;
+        self.update_offer();
     }
 }

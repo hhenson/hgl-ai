@@ -411,7 +411,7 @@ pub(super) async fn start(
     let programs = program::Programs::of(&opts);
     let waiting = passed::Waiting::default();
     let ways = ways::Ways::new(&bus, &opts, &shown, &waiting);
-    let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
+    let load = load::Load::start(&bus, &host, opts.file.clone(), &shown, &state.offer);
     let (first, listed) = oneshot::channel();
     let room = host::Room::start(&bus, &host, opts.file.clone(), &shown, first);
     let repositories = repositories::Repositories::start(
