@@ -36,6 +36,10 @@ impl fmt::Debug for Input {
 /// How long a command may run, unless its caller or [`Within`] sets another limit.
 pub const TIME_LIMIT: Duration = Duration::from_secs(60);
 
+/// How much of a command's stderr is kept, where its caller asks for it.
+#[cfg(unix)]
+const STDERR_KEPT: u64 = 4 << 10;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Limit {
     /// That of the system which runs it.
@@ -52,6 +56,7 @@ pub struct Cmd {
     pub cwd: Option<PathBuf>,
     output_limit: u64,
     time_limit: Limit,
+    keep_stderr: bool,
     pub input: Input,
 }
 
@@ -64,6 +69,7 @@ impl Cmd {
             cwd: None,
             output_limit: u64::MAX,
             time_limit: Limit::Usual,
+            keep_stderr: false,
             input: Input::Null,
         }
     }
@@ -94,9 +100,16 @@ impl Cmd {
     }
 
     /// The most bytes of stdout that it may answer: [`RealSystem`] gives an error for more.
-    /// Stderr is not kept, so a reason that the command writes only there is lost.
+    /// Stderr does not count: [`Cmd::keep_stderr`] keeps the start of it.
     pub fn bounded_output(mut self, limit: u64) -> Self {
         self.output_limit = limit;
+        self
+    }
+
+    /// Keep the first 4 KiB of its stderr, which is else dropped. It is anybody's text: the
+    /// caller shows only what it knows.
+    pub fn keep_stderr(mut self) -> Self {
+        self.keep_stderr = true;
         self
     }
 
@@ -176,7 +189,7 @@ pub struct Output {
     pub stdout: String,
     /// Stdout was not UTF-8; `stdout` is its lossy representation.
     pub stdout_invalid: bool,
-    /// Always empty from [`RealSystem`], which drops it.
+    /// Empty from [`RealSystem`] unless the command keeps it ([`Cmd::keep_stderr`]).
     pub stderr: String,
 }
 
@@ -216,8 +229,8 @@ impl Output {
 }
 
 impl Cmd {
-    /// The process to start: no variable of this one but a fixed `PATH`, and its standard
-    /// error dropped.
+    /// The process to start: no variable of this one but a fixed `PATH`. Its standard
+    /// error is dropped, or a pipe to read where it is kept ([`Cmd::keep_stderr`]).
     pub fn command(&self) -> Command {
         let mut c = Command::new(&self.program);
         c.env_clear()
@@ -230,7 +243,11 @@ impl Cmd {
                 Input::Secret(_) => Stdio::piped(),
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(if self.keep_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
         if let Some(d) = &self.cwd {
             c.current_dir(d);
         }
@@ -340,6 +357,7 @@ async fn run_until(
         .take()
         .unwrap()
         .take(cmd.output_limit.saturating_add(1));
+    let stderr = child.stderr.take();
     let input = child.stdin.take();
     let mut bytes = vec![];
     let run = async {
@@ -356,8 +374,17 @@ async fn run_until(
             }
             child.wait().await
         };
-        let (status, ()) = tokio::try_join!(collect, write)?;
-        Ok::<_, io::Error>(status)
+        let keep = async {
+            let mut said = vec![];
+            if let Some(mut pipe) = stderr {
+                (&mut pipe).take(STDERR_KEPT).read_to_end(&mut said).await?;
+                // Read on, or the command waits for a reader.
+                tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+            }
+            Ok(said)
+        };
+        let (status, (), said) = tokio::try_join!(collect, write, keep)?;
+        Ok::<_, io::Error>((status, said))
     };
     // `None`: it did not end in time.
     let result = tokio::select! {
@@ -366,10 +393,11 @@ async fn run_until(
         () = expired => None,
     };
     match result {
-        Some(Ok(status)) => Ok(Output {
+        Some(Ok((status, said))) => Ok(Output {
             code: status.code(),
             stdout_invalid: std::str::from_utf8(&bytes).is_err(),
             stdout: String::from_utf8_lossy(&bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&said).into_owned(),
             ..Output::default()
         }),
         other => {
@@ -510,6 +538,23 @@ mod integration {
         );
         assert_eq!(output, Output::expired());
         assert_eq!(std::fs::read_to_string(told).unwrap(), "143\n");
+    }
+
+    // new-copy: exception: hgl-ai#8214 deletes install's copy.
+    #[test]
+    fn stderr_is_kept_in_part_and_only_where_it_is_asked_for() {
+        let say = Cmd::new("sh").args(["-c", "echo why >&2; echo out; exit 3"]);
+        assert_eq!(RealSystem.run(&say).unwrap().stderr, "");
+        let out = RealSystem.run(&say.keep_stderr()).unwrap();
+        assert_eq!(
+            (out.code, &*out.stdout, &*out.stderr),
+            (Some(3), "out\n", "why\n")
+        );
+        // More than a pipe holds ends the command all the same.
+        let much = Cmd::new("sh").args(["-c", "head -c 1048576 /dev/zero >&2; echo out"]);
+        let out = RealSystem.run(&much.keep_stderr()).unwrap();
+        assert!(out.ok() && out.stdout == "out\n");
+        assert_eq!(out.stderr.len() as u64, STDERR_KEPT);
     }
 
     // new-copy: exception: hgl-ai#8214 deletes install's copy.
